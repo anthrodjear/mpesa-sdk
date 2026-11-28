@@ -46,9 +46,10 @@ __all__ = ["coerce_str", "coerce_int", "safe_json_int", "coerce_amount",
            "coerce_token", "first_wins", "coerce_opaque_str"]
 
 _MAX_STR_LEN = 4096
-#: Magnitude bound shared by EVERY money path (int/float/Decimal/str):
+#: Magnitude bound shared by GENERIC numeric paths (coerce_str/coerce_int):
 #: beyond +/-2**53 the difference between adjacent representable values
 #: exceeds one cent, so a converted value could no longer round-trip.
+#: Money paths use the narrower _MAX_AMOUNT below.
 _MONEY_MAGNITUDE = 2 ** 53
 #: Money verification cap, matching Go's maxCallbackAmount and TypeScript's
 #: MAX_AMOUNT. Generic coercion keeps the wider +/-2**53 cap above.
@@ -62,11 +63,11 @@ _INT_RE = re.compile(r"[+-]?[0-9]{1,19}", re.ASCII)
 
 # Shared amount shape: up to 12 int digits + optional 2dp fraction.
 # THREE changes from the old 6dp shape, all deliberate:
-#   * 2dp, because Daraja money carries exactly two decimals -- anything
-#     finer (0.30000000000000004, 1.123456) is hostile noise that would be
-#     silently rounded away = silent cent loss;
-#   * strings keep the tighter 12-int-digit wire shape while every NUMERIC
-#     path is bounded by _MONEY_MAGNITUDE, so one bound (2**53) governs the
+#   * at most 2dp, because Daraja money is whole shillings -- a non-zero
+#     fraction (0.29, 1.123456) is hostile noise that would be silently
+#     rounded away = silent cent loss;
+#   * strings keep the tighter 12-int-digit wire shape while every money
+#     path is bounded by _MAX_AMOUNT (10**12), so one bound governs the
 #     magnitude and the regex only narrows the documented wire shape;
 #   * ASCII gate still rejects "1_000", "0x10", Unicode digits.
 # The sign is gone: money is strictly positive, so "-500000" and "-0.00"
@@ -277,10 +278,11 @@ def coerce_amount(value: Any) -> Decimal | None:
         except (InvalidOperation, ValueError, OverflowError):
             return None
     if isinstance(value, float):
-        # repr() is the shortest round-trip form, so a value written with
-        # <=2dp on the wire re-appears as exactly that decimal text
-        # ("10.1" -> "10.1"), and noisy binary tails ("0.30000000000000004")
-        # fail the shape gate instead of being silently rounded.
+        # repr() is the shortest round-trip form, so a whole-KES value on the
+        # wire re-appears as exactly that decimal text ("10.0" -> "10.0").
+        # A non-zero fraction ("10.1" -> "10.1") and noisy binary tails
+        # ("0.30000000000000004") fail the shape gate instead of being
+        # silently rounded.
         if not math.isfinite(value) or abs(value) > _MAX_AMOUNT:
             return None
         return _coerce_amount_text(repr(value))
