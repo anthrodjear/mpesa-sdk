@@ -1,5 +1,6 @@
-# Changes — unreleased
+# Changes — 0.8.0 (2026-11-29)
 
+- **Canonical whole-KES inbound amount grammar (all three engines, minor version).** Go now accepts `"100.00"` / `"1.0"` (all-zero fractions) in callback `Amount()`; Python and TypeScript now REJECT fractional amounts such as `"10.50"`, `0.01` and `Decimal("10.50")` and cap inbound money at 10^12 (was 2^53). No rounding, no outbound wire change, no public signature change. Calls that previously verified a fractional amount now fail closed; settle via STK Query and reconcile against the statement. All three engines also refuse surrounding whitespace in money strings. Requested and approved by Anthrodjear (Security Reviewer).
 - **Go 1.26.11** — updated toolchain. The `go` directive in `go/go.mod` and
   **both** `setup-go` pins in `.github/workflows/ci.yml` (the `go` job *and*
   the `security` job) move from `1.26.10` to `1.26.11`, with the README

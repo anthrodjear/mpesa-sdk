@@ -9,6 +9,7 @@
 **Tech Stack:** Go 1.26 (stdlib only), Python 3.11+ (`decimal`, pytest), TypeScript 5.9 (Node >=20, vitest), shared JSON fixture corpus.
 
 **Spec:** `docs/superpowers/specs/2026-11-28-money-grammar-parity-design.md`
+**Approved by:** Anthrodjear (Security Reviewer) on 2026-11-28
 
 ## Global Constraints
 

@@ -250,11 +250,10 @@ def coerce_amount(value: Any) -> Decimal | None:
     strings applies, rather than quantizing a sub-cent value with the
     context's ROUND_HALF_EVEN default.
 
-    Decimal is the type, not a float, because binary floats cannot hold
-    ``10.10``: ``float("10.10") == 10.1`` and a value passed straight into
-    ``settle(order, amount=result.amount())`` loses the trailing cent of
-    display. ``Decimal`` compares/arithmetic with ``int``/``float``
-    normally.
+    Decimal is the type, not a float: it preserves the exact canonical
+    ``100.00`` form handed straight to
+    ``settle(order, amount=result.amount())`` and compares/arithmetic with
+    ``int``/``float`` normally.
 
     Example::
 

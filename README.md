@@ -517,7 +517,7 @@ Listed so log inspection doesn't panic you; the SDKs emit/accept these verbatim:
 .
 ├── go/                     # Go engine (module github.com/anthrodjear/mpesa-sdk/go) — version.go, examples/stk_push/, testdata/
 ├── python/                 # PyPI mpesa-sdk — mpesa/ package, examples/, tests/
-├── typescript/             # npm @mpesa-sdk/core (published 0.7.1) — src/, examples/, test/
+├── typescript/             # npm @mpesa-sdk/core (published 0.8.0) — src/, examples/, test/
 ├── docs/apis/              # per-endpoint reference — source of truth for wire contracts
 ├── contract/               # shared cross-engine fixtures + known divergences — the executable form of the "one contract" claim
 ├── assets/certs/           # SandboxCertificate.cer · ProductionCertificate.cer
@@ -525,7 +525,7 @@ Listed so log inspection doesn't panic you; the SDKs emit/accept these verbatim:
 │   ├── dependabot.yml      # weekly updates for npm · pip · gomod · github-actions, all targeting `develop`
 │   └── workflows/          # ci.yml · promote.yml · required-checks.yml · dependabot-auto-merge.yml
 ├── ADR-010-m-pesa-adapter.md
-├── CHANGES.md              # per-release changelog (0.7.1 is current)
+├── CHANGES.md              # per-release changelog (0.8.0 is current)
 ├── SECURITY.md             # vulnerability reporting · supported versions · release automation · hardening notes
 └── LICENSE
 ```

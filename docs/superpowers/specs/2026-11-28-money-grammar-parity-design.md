@@ -1,7 +1,7 @@
 # Design: canonical inbound money grammar across Go, Python and TypeScript
 
 **Date:** 2026-11-28
-**Status:** Approved for implementation (design approved by user 2026-11-28)
+**Status:** Approved for implementation — approved by Anthrodjear (Security Reviewer) on 2026-11-28
 **Release intent:** next **minor** version of all three engines (public verification helpers reject inputs they previously accepted; no Daraja wire change)
 
 ## Background

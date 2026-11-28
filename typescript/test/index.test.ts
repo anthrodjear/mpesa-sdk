@@ -185,7 +185,7 @@ type _TokenManagerOptions      = TokenManagerOptions;
 
 describe("barrel exports — VERSION", () => {
   it('VERSION equals "0.7.1"', () => {
-    expect(VERSION).toBe("0.7.1");
+    expect(VERSION).toBe("0.8.0");
   });
 });
 
