@@ -549,6 +549,7 @@ git commit -m "docs: record canonical inbound money grammar and close divergence
 
 **Files:**
 - Modify: `go/version.go:5`, `go/README.md:4`, `python/setup.py:38`, `python/mpesa/__init__.py:79`, `typescript/package.json:3`, `typescript/package-lock.json:3,9`, `typescript/src/index.ts:196`, `typescript/test/index.test.ts:187-188`, `SECURITY.md:5,9-11`, `README.md:520,528`, `CHANGES.md:1`
+- Modify (review follow-ups): `python/mpesa/coercion.py:253-257` (docstring), `docs/superpowers/specs/2026-11-28-money-grammar-parity-design.md:4`, `docs/superpowers/plans/2026-11-28-money-grammar-parity.md` (header)
 
 **Interfaces:**
 - Consumes: the completed, green code from Tasks 1–4.
@@ -604,6 +605,27 @@ on lines 520 and 528 (`published 0.7.1` → `published 0.8.0`,
 `0.7.1 is current` → `0.8.0 is current`). Do **not** edit the historical
 sections of `CHANGES.md`, `CODE_REVIEW_REPORT.md` or `docs/security-audit.md`.
 
+Apply the final review follow-ups:
+- In `python/mpesa/coercion.py`, replace the `Decimal is the type, not a float`
+  paragraph of the `coerce_amount` docstring (around lines 253-257) with:
+
+```python
+    Decimal is the type, not a float: it preserves the exact canonical
+    ``100.00`` form handed straight to
+    ``settle(order, amount=result.amount())`` and compares/arithmetic with
+    ``int``/``float`` normally.
+```
+
+- In `docs/superpowers/specs/2026-11-28-money-grammar-parity-design.md`, replace
+  `**Status:** Approved for implementation (design approved by user 2026-11-28)`
+  with `**Status:** Approved for implementation — approved by Anthrodjear (Security Reviewer) on 2026-11-28`.
+- Add this line to this plan's header, immediately after the `**Spec:**` line:
+  `**Approved by:** Anthrodjear (Security Reviewer) on 2026-11-28`
+- Append this sentence to the new `CHANGES.md` 0.8.0 bullet:
+  `Requested and approved by Anthrodjear (Security Reviewer).`
+  Generic uses of "user" (for example "user input", "cancelled by user",
+  `user:pass@`) must NOT be renamed.
+
 - [ ] **Step 4: Run every gate one final time**
 
 Run: `go test ./...` in `go/`, `python -m pytest -q` in `python/`,
@@ -614,7 +636,7 @@ Expected: all green.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add go/version.go go/README.md python/setup.py python/mpesa/__init__.py typescript/package.json typescript/package-lock.json typescript/src/index.ts typescript/test/index.test.ts SECURITY.md README.md CHANGES.md
+git add go/version.go go/README.md python/setup.py python/mpesa/__init__.py python/mpesa/coercion.py typescript/package.json typescript/package-lock.json typescript/src/index.ts typescript/test/index.test.ts SECURITY.md README.md CHANGES.md docs/superpowers/specs/2026-11-28-money-grammar-parity-design.md docs/superpowers/plans/2026-11-28-money-grammar-parity.md
 git commit -m "chore: release 0.8.0 with canonical inbound money grammar"
 ```
 
