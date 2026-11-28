@@ -287,7 +287,7 @@ def coerce_amount(value: Any) -> Decimal | None:
             return None
         return _coerce_amount_text(repr(value))
     if isinstance(value, str):
-        return _coerce_amount_text(value.strip())
+        return _coerce_amount_text(value)
     return None
 
 

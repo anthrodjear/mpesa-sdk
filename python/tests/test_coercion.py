@@ -170,3 +170,8 @@ def test_coerce_amount_positive_behaviour_unchanged(raw, want):
 @pytest.mark.parametrize("raw", [10 ** 13, 1e13])
 def test_coerce_amount_refuses_above_canonical_cap(raw):
     assert coerce_amount(raw) is None
+
+
+@pytest.mark.parametrize("raw", [" 100", "100 ", " 100.00"])
+def test_coerce_amount_refuses_surrounding_whitespace(raw):
+    assert coerce_amount(raw) is None

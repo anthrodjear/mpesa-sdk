@@ -262,6 +262,10 @@ describe("coerceAmount refuses zero and negative money", () => {
     expect(coerceAmount(100.00)).toBe(100);
     expect(coerceAmount(250_000)).toBe(250_000);
   });
+
+  it("refuses surrounding whitespace", () => {
+    expect(coerceAmount(" 100 ")).toBeNull();
+  });
 });
 
 // ─── M9: configured ceilings + saturating ledger comparison ──────────────────

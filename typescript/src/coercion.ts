@@ -184,9 +184,8 @@ export function coerceAmount(value: unknown): number | null {
     return Number.isInteger(value) && value > 0 ? value : null;
   }
   if (typeof value === "string") {
-    const text = value.trim();
-    if (!AMOUNT_RE.test(text)) return null;
-    const parsed = Number.parseFloat(text);
+    if (!AMOUNT_RE.test(value)) return null;
+    const parsed = Number.parseFloat(value);
     return Number.isFinite(parsed) && Number.isInteger(parsed) && parsed > 0
       ? parsed
       : null;
