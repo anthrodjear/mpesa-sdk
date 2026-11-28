@@ -291,7 +291,7 @@ def test_verify_amount_false_when_any_metadata_key_duplicated():
 
 
 @pytest.mark.parametrize("expected", [
-    0, -100, Decimal("1.005"), None, True, "abc",
+    0, -100, Decimal("1.005"), Decimal("10.50"), None, True, "abc",
     pytest.param(10 ** 5000, id="huge-int"),  # id avoids CPython's 4300-digit guard
 ])
 def test_verify_amount_false_for_unusable_expected_value(expected):
@@ -300,8 +300,8 @@ def test_verify_amount_false_for_unusable_expected_value(expected):
 
 def test_async_verify_amount_true_for_matching_stored_amount():
     assert _amount_async_result(b"100").verify_amount(100) is True
-    assert _amount_async_result(b'"10.50"').verify_amount(
-        Decimal("10.50")) is True
+    assert _amount_async_result(b'"100.00"').verify_amount(
+        Decimal("100.00")) is True
 
 
 def test_async_verify_amount_false_for_mismatch_absent_non_positive():

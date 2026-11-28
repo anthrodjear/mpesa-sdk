@@ -177,15 +177,13 @@ def _result_with_amount(value_json):
 
 
 @pytest.mark.parametrize("value_json,want", [
-    (b"10.10", Decimal("10.10")),   # trailing zero survives
-    (b"10.1", Decimal("10.10")),     # same value, float spelling
-    (b'"10.10"', Decimal("10.10")),  # string encoding
-    (b'0.29', Decimal("0.29")),      # cent that a binary float rounds off
+    (b"10.0", Decimal("10.00")),     # .0 spelling is whole KES
+    (b'"10.00"', Decimal("10.00")),  # string encoding
     (b"250000", Decimal("250000.00")),
     (b'123456789012', Decimal("123456789012.00")),
 ])
 def test_money_round_trips_without_cent_loss(value_json, want):
-    """No silent cent loss on either inbound amount accessor."""
+    """No silent loss on either inbound whole-KES amount accessor."""
     callback = _callback_with_amount(value_json)
     result = _result_with_amount(value_json)
     for amount in (callback.amount(), result.amount()):
@@ -215,19 +213,17 @@ def test_oversized_and_hostile_money_rejected(raw):
 
 
 def test_coerce_amount_boundary_values():
-    assert coerce_amount(2 ** 53) == Decimal(2 ** 53)
-    # Contract change (M5): money is strictly positive; these two used to
-    # be accepted, which let a hostile callback report negative money.
-    assert coerce_amount(-(2 ** 53)) is None
-    assert coerce_amount(Decimal("0.01")) == Decimal("0.01")
+    assert coerce_amount(10 ** 12) == Decimal("1000000000000.00")
+    assert coerce_amount(-(10 ** 12)) is None
+    assert coerce_amount(Decimal("10.50")) is None
     assert coerce_amount("-123456789012.34") is None
 
 
 def test_settle_style_usage_still_type_checks_and_serialises():
     """settle(order, amount=result.amount()) keeps working as documented."""
-    result = _result_with_amount(b"10.10")
+    result = _result_with_amount(b"10.00")
     settled = {"amount": str(result.amount()), "as_float": float(result.amount())}
-    assert settled == {"amount": "10.10", "as_float": 10.1}
+    assert settled == {"amount": "10.00", "as_float": 10.0}
 
 
 # ---------------------------------------------------------------------------
@@ -674,12 +670,12 @@ def test_metadata_and_parameters_are_built_once_for_many_accessors():
     callbacks_mod.first_wins = counting("callbacks")
     results_mod.first_wins = counting("results")
     try:
-        callback = _callback_with_amount(b"10.10")
+        callback = _callback_with_amount(b"10.00")
         for accessor in (callback.amount, callback.mpesa_receipt,
                          callback.transaction_date, callback.phone_number,
                          callback.metadata, callback.duplicate_keys):
             assert accessor() is not None
-        result = _result_with_amount(b"10.10")
+        result = _result_with_amount(b"10.00")
         for accessor in (result.amount, result.transaction_receipt,
                          result.transaction_status, result.parameters):
             assert accessor() is not None
