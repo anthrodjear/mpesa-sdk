@@ -9,6 +9,28 @@ nothing would be worse than no fixture at all.
 Each item below is therefore tracked here instead, and pinned by
 engine-specific tests OUTSIDE the shared corpus.
 
+## Inbound amount shape — CLOSED
+
+**The divergence, for the record.** Go's `STKCallbackResult.Amount()` used to
+accept only digit-only strings (`"100"`), while Python's `coerce_amount()` and
+TypeScript's `coerceAmount()` accepted 1–2 decimal digits (`"10.50"`, `0.01`)
+and applied a 2**53 numeric cap instead of the shared 10**12 cap. A callback
+carrying `"100.00"` therefore failed settlement in Go but passed in the other
+two engines. Python and TypeScript also trimmed surrounding whitespace from
+money strings while Go refused it.
+
+**Status: CLOSED.** All three engines now accept strictly positive whole KES of
+at most 10**12 as an integer, a `.0`/`.00` number, or a digit string with an
+optional all-zero fraction, and reject every non-zero fraction and surrounding
+whitespace. Bare exponent tokens (`1e3`) remain accepted; exponent strings
+remain refused. Pinned by `go/money_hardening_test.go`,
+`python/tests/test_coercion.py`, `typescript/test/money-hardening.test.ts` and
+the shared fixture `stk-callback-amount-decimal-string.json`.
+
+**Why it is still here.** The body now has one outcome in all three engines,
+so it could be an ordinary corpus case; the fixture pins the wire shape while
+this entry keeps the history and the engine-specific fraction/cap pins.
+
 ## Validation strictness: shortcode/identifier shape enforcement is not uniform
 
 **The divergence.** The same wire field is shape-checked in a different

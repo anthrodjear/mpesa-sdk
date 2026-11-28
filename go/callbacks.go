@@ -128,10 +128,11 @@ func (r STKCallbackResult) DuplicateKeys() int {
 // forged token cannot claim an unbounded payment.
 const maxCallbackAmount int64 = 1_000_000_000_000
 
-// callbackAmountStringRE is ^[0-9]{1,12}$: canonical unsigned decimal text,
-// no sign, no whitespace, no exponent, at most 12 digits. Twelve digits keep
-// ParseInt far from ErrRange and cap the value below maxCallbackAmount+1.
-var callbackAmountStringRE = regexp.MustCompile(`^[0-9]{1,12}$`)
+// callbackAmountStringRE is ^[0-9]{1,12}(\.0{1,2})?$: canonical unsigned decimal
+// text, no sign, no whitespace, no exponent, at most 12 integer digits. An
+// all-zero fraction ("100.00") is the same whole KES as "100"; a non-zero
+// fraction is never valid M-Pesa money.
+var callbackAmountStringRE = regexp.MustCompile(`^[0-9]{1,12}(\.0{1,2})?$`)
 
 // Amount returns the callback's Amount as a positive whole-KES int64, and
 // reports whether that value is safe to use for verification. MetadataMap is
@@ -139,7 +140,8 @@ var callbackAmountStringRE = regexp.MustCompile(`^[0-9]{1,12}$`)
 // view callers should use instead.
 //
 // Accepted: int64 > 0, integral float64 that is exactly representable (via
-// floatToInt64), and digit strings of 1-12 digits. Rejected: bool, nil,
+// floatToInt64), and digit strings of 1-12 digits with an optional 1-2 digit
+// all-zero fraction ("100.00" is 100 KES, "1.0" is 1 KES). Rejected: bool, nil,
 // json.RawMessage, non-positive/fractional/oversized values, and ANY callback
 // with DuplicateKeys() > 0 — first-wins metadata is ambiguous, so the amount
 // must not be trusted even when the surviving item looks valid.
@@ -169,6 +171,9 @@ func (r STKCallbackResult) Amount() (int64, bool) {
 	case string:
 		if !callbackAmountStringRE.MatchString(v) {
 			return 0, false
+		}
+		if i := strings.IndexByte(v, '.'); i >= 0 {
+			v = v[:i]
 		}
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && n <= maxCallbackAmount {
 			return n, true

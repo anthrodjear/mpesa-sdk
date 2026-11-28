@@ -31,7 +31,8 @@ func callbackWithAmountValue(t *testing.T, valueJSON string) STKCallbackResult {
 
 // TestSTKCallbackAmountAcceptsSupportedShapes pins the three deliberate
 // shapes: a positive int64, a canonical unsigned decimal string of at most
-// 12 digits, and an integral float64. Anything else is refused by
+// 12 integer digits with an optional all-zero fraction, and an integral
+// float64. Anything else is refused by
 // TestSTKCallbackAmountRejectsUnsupportedShapes.
 func TestSTKCallbackAmountAcceptsSupportedShapes(t *testing.T) {
 	cases := []struct {
@@ -41,6 +42,8 @@ func TestSTKCallbackAmountAcceptsSupportedShapes(t *testing.T) {
 	}{
 		{"integer", `100`, 100},
 		{"string of digits", `"100"`, 100},
+		{"decimal string .00", `"100.00"`, 100},
+		{"decimal string .0", `"1.0"`, 1},
 		{"integral float", `100.0`, 100},
 		{"single digit string", `"1"`, 1},
 		{"12 digit string", `"999999999999"`, 999_999_999_999},
@@ -79,6 +82,8 @@ func TestSTKCallbackAmountRejectsUnsupportedShapes(t *testing.T) {
 		{"signed string", `"+100"`},
 		{"negative string", `"-5"`},
 		{"fractional string", `"100.5"`},
+		{"non-zero decimal string", `"100.50"`},
+		{"cent string", `"0.01"`},
 		{"whitespace string", `" 100"`},
 		{"13 digit string", `"1000000000000"`},
 		{"string above bound", `"9999999999999"`},

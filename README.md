@@ -294,7 +294,7 @@ def stk_callback():
     return "", 200                                            # ACK immediately
 ```
 
-(`client`, `settle`, `mark_pending_reconcile` are your functions.) Typed metadata helpers: `amount()`, `mpesa_receipt()`, `phone_number()`, `transaction_date()`, the settlement gate `verify_amount(expected)`, plus `metadata()` for the raw first-wins map — Go exposes `STKCallbackResult.MetadataMap()` plus the strict `Amount()` and `AmountMatches(expected)`; TypeScript `parseSTKCallback(rawBody)` returns a `StkCallback` with `metadata()` (a first-wins `MetadataMap`), `amount()`, `amountMatches(expected)`, `mpesaReceiptNumber()`, `transactionDate()`, `phoneNumber()`, `duplicateKeys()`, and `classify()`; the `MetadataMap` values are also reachable via `.get(key)`. Async results expose the equivalent `verify_amount` / `amountMatches` on `AsyncResult` / `ParsedAsyncResult`. All amount accessors reject non-positive and sub-cent values; all verification helpers additionally refuse duplicated metadata keys. `parseSTKCallback` accepts the full `{"Body":{"stkCallback":{…}}}` envelope OR a bare result object, refuses bodies over 1 MiB (UTF-8 bytes), and raises a typed `MpesaDecodeError` (never a raw `SyntaxError`/`TypeError`) on malformed shapes. `classifyResultCode` mirrors Python's `classify_result_code`. Cap request bodies at your framework level too; `parseSTKCallback` enforces the same 1 MiB cap itself. Callbacks late or missing? Poll synchronously: `stk_query(STKQueryRequest(checkout_request_id=…))` returns the outcome directly (`resp.result_code`, string-normalized) — back off between polls (+30s/+60s/+120s), classify each result, and only settle on terminal codes.
+(`client`, `settle`, `mark_pending_reconcile` are your functions.) Typed metadata helpers: `amount()`, `mpesa_receipt()`, `phone_number()`, `transaction_date()`, the settlement gate `verify_amount(expected)`, plus `metadata()` for the raw first-wins map — Go exposes `STKCallbackResult.MetadataMap()` plus the strict `Amount()` and `AmountMatches(expected)`; TypeScript `parseSTKCallback(rawBody)` returns a `StkCallback` with `metadata()` (a first-wins `MetadataMap`), `amount()`, `amountMatches(expected)`, `mpesaReceiptNumber()`, `transactionDate()`, `phoneNumber()`, `duplicateKeys()`, and `classify()`; the `MetadataMap` values are also reachable via `.get(key)`. Async results expose the equivalent `verify_amount` / `amountMatches` on `AsyncResult` / `ParsedAsyncResult`. All amount accessors reject non-positive, fractional, sub-cent, whitespace-padded and above-10^12 values; all verification helpers additionally refuse duplicated metadata keys. `parseSTKCallback` accepts the full `{"Body":{"stkCallback":{…}}}` envelope OR a bare result object, refuses bodies over 1 MiB (UTF-8 bytes), and raises a typed `MpesaDecodeError` (never a raw `SyntaxError`/`TypeError`) on malformed shapes. `classifyResultCode` mirrors Python's `classify_result_code`. Cap request bodies at your framework level too; `parseSTKCallback` enforces the same 1 MiB cap itself. Callbacks late or missing? Poll synchronously: `stk_query(STKQueryRequest(checkout_request_id=…))` returns the outcome directly (`resp.result_code`, string-normalized) — back off between polls (+30s/+60s/+120s), classify each result, and only settle on terminal codes.
 
 TypeScript STK callback example:
 
@@ -517,7 +517,7 @@ Listed so log inspection doesn't panic you; the SDKs emit/accept these verbatim:
 .
 ├── go/                     # Go engine (module github.com/anthrodjear/mpesa-sdk/go) — version.go, examples/stk_push/, testdata/
 ├── python/                 # PyPI mpesa-sdk — mpesa/ package, examples/, tests/
-├── typescript/             # npm @mpesa-sdk/core (published 0.7.1) — src/, examples/, test/
+├── typescript/             # npm @mpesa-sdk/core (published 0.8.0) — src/, examples/, test/
 ├── docs/apis/              # per-endpoint reference — source of truth for wire contracts
 ├── contract/               # shared cross-engine fixtures + known divergences — the executable form of the "one contract" claim
 ├── assets/certs/           # SandboxCertificate.cer · ProductionCertificate.cer
@@ -525,7 +525,7 @@ Listed so log inspection doesn't panic you; the SDKs emit/accept these verbatim:
 │   ├── dependabot.yml      # weekly updates for npm · pip · gomod · github-actions, all targeting `develop`
 │   └── workflows/          # ci.yml · promote.yml · required-checks.yml · dependabot-auto-merge.yml
 ├── ADR-010-m-pesa-adapter.md
-├── CHANGES.md              # per-release changelog (0.7.1 is current)
+├── CHANGES.md              # per-release changelog (0.8.0 is current)
 ├── SECURITY.md             # vulnerability reporting · supported versions · release automation · hardening notes
 └── LICENSE
 ```

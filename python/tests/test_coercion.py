@@ -136,12 +136,23 @@ def test_coerce_amount_refuses_subcent_decimal():
 
 @pytest.mark.parametrize("raw,want", [
     (Decimal("1.00"), Decimal("1.00")),
-    (Decimal("10.50"), Decimal("10.50")),
-    (Decimal("0.01"), Decimal("0.01")),
-    (Decimal("123456789012.34"), Decimal("123456789012.34")),
+    ("1.0", Decimal("1.00")),
+    ("100.00", Decimal("100.00")),
 ])
-def test_coerce_amount_accepts_canonical_two_dp_decimal(raw, want):
+def test_coerce_amount_accepts_whole_kes_decimal_forms(raw, want):
     assert coerce_amount(raw) == want
+
+
+def test_coerce_amount_accepts_bare_exponent_number():
+    assert coerce_amount(1e3) == Decimal("1000.00")
+
+
+@pytest.mark.parametrize("raw", [
+    Decimal("10.50"), Decimal("0.01"), Decimal("123456789012.34"),
+    "10.50", 10.1,
+])
+def test_coerce_amount_refuses_fractional_kes(raw):
+    assert coerce_amount(raw) is None
 
 
 @pytest.mark.parametrize("raw", [
@@ -153,10 +164,18 @@ def test_coerce_amount_refuses_non_positive(raw):
 
 
 @pytest.mark.parametrize("raw,want", [
-    ("10.50", Decimal("10.50")),
-    (10.1, Decimal("10.10")),
     ("1", Decimal("1.00")),
     (Decimal("1"), Decimal("1.00")),
 ])
 def test_coerce_amount_positive_behaviour_unchanged(raw, want):
     assert coerce_amount(raw) == want
+
+
+@pytest.mark.parametrize("raw", [10 ** 13, 1e13])
+def test_coerce_amount_refuses_above_canonical_cap(raw):
+    assert coerce_amount(raw) is None
+
+
+@pytest.mark.parametrize("raw", [" 100", "100 ", " 100.00"])
+def test_coerce_amount_refuses_surrounding_whitespace(raw):
+    assert coerce_amount(raw) is None

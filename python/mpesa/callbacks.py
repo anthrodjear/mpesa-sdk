@@ -173,13 +173,14 @@ class StkCallbackResult:
 
     def amount(self) -> "Decimal | None":
         """Amount as a 2dp :class:`~decimal.Decimal` via the shared
-        :func:`coerce_amount`; bools, |value| over 2**53, non-finite floats,
-        sub-cent precision and non-decimal strings all yield None.
+        :func:`coerce_amount`; bools, values above 10**12, non-finite floats,
+        non-zero fractions (including sub-cent), surrounding whitespace and
+        non-decimal strings all yield None.
 
         Decimal, not float, because this value is handed straight to
-        ``settle(order, amount=...)``: a binary float cannot hold ``10.10``
-        and would drop the cent. O(1) dict get over the once-built
-        :attr:`_metadata_map` -- no per-accessor rebuild.
+        ``settle(order, amount=...)``: Decimal preserves the exact canonical
+        ``100.00`` form. O(1) dict get over :attr:`_metadata_map` -- no
+        per-accessor rebuild.
         """
         return coerce_amount(self._metadata_map.get("Amount"))
 

@@ -375,10 +375,11 @@ def test_cjk_oversize_rejected_end_to_end_str_and_bytes():
 
 @pytest.mark.parametrize("raw,want", [
     ("123456789012", Decimal("123456789012.00")),  # 12 int digits: valid
-    ("1.12", Decimal("1.12")),             # 2dp: valid
-    ("1.10", Decimal("1.10")),             # 2dp keeps its trailing zero
-    (9007199254740992, Decimal("9007199254740992.00")),  # 2**53: valid boundary
-    (2 ** 53 + 1, None),                   # precision loss boundary
+    ("1.00", Decimal("1.00")),        # .00 spelling is whole KES
+    ("1.0", Decimal("1.00")),         # .0 spelling is whole KES
+    ("1.10", None),                   # non-zero fraction refused
+    (10 ** 12, Decimal("1000000000000.00")),  # canonical cap boundary
+    (2 ** 53 + 1, None),                   # above canonical cap
     ("1234567890123", None),               # 13 int digits: rejected
     ("1.123456", None),                    # >2dp: NOT silently rounded
     ("1_000", None),                       # PEP 515 underscores
@@ -392,7 +393,7 @@ def test_cjk_oversize_rejected_end_to_end_str_and_bytes():
     (1e300, None),                         # magnitude cap now on the FLOAT path
     (True, None),                          # bool is int subclass: refused
     (False, None),                         # bool is int subclass: refused
-    (-(2 ** 53) - 1, None),                # negative precision boundary
+    (-(2 ** 53) - 1, None),                # negative above canonical cap
     ("-123456789012.34", None),            # sign gate: money is positive-only
     ("Infinity", None),                    # non-decimal string
     ("1e30", None),                        # exponent form not in shape
@@ -401,7 +402,7 @@ def test_cjk_oversize_rejected_end_to_end_str_and_bytes():
     ({"a": 1}, None),                      # wrong type
 ])
 def test_coerce_amount_edge_table(raw, want):
-    """Daraja amount shape: <=12 int digits, <=2dp, ASCII decimal only."""
+    """Daraja amount shape: <=12 int digits, whole KES only, ASCII decimal only."""
     got = coerce_amount(raw)
     if want is None:
         assert got is None, raw

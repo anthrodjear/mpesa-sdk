@@ -20,13 +20,14 @@ Divergences from go/coercion.go (intentional, documented):
   corrupts precision (e.g. ``1e30`` carries ~19 spurious digits);
   ``float('inf')`` stringifies as ``'inf'`` here.
 * Money is :class:`~decimal.Decimal` in canonical 2dp form (see
-  :func:`coerce_amount`): Daraja money on the wire always carries two
-  decimal places, so a float would silently re-introduce binary cent loss
-  on the way INTO settlement. Every numeric path applies the SAME
-  +/-2**53 magnitude cap -- the old float path checked finiteness only,
-  which accepted ``1e300``. Sub-cent input is REFUSED, never rounded:
-  rounding (implicitly with the context's ROUND_HALF_EVEN) is silent cent
-  loss, so even a ``Decimal`` must pass the ASCII/2dp shape gate. Money is
+  :func:`coerce_amount`): Daraja wire shapes vary (``100``, ``1.0``,
+  ``"5.00"``), so the SDK canonicalizes inbound amounts to whole KES and
+  keeps a float from re-introducing binary cent loss on the way INTO
+  settlement. Generic numeric paths apply the SAME +/-2**53 magnitude cap;
+  money paths use the narrower 10**12 cap shared with Go and TypeScript.
+  Sub-cent and non-zero-fraction input is REFUSED, never rounded: rounding
+  (implicitly with the context's ROUND_HALF_EVEN) is silent cent loss, so
+  even a ``Decimal`` must pass the ASCII/whole-KES shape gate. Money is
   strictly positive; zero and negatives are absent, not amounts.
 * Returned strings are hard-capped at 4096 chars -- silent truncation
   bounds memory/log amplification from hostile gateway bodies.
@@ -46,11 +47,15 @@ __all__ = ["coerce_str", "coerce_int", "safe_json_int", "coerce_amount",
            "coerce_token", "first_wins", "coerce_opaque_str"]
 
 _MAX_STR_LEN = 4096
-#: Magnitude bound shared by EVERY money path (int/float/Decimal/str):
+#: Magnitude bound shared by GENERIC numeric paths (coerce_str/coerce_int):
 #: beyond +/-2**53 the difference between adjacent representable values
 #: exceeds one cent, so a converted value could no longer round-trip.
+#: Money paths use the narrower _MAX_AMOUNT below.
 _MONEY_MAGNITUDE = 2 ** 53
-#: Daraja money is always 2dp on the wire (b2c.md/c2b.md/stk-push.md).
+#: Money verification cap, matching Go's maxCallbackAmount and TypeScript's
+#: MAX_AMOUNT. Generic coercion keeps the wider +/-2**53 cap above.
+_MAX_AMOUNT = 10 ** 12
+#: Canonical output form is 2dp; inbound wire shapes vary (100, 1.0, "5.00").
 _MONEY_QUANTUM = Decimal("0.01")
 
 # ASCII digits only, max 19 (int64 range): kills Unicode-Nd digits,
@@ -59,11 +64,11 @@ _INT_RE = re.compile(r"[+-]?[0-9]{1,19}", re.ASCII)
 
 # Shared amount shape: up to 12 int digits + optional 2dp fraction.
 # THREE changes from the old 6dp shape, all deliberate:
-#   * 2dp, because Daraja money carries exactly two decimals -- anything
-#     finer (0.30000000000000004, 1.123456) is hostile noise that would be
-#     silently rounded away = silent cent loss;
-#   * strings keep the tighter 12-int-digit wire shape while every NUMERIC
-#     path is bounded by _MONEY_MAGNITUDE, so one bound (2**53) governs the
+#   * at most 2dp, because Daraja money is whole shillings -- a non-zero
+#     fraction (0.29, 1.123456) is hostile noise that would be silently
+#     rounded away = silent cent loss;
+#   * strings keep the tighter 12-int-digit wire shape while every money
+#     path is bounded by _MAX_AMOUNT (10**12), so one bound governs the
 #     magnitude and the regex only narrows the documented wire shape;
 #   * ASCII gate still rejects "1_000", "0x10", Unicode digits.
 # The sign is gone: money is strictly positive, so "-500000" and "-0.00"
@@ -177,7 +182,7 @@ def coerce_int(raw: Any) -> int | None:
     request amounts hit ``_MAGNITUDE_GUARD``/tier ceilings, oversized
     ``str(int)`` conversions trip CPython's 4300-digit guard, and
     ``safe_json_int`` caps decoded digit runs at 19. Money paths pre-gate
-    at +/-2**53 (see :func:`coerce_amount`) so precision-corrupting
+    at 10**12 (see :func:`coerce_amount`) so precision-corrupting
     magnitudes never reach settlement.
 
     Example::
@@ -218,7 +223,7 @@ def _quantize_money(value: Decimal) -> Decimal | None:
     already shape-gated Decimals should reach this helper: quantize itself
     rounds.
     """
-    if not value.is_finite() or value <= 0 or abs(value) > _MONEY_MAGNITUDE:
+    if not value.is_finite() or value <= 0 or abs(value) > _MAX_AMOUNT:
         return None
     try:
         return value.quantize(_MONEY_QUANTUM)
@@ -231,30 +236,30 @@ def coerce_amount(value: Any) -> Decimal | None:
 
     Shared by :meth:`callbacks.StkCallbackResult.amount` and
     :meth:`results.AsyncResult.amount` (previously duplicated verbatim).
-    Guards, in order: bool -> None (bool is int subclass); magnitude cap
-    +/-2**53 on EVERY numeric path; non-finite -> None; zero and negatives
-    -> None; text (including ``str(Decimal)``) must fully match
-    ``digits{1,12}(.digits{1,2})?`` (ASCII gate rejects signs, "1_000",
-    "0x10", Unicode digits, exponent notation "1e30", and anything finer
-    than 2dp); other types -> None.
+    Guards, in order: bool -> None (bool is int subclass); money paths use a
+    10**12 cap (generic coercion keeps +/-2**53); non-finite -> None; zero and
+    negatives -> None; text (including ``str(Decimal)``) must fully match
+    ``digits{1,12}(.0|.00)?`` (ASCII gate rejects signs, "1_000", "0x10",
+    Unicode digits, exponent notation "1e30", and any non-zero fraction, and
+    surrounding whitespace (" 100")); other types -> None.
 
     Float, Decimal and str all converge on :func:`_coerce_amount_text` for
     the shape gate; the int path alone bypasses the textual 12-digit wire
-    shape because it already has its own +/-2**53 bound and historically
-    accepts 16-digit ints. Nothing is ever rounded: a Decimal is routed
-    through ``str(value)`` so the SAME gate as strings applies, rather than
-    quantizing a sub-cent value with the context's ROUND_HALF_EVEN default.
+    shape because it already has its own 10**12 bound. Nothing is ever
+    rounded: a Decimal is routed through ``str(value)`` so the SAME gate as
+    strings applies, rather than quantizing a sub-cent value with the
+    context's ROUND_HALF_EVEN default.
 
-    Decimal is the type, not a float, because binary floats cannot hold
-    ``10.10``: ``float("10.10") == 10.1`` and a value passed straight into
-    ``settle(order, amount=result.amount())`` loses the trailing cent of
-    display. ``Decimal`` compares/arithmetic with ``int``/``float``
-    normally.
+    Decimal is the type, not a float: it preserves the exact canonical
+    ``100.00`` form handed straight to
+    ``settle(order, amount=result.amount())`` and compares/arithmetic with
+    ``int``/``float`` normally.
 
     Example::
 
-        coerce_amount("10.50")   # -> Decimal('10.50')  (10.10 round-trips)
-        coerce_amount(10.1)      # -> Decimal('10.10')  (2dp canonical form)
+        coerce_amount("100.00")  # -> Decimal('100.00')  (.00 is whole KES)
+        coerce_amount("10.50")   # -> None  (fractional KES is not money)
+        coerce_amount(10.1)      # -> None  (fractional KES is not money)
         coerce_amount(Decimal("1.00"))  # -> Decimal('1.00')
         coerce_amount(Decimal("1.005")) # -> None  (sub-cent, never rounded)
         coerce_amount("-500000") # -> None  (non-positive)
@@ -273,21 +278,25 @@ def coerce_amount(value: Any) -> Decimal | None:
         except (InvalidOperation, ValueError, OverflowError):
             return None
     if isinstance(value, float):
-        # repr() is the shortest round-trip form, so a value written with
-        # <=2dp on the wire re-appears as exactly that decimal text
-        # ("10.1" -> "10.1"), and noisy binary tails ("0.30000000000000004")
-        # fail the shape gate instead of being silently rounded.
-        if not math.isfinite(value) or abs(value) > _MONEY_MAGNITUDE:
+        # repr() is the shortest round-trip form, so a whole-KES value on the
+        # wire re-appears as exactly that decimal text ("10.0" -> "10.0").
+        # A non-zero fraction ("10.1" -> "10.1") and noisy binary tails
+        # ("0.30000000000000004") fail the shape gate instead of being
+        # silently rounded.
+        if not math.isfinite(value) or abs(value) > _MAX_AMOUNT:
             return None
         return _coerce_amount_text(repr(value))
     if isinstance(value, str):
-        return _coerce_amount_text(value.strip())
+        return _coerce_amount_text(value)
     return None
 
 
 def _coerce_amount_text(text: str) -> Decimal | None:
-    """Shape-gate *text*, then parse it as bounded 2dp money."""
+    """Shape-gate *text*, then parse it as bounded whole-KES money."""
     if not _AMOUNT_RE.fullmatch(text):
+        return None
+    _, sep, fraction = text.partition(".")
+    if sep and any(digit != "0" for digit in fraction):
         return None
     try:
         return _quantize_money(Decimal(text))
