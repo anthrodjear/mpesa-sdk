@@ -317,6 +317,7 @@ git commit -m "fix(ts): refuse fractional inbound amounts, cap at 10^12"
 **Files:**
 - Create: `contract/fixtures/stk-callback-amount-decimal-string.json`
 - Modify: `contract/README.md:163-170`, `contract/known-divergences.md` (new section), `python/mpesa/coercion.py:22-30` (module docstring), `docs/apis/stk-push.md:94-101`, `README.md:297`
+- Modify (review follow-ups from Task 2): `python/mpesa/coercion.py:57,184`, `python/mpesa/callbacks.py:176-181`, `python/mpesa/results.py:268-274`, `python/tests/test_coercion.py`, `python/tests/test_callbacks.py:37-39`, `python/tests/test_hardening_fixes.py:211`, `python/tests/test_hardening_regressions.py:382,396`
 
 **Interfaces:**
 - Consumes: the canonical grammar implemented in Tasks 1–3; the corpus comparison rule in `contract/README.md:130-149`.
@@ -445,6 +446,16 @@ In `README.md`, replace
 with
 
 `All amount accessors reject non-positive, fractional, sub-cent and above-10^12 values; all verification helpers additionally refuse duplicated metadata keys.`
+
+Apply these review follow-ups from Task 2 (documentation/test-comment only, no behaviour change):
+
+- `python/mpesa/coercion.py:184` — in `coerce_int`'s docstring replace "Money paths pre-gate at +/-2**53" with "Money paths pre-gate at 10**12".
+- `python/mpesa/coercion.py:57` — `_MONEY_QUANTUM` comment: replace "Daraja money is always 2dp on the wire" with "Canonical output form is 2dp; inbound wire shapes vary (`100`, `1.0`, `\"5.00\"`)."
+- `python/mpesa/callbacks.py:176-181` and `python/mpesa/results.py:268-274` — in `amount()` docstrings replace "over 2**53" with "above 10**12", "sub-cent precision" with "non-zero fractions (including sub-cent)", and replace the `10.10` decimal example with a whole-KES example (`100.00`).
+- `python/tests/test_callbacks.py:37-39` — use `100.00` / whole-KES wording instead of `10.10`.
+- `python/tests/test_hardening_fixes.py:211` — replace "The magnitude cap is symmetric" with "Every path refuses the same hostile magnitudes and signs."
+- `python/tests/test_hardening_regressions.py:382,396` — relabel the `2 ** 53 + 1` / `-(2 ** 53) - 1` comments as "above canonical cap" / "negative above canonical cap".
+- `python/tests/test_coercion.py` — add the direct parity pin `assert coerce_amount(1e3) == Decimal("1000.00")` next to the existing money tests.
 
 - [ ] **Step 5: Run all four test gates again**
 
