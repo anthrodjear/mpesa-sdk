@@ -312,6 +312,79 @@ git commit -m "fix(ts): refuse fractional inbound amounts, cap at 10^12"
 
 ---
 
+### Task 3b: Refuse surrounding whitespace in money strings (all engines)
+
+**Files:**
+- Modify: `python/mpesa/coercion.py` (string branch of `coerce_amount`)
+- Modify: `typescript/src/coercion.ts` (string branch of `coerceAmount`)
+- Test: `python/tests/test_coercion.py`, `typescript/test/money-hardening.test.ts`
+
+**Interfaces:**
+- Consumes: `_coerce_amount_text()` (Python), `AMOUNT_RE` (TypeScript).
+- Produces: whitespace-padded money strings rejected in all three engines; Go already rejects them via its anchored regex and needs no code change.
+
+**Context:** The approved spec's canonical grammar explicitly rejects surrounding whitespace. Go's `Amount()` does; Python used `value.strip()` and TypeScript used `value.trim()` before their money shape gates, so `" 100 "` was accepted there. This is a pre-existing tri-engine divergence surfaced by Task 3's quality review. Generic coercion helpers keep their trimming behaviour; only money paths change.
+
+- [ ] **Step 1: Write the failing tests**
+
+In `python/tests/test_coercion.py`, add:
+
+```python
+@pytest.mark.parametrize("raw", [" 100", "100 ", " 100.00"])
+def test_coerce_amount_refuses_surrounding_whitespace(raw):
+    assert coerce_amount(raw) is None
+```
+
+In `typescript/test/money-hardening.test.ts`, add to the `coerceAmount` describe block:
+
+```ts
+    expect(coerceAmount(" 100 ")).toBeNull();
+```
+
+- [ ] **Step 2: Verify RED**
+
+Run: `cd python && python -m pytest -q tests/test_coercion.py` and
+`cd typescript && npx vitest run test/money-hardening.test.ts`.
+Expected: the new whitespace cases fail in Python and TypeScript; Go is already green.
+
+- [ ] **Step 3: Remove trimming from the money string paths**
+
+Python, in `coerce_amount`:
+
+```python
+    if isinstance(value, str):
+        return _coerce_amount_text(value)
+```
+
+TypeScript, in `coerceAmount`:
+
+```ts
+  if (typeof value === "string") {
+    if (!AMOUNT_RE.test(value)) return null;
+    const parsed = Number.parseFloat(value);
+    return Number.isFinite(parsed) && Number.isInteger(parsed) && parsed > 0
+      ? parsed
+      : null;
+  }
+```
+
+Do not change `coerce_str`, `coerceWireString`, `coerceInt` or any other helper.
+
+- [ ] **Step 4: Run all gates**
+
+Run `go test ./...` in `go/`, `python -m pytest -q` in `python/`,
+`npm test && npm run typecheck && npm run typecheck:examples` in `typescript/`.
+Expected: all green; Go's existing `{"whitespace string", `" 100"`}` pin remains green.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add python/mpesa/coercion.py python/tests/test_coercion.py typescript/src/coercion.ts typescript/test/money-hardening.test.ts
+git commit -m "fix: refuse whitespace in inbound money strings (go/py/ts parity)"
+```
+
+---
+
 ### Task 4: Shared fixture, divergence record and documentation
 
 **Files:**
