@@ -140,7 +140,8 @@ var callbackAmountStringRE = regexp.MustCompile(`^[0-9]{1,12}(\.0{1,2})?$`)
 // view callers should use instead.
 //
 // Accepted: int64 > 0, integral float64 that is exactly representable (via
-// floatToInt64), and digit strings of 1-12 digits. Rejected: bool, nil,
+// floatToInt64), and digit strings of 1-12 digits with an optional 1-2 digit
+// all-zero fraction ("100.00" is 100 KES, "1.0" is 1 KES). Rejected: bool, nil,
 // json.RawMessage, non-positive/fractional/oversized values, and ANY callback
 // with DuplicateKeys() > 0 — first-wins metadata is ambiguous, so the amount
 // must not be trusted even when the surviving item looks valid.
