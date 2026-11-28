@@ -32,7 +32,7 @@
  */
 
 import { MpesaDecodeError, MpesaError, decodeJsonObject } from "./errors.js";
-import { ConfigError, TRUSTED_BASE_URLS } from "./config.js";
+import { ConfigError, TRUSTED_BASE_URLS, normalizeBaseUrl } from "./config.js";
 import { readBodyBounded, bodyTooLargeError } from "./_bounded-read.js";
 import type { OAuthToken } from "./types.js";
 
@@ -245,7 +245,7 @@ export class TokenManager {
       throw new Error("mpesa: credentials must be ASCII");
     }
 
-    const normalizedBaseUrl = opts.baseUrl.replace(/\/+$/, "");
+    const normalizedBaseUrl = normalizeBaseUrl(opts.baseUrl);
     if (!TRUSTED_BASE_URLS.has(normalizedBaseUrl)) {
       throw new ConfigError(
         `mpesa: refusing untrusted base_url ${JSON.stringify(normalizedBaseUrl)} ` +

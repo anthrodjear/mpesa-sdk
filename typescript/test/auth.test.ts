@@ -130,6 +130,18 @@ describe("TokenManager construction", () => {
     );
   });
 
+  it("strips a long run of trailing slashes in linear time", () => {
+    const tm = makeManager({
+      baseUrl: "https://sandbox.safaricom.co.ke" + "/".repeat(10000),
+    });
+    fetchMock.mockResolvedValue(jsonResponse(VALID_TOKEN_RESPONSE));
+    void tm.getToken();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials",
+      expect.anything(),
+    );
+  });
+
   it("rejects untrusted baseUrl hosts", () => {
     const untrustedHosts = [
       "https://evil.example.com",

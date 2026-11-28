@@ -172,6 +172,17 @@ const CONFIG_SECRETS = new WeakMap<Config, {
 }>();
 
 /**
+ * Strip trailing slashes from a base URL in linear time. The previous
+ * /\/+$/ regex could backtrack on attacker-influenced Environment values;
+ * this is also used by TokenManager and MpesaClient.
+ */
+export function normalizeBaseUrl(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47 /* '/' */) end--;
+  return value.slice(0, end);
+}
+
+/**
  * Immutable, credential-safe configuration. Validates on construction and
  * never exposes `consumerSecret` or `passkey` in any text form.
  * `consumerKey` is rendered MASKED (first-4/last-4) in every log
@@ -404,7 +415,7 @@ export class Config {
     // (Python auth.py parity). Environment.baseUrl is derived from the
     // Environment class, so this is a defense-in-depth guard against future
     // Environment modifications.
-    const baseURL = this.environment.baseUrl.replace(/\/+$/, "");
+    const baseURL = normalizeBaseUrl(this.environment.baseUrl);
     if (!TRUSTED_BASE_URLS.has(baseURL)) {
       throw new ConfigError(
         `mpesa: refusing untrusted base_url ${JSON.stringify(baseURL)} ` +

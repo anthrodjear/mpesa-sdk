@@ -41,7 +41,7 @@
 
 import { createHash } from "node:crypto";
 
-import { Config, ConfigError, Environment } from "./config.js";
+import { Config, ConfigError, Environment, normalizeBaseUrl } from "./config.js";
 import {
   MpesaError,
   decodeJsonObject,
@@ -788,7 +788,7 @@ export class MpesaClient {
     // selected — covers default AND injected-fetch clients alike.
     assertTLSVerificationEnabled();
     this._config = opts.config;
-    this._baseUrl = opts.config.environment.baseUrl.replace(/\/+$/, "");
+    this._baseUrl = normalizeBaseUrl(opts.config.environment.baseUrl);
     this._timeoutMs = Number.isFinite(opts.timeoutMs) && (opts.timeoutMs ?? 0) > 0
       ? opts.timeoutMs!
       : DEFAULT_TIMEOUT_MS;
