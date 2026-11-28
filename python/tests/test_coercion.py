@@ -143,6 +143,10 @@ def test_coerce_amount_accepts_whole_kes_decimal_forms(raw, want):
     assert coerce_amount(raw) == want
 
 
+def test_coerce_amount_accepts_bare_exponent_number():
+    assert coerce_amount(1e3) == Decimal("1000.00")
+
+
 @pytest.mark.parametrize("raw", [
     Decimal("10.50"), Decimal("0.01"), Decimal("123456789012.34"),
     "10.50", 10.1,

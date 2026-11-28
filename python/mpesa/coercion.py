@@ -20,13 +20,14 @@ Divergences from go/coercion.go (intentional, documented):
   corrupts precision (e.g. ``1e30`` carries ~19 spurious digits);
   ``float('inf')`` stringifies as ``'inf'`` here.
 * Money is :class:`~decimal.Decimal` in canonical 2dp form (see
-  :func:`coerce_amount`): Daraja money on the wire always carries two
-  decimal places, so a float would silently re-introduce binary cent loss
-  on the way INTO settlement. Every numeric path applies the SAME
-  +/-2**53 magnitude cap -- the old float path checked finiteness only,
-  which accepted ``1e300``. Sub-cent input is REFUSED, never rounded:
-  rounding (implicitly with the context's ROUND_HALF_EVEN) is silent cent
-  loss, so even a ``Decimal`` must pass the ASCII/2dp shape gate. Money is
+  :func:`coerce_amount`): Daraja wire shapes vary (``100``, ``1.0``,
+  ``"5.00"``), so the SDK canonicalizes inbound amounts to whole KES and
+  keeps a float from re-introducing binary cent loss on the way INTO
+  settlement. Generic numeric paths apply the SAME +/-2**53 magnitude cap;
+  money paths use the narrower 10**12 cap shared with Go and TypeScript.
+  Sub-cent and non-zero-fraction input is REFUSED, never rounded: rounding
+  (implicitly with the context's ROUND_HALF_EVEN) is silent cent loss, so
+  even a ``Decimal`` must pass the ASCII/whole-KES shape gate. Money is
   strictly positive; zero and negatives are absent, not amounts.
 * Returned strings are hard-capped at 4096 chars -- silent truncation
   bounds memory/log amplification from hostile gateway bodies.
@@ -54,7 +55,7 @@ _MONEY_MAGNITUDE = 2 ** 53
 #: Money verification cap, matching Go's maxCallbackAmount and TypeScript's
 #: MAX_AMOUNT. Generic coercion keeps the wider +/-2**53 cap above.
 _MAX_AMOUNT = 10 ** 12
-#: Daraja money is always 2dp on the wire (b2c.md/c2b.md/stk-push.md).
+#: Canonical output form is 2dp; inbound wire shapes vary (100, 1.0, "5.00").
 _MONEY_QUANTUM = Decimal("0.01")
 
 # ASCII digits only, max 19 (int64 range): kills Unicode-Nd digits,
@@ -181,7 +182,7 @@ def coerce_int(raw: Any) -> int | None:
     request amounts hit ``_MAGNITUDE_GUARD``/tier ceilings, oversized
     ``str(int)`` conversions trip CPython's 4300-digit guard, and
     ``safe_json_int`` caps decoded digit runs at 19. Money paths pre-gate
-    at +/-2**53 (see :func:`coerce_amount`) so precision-corrupting
+    at 10**12 (see :func:`coerce_amount`) so precision-corrupting
     magnitudes never reach settlement.
 
     Example::
@@ -239,8 +240,8 @@ def coerce_amount(value: Any) -> Decimal | None:
     10**12 cap (generic coercion keeps +/-2**53); non-finite -> None; zero and
     negatives -> None; text (including ``str(Decimal)``) must fully match
     ``digits{1,12}(.0|.00)?`` (ASCII gate rejects signs, "1_000", "0x10",
-    Unicode digits, exponent notation "1e30", and any non-zero fraction);
-    other types -> None.
+    Unicode digits, exponent notation "1e30", and any non-zero fraction, and
+    surrounding whitespace (" 100")); other types -> None.
 
     Float, Decimal and str all converge on :func:`_coerce_amount_text` for
     the shape gate; the int path alone bypasses the textual 12-digit wire

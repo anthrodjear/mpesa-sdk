@@ -34,9 +34,9 @@ def test_success_callback_full_metadata():
     assert res.result_code == "0"
     assert res.classify() is ResultClass.SUCCESS
     assert res.amount() == 1.0
-    # Money is a 2dp Decimal, never a binary float: 10.10 could not have
-    # survived as a float (float("10.10") == 10.1) and this value is handed
-    # straight to settle(order, amount=...).
+    # Money is a 2dp Decimal, never a binary float: Decimal preserves the
+    # exact canonical 100.00 form, which is handed straight to
+    # settle(order, amount=...).
     assert isinstance(res.amount(), Decimal)
     assert str(res.amount()) == "1.00"
     assert res.mpesa_receipt() == "NLJ7RT61SV"

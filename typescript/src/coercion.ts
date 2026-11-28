@@ -160,9 +160,10 @@ const MAX_WIRE_STR_LEN = 4096;
  * form = Python `repr`) to the canonical whole-KES shape above — so a bare
  * `1e3` is accepted as `"1000"` while `1.5` and `1e21` are refused; strings
  * must fully match that shape (rejects exponent strings, `"1_000"`,
- * `"0x10"`, Unicode digits); a parsed value must be an INTEGER and STRICTLY
- * POSITIVE — fractional KES, zero and negatives are never money (M5), and
- * nothing is rounded; every other type → null.
+ * `"0x10"`, Unicode digits, surrounding whitespace `" 100"`); a parsed
+ * value must be an INTEGER and STRICTLY POSITIVE — fractional KES, zero and
+ * negatives are never money (M5), and nothing is rounded; every other type
+ * → null.
  *
  * @example
  * ```ts

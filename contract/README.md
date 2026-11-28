@@ -166,6 +166,7 @@ duplicate-key fixture expects the FIRST value.
 | `stk-callback-indeterminate` | `stk_callback` | An unknown code stays INDETERMINATE — never auto-failed, never auto-refunded | green everywhere |
 | `stk-callback-duplicate-metadata` | `stk_callback` | Duplicate metadata names resolve FIRST-WINS | green everywhere |
 | `stk-callback-amount-as-string` | `stk_callback` | A numeric metadata STRING is the same money as the number ("100" vs 100) | green everywhere |
+| `stk-callback-amount-decimal-string` | `stk_callback` | `"100.00"` is the same whole KES as `100` | green everywhere |
 | `stk-callback-amount-not-plain-decimal` | `stk_callback` | The metadata value stays the string `"1e3"` — a value the plain-decimal grammar rejects — and matches the expectation textually | green everywhere |
 | `balance-over-2p53` | `balance_segment` | A balance beyond 2**53 is SKIPPED and counted, never returned rounded | green everywhere |
 | `error-envelope-numeric-code` | `error_envelope` | A numeric `errorCode` is coerced to its wire string form | green everywhere |

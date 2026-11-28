@@ -208,7 +208,7 @@ def test_money_round_trips_without_cent_loss(value_json, want):
     True, False, {"a": 1}, [10.10], None,
 ])
 def test_oversized_and_hostile_money_rejected(raw):
-    """The magnitude cap is symmetric: every path refuses the same things."""
+    """Every path refuses the same hostile magnitudes and signs."""
     assert coerce_amount(raw) is None, raw
 
 
