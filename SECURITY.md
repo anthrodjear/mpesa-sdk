@@ -122,11 +122,11 @@ Brief guidance when integrating this SDK:
 
 ## Security Audit
 
-> **⚠️ HISTORICAL MEASUREMENT — v0.5.1, NOT the current 0.7.1 release.** The
+> **⚠️ HISTORICAL MEASUREMENT — v0.5.1, NOT the current release.** The
 > capability counts in the table below are reproduced from the
 > [historical v0.5.1 Capslock report](docs/security-audit.md). They were
 > measured against `go/` at `v0.5.1` and have **not** been re-measured for
-> `0.7.1`. In particular, the **B2B Express Checkout, Tax Remittance and
+> not re-measured for `0.8.0`. In particular, the **B2B Express Checkout, Tax Remittance and
 > Bill Manager** code paths that shipped in `0.7.0` are **not included** in
 > these numbers. Treat the table as a historical baseline only — it is not a
 > statement about the current release's capability footprint, and no new
