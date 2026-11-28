@@ -256,7 +256,10 @@ describe("coerceAmount refuses zero and negative money", () => {
   });
 
   it("still accepts canonical positive amounts", () => {
-    expect(coerceAmount("10.50")).toBe(10.5);
+    expect(coerceAmount("10.50")).toBeNull();
+    expect(coerceAmount("0.01")).toBeNull();
+    expect(coerceAmount("100.00")).toBe(100);
+    expect(coerceAmount(100.00)).toBe(100);
     expect(coerceAmount(250_000)).toBe(250_000);
   });
 });

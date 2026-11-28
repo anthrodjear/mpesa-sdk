@@ -55,11 +55,11 @@ describe("phase-3 audit: callback token fails closed on non-strings", () => {
 });
 
 describe("phase-3 audit: coercion parity with Go/Python", () => {
-  it("coerceAmount applies the 2dp shape gate to numbers too", () => {
-    expect(coerceAmount(1.123456)).toBeNull(); // sub-cent noise refused
+  it("coerceAmount applies the whole-KES shape gate to numbers too", () => {
+    expect(coerceAmount(1.123456)).toBeNull(); // fractional KES refused
     expect(coerceAmount(1e21)).toBeNull(); // exponent form refused
-    expect(coerceAmount("10.50")).toBe(10.5);
-    expect(coerceAmount(10.5)).toBe(10.5);
+    expect(coerceAmount("10.50")).toBeNull(); // fractional KES is not money
+    expect(coerceAmount(10.5)).toBeNull(); // fractional KES is not money
   });
 
   it("coerceInt accepts 2147483647 (INT32_MAX is a legitimate value)", () => {
