@@ -125,7 +125,10 @@ jobs:
             echo "::error::Neither the GitHub App (PROMOTE_APP_CLIENT_ID/PROMOTE_APP_PRIVATE_KEY) nor PROMOTE_PAT is configured; promotion cannot authenticate."
             exit 1
           fi
-          echo "::add-mask::$PROMOTE_PAT"
+          # Do NOT explicitly ::add-mask:: this value: repository secrets are
+          # already redacted in logs by GitHub, and the runner then SKIPS the
+          # job output named 'token' ("may contain secret"), which leaves the
+          # write token empty in the downstream job (401 Bad credentials).
           echo "::notice::Using temporary PROMOTE_PAT fallback; configure the GitHub App and remove this fallback."
           echo "token=$PROMOTE_PAT" >> "$GITHUB_OUTPUT"
 
