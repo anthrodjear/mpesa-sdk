@@ -181,7 +181,8 @@ export function coerceAmount(value: unknown): number | null {
   if (typeof value === "boolean") return null;
   if (typeof value === "number") {
     if (!Number.isFinite(value) || Math.abs(value) > MAX_AMOUNT) return null;
-    if (!AMOUNT_RE.test(String(value))) return null;
+    // AMOUNT_RE gates wire STRINGS; numeric values are bounded by MAX_AMOUNT
+    // here, so 1e12 (whose String form has 13 digits) is accepted at the cap.
     return Number.isInteger(value) && value > 0 ? value : null;
   }
   if (typeof value === "string") {

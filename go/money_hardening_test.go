@@ -49,6 +49,7 @@ func TestSTKCallbackAmountAcceptsSupportedShapes(t *testing.T) {
 		{"12 digit string", `"999999999999"`, 999_999_999_999},
 		{"leading zeros string", `"000000000100"`, 100},
 		{"exact upper bound as integer", `1000000000000`, 1_000_000_000_000},
+		{"exact cap as float token", `1e12`, 1_000_000_000_000},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
