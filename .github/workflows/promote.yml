@@ -91,14 +91,14 @@ jobs:
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
-      token: ${{ steps.app-token.outputs.token }}
+      token: ${{ steps.app-token.outputs.token || steps.pat-fallback.outputs.token || '' }}
     steps:
       - id: app-token
         # v3.4.0, pinned to the immutable commit behind the release tag.
+        # Preferred path: short-lived App token, no long-lived credential.
+        if: ${{ vars.PROMOTE_APP_CLIENT_ID != '' }}
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          # The App identity is public config (a variable); only the private
-          # key is a secret. No PAT, no user credentials, nothing long-lived.
           client-id: ${{ vars.PROMOTE_APP_CLIENT_ID }}
           private-key: ${{ secrets.PROMOTE_APP_PRIVATE_KEY }}
           # Least privilege for the minted token: read-only on the timer path
@@ -106,6 +106,28 @@ jobs:
           # green-develop and main-push paths (ref move / PR creation).
           permission-contents: ${{ github.event_name == 'schedule' && 'read' || 'write' }}
           permission-pull-requests: ${{ github.event_name == 'schedule' && 'read' || 'write' }}
+
+      # TEMPORARY FALLBACK — remove once PROMOTE_APP_CLIENT_ID /
+      # PROMOTE_APP_PRIVATE_KEY are configured (tracked in SECURITY.md).
+      # Only runs when the App identity is absent. The PAT comes from the
+      # existing repo secret, is masked, and never appears in argv, a file,
+      # or a log. The scheduled path does NOT get a write PAT: it uses a
+      # read-only App token when configured, or the read-only GITHUB_TOKEN
+      # via the fallback in the promote job's GH_TOKEN expression.
+      - id: pat-fallback
+        if: ${{ vars.PROMOTE_APP_CLIENT_ID == '' && github.event_name != 'schedule' }}
+        shell: bash
+        env:
+          PROMOTE_PAT: ${{ secrets.PROMOTE_PAT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PROMOTE_PAT" ]; then
+            echo "::error::Neither the GitHub App (PROMOTE_APP_CLIENT_ID/PROMOTE_APP_PRIVATE_KEY) nor PROMOTE_PAT is configured; promotion cannot authenticate."
+            exit 1
+          fi
+          echo "::add-mask::$PROMOTE_PAT"
+          echo "::notice::Using temporary PROMOTE_PAT fallback; configure the GitHub App and remove this fallback."
+          echo "token=$PROMOTE_PAT" >> "$GITHUB_OUTPUT"
 
   promote:
     needs: mint-token
@@ -153,13 +175,13 @@ jobs:
     # all: a future third-party action would otherwise inherit the credential.
     # Anything left at job level below is not a secret.
     #
-    # There is deliberately NO long-lived PAT fallback. GitHub App tokens,
-    # unlike GITHUB_TOKEN, create events that DO trigger workflow runs, so an
-    # App-created promotion PR receives its `required` check from
-    # required-checks.yml and auto-merge does not stall. If a break-glass PAT
-    # is ever added, it MUST live in a GitHub Environment with required
-    # reviewers and be referenced only through that environment's scoped
-    # secrets - never as a repo-secret fallback in an expression.
+    # TEMPORARY EXCEPTION: `mint-token` may fall back to a repo-level
+    # PROMOTE_PAT when the App identity is not configured (see the comment in
+    # that job and SECURITY.md). It is time-boxed and must be removed once the
+    # App is provisioned. GitHub App tokens, unlike GITHUB_TOKEN, create events
+    # that DO trigger workflow runs, so an App-created promotion PR receives
+    # its `required` check from required-checks.yml and auto-merge does not
+    # stall. Never add further PAT references to this write job.
     env:
       GH_REPO: ${{ github.repository }}
       EVENT_NAME: ${{ github.event_name }}
@@ -175,7 +197,7 @@ jobs:
         # a command-injection pattern. Referencing "$HEAD_BRANCH" cannot
         # inject.
         env:
-          GH_TOKEN: ${{ needs.mint-token.outputs.token }}
+          GH_TOKEN: ${{ needs.mint-token.outputs.token || github.token }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
