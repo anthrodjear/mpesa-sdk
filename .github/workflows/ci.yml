@@ -1,12 +1,12 @@
 name: CI
 on:
-  # Push runs on `develop` only. A commit reaching `main` has already been
-  # tested twice - once on the develop push, once on the develop->main pull
-  # request - and nothing merges into `main` except promote.yml, which only
-  # does so after those go green. Re-running on the main push was a third
-  # full Go+Python+TypeScript+security cycle per release for no added safety.
+  # Push runs on `develop` AND `main`. The `main` run is not redundant: PR
+  # checks are reported on the PR head SHA, not on the merge commit pushed to
+  # main, so promote.yml's reverse-sync (which verifies the four contexts on
+  # the pushed SHA before fast-forwarding develop) would otherwise never see
+  # any checks and skip for exactly the direct-to-main case it protects.
   push:
-    branches: [develop]
+    branches: [develop, main]
   # The pull_request run is NOT redundant: `required-checks.yml` is the gate
   # `Protect main` requires, and a push run must never be able to satisfy it.
   pull_request:
@@ -131,7 +131,7 @@ jobs:
       - name: Published registry parity (informational)
         # The repository's five literals agree, but publication is a separate,
         # explicitly authorised act. Report the three live registry versions so
-        # a lag (e.g. code at 0.10.0 while a registry still reports 0.9.0) is visible on
+        # a lag (e.g. code at 0.10.1 while a registry still reports 0.9.0) is visible on
         # every run instead of silently drifting. Informational only: registry
         # availability must not fail unrelated PRs.
         continue-on-error: true

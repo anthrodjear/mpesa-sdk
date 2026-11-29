@@ -2,6 +2,11 @@
 
 _Nothing yet._
 
+# 0.10.1 (2026-11-29)
+
+- **Release-CI corrections only.** The first `0.10.0` publish runs failed before upload because of two verification bugs: a `tar | grep -q` pipeline tripped `pipefail` with SIGPIPE in the PyPI artifact check, and the npm pack step checked a repo-relative tarball path after already `cd`-ing into `typescript/`. Both checks are now deterministic, and CodeQL's 9 high-severity cache-poisoning alerts were resolved by making both publish workflows tag-only (no `workflow_dispatch`). No runtime SDK behaviour or wire contract changed.
+- **Coordinated 0.10.1 bump** across all six version literals and the mirrored Python changelog. Publishing remains CI-only and tag-triggered; no manual upload path exists.
+
 # 0.10.0 (2026-11-29)
 
 - **Go injected transports gain a narrow opt-in.** `NewClient` still fails closed by default when an injected `http.RoundTripper` cannot be inspected for TLS verification; the new `Config.AllowOpaqueHTTPTransport` (default `false`) lets callers of genuinely opaque wrappers accept that risk explicitly. It does **not** relax the refusal of insecure TLS on an inspectable transport or an insecure process-wide `http.DefaultTransport`, the trusted base-URL allowlist, or `TLSPinningEnabled`'s refusal of custom/wrapped `RoundTripper`s. Injected `*http.Transport`s (including `TLSClientConfig`) are cloned so post-construction mutation cannot weaken TLS. Documented in `SECURITY.md`.

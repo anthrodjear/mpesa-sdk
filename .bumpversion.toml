@@ -1,0 +1,102 @@
+# Single-command SemVer bumping. Run from the repository root:
+#   bump-my-version bump --verbose patch     # or: minor | major
+# Rehearse first:
+#   bump-my-version bump --dry-run --verbose patch
+#
+# bump-my-version rewrites `current_version` here automatically on a real bump.
+# It only edits files: no commit, no tag, no push. Tagging is a separate,
+# owner-issued step performed AFTER the bump is merged to main — see the
+# "Releasing" runbook in CONTRIBUTING.md.
+
+[tool.bumpversion]
+current_version = "0.10.1"
+
+# Strict X.Y.Z only: the publish workflows reject prerelease/build suffixes,
+# so SemVer prereleases are deliberately not a supported bump shape here.
+parse = '(?P<major>0|[1-9]\d*)\.(?P<minor>0|[1-9]\d*)\.(?P<patch>0|[1-9]\d*)'
+serialize = ["{major}.{minor}.{patch}"]
+
+# A bump is a reviewable diff on a clean tree, not a commit made by the tool.
+allow_dirty = false
+commit = false
+
+# TAGGING IS DISABLED ON PURPOSE.
+# A past release failed because a tag was cut from a stale main commit. The
+# owner verifies HEAD == origin/main and pushes both tags by hand after merge:
+#   vX.Y.Z       -> PyPI and npm publish (workflows trigger on "v*")
+#   go/vX.Y.Z    -> Go module github.com/anthrodjear/mpesa-sdk/go
+# Do not enable tag/push here: tag_name = "v{new_version}" would emit only the
+# root tag and publishing would no longer be an explicit owner action.
+tag = false
+# tag_name = "v{new_version}"
+# push = false
+
+# Authoritative literals. Each search is literal (regex = false by default)
+# and scoped to one exact occurrence; no broad "{current_version}" sweep.
+# CHANGES.md / python/CHANGES.md move only the top "# Unreleased" heading —
+# historical release sections and docs badges are intentionally untouched.
+
+[[tool.bumpversion.files]]
+filename = "go/version.go"
+search = 'const Version = "{current_version}"'
+replace = 'const Version = "{new_version}"'
+
+[[tool.bumpversion.files]]
+filename = "python/setup.py"
+search = 'setup(version="{current_version}")'
+replace = 'setup(version="{new_version}")'
+
+[[tool.bumpversion.files]]
+filename = "python/pyproject.toml"
+search = 'version = "{current_version}"'
+replace = 'version = "{new_version}"'
+
+[[tool.bumpversion.files]]
+filename = "python/mpesa/__init__.py"
+search = '__version__ = "{current_version}"'
+replace = '__version__ = "{new_version}"'
+
+[[tool.bumpversion.files]]
+filename = "typescript/package.json"
+search = '"version": "{current_version}",'
+replace = '"version": "{new_version}",'
+
+# package-lock.json carries two copies of the SDK version AND many unrelated
+# 0.10.x strings (e.g. "@tybys/wasm-util": "^0.10.3" and "node": ">=0.10.0").
+# Both entries below are anchored to their surrounding lines so only the two
+# package versions move. Do not replace these with one bare version search.
+[[tool.bumpversion.files]]
+filename = "typescript/package-lock.json"
+search = '''"version": "{current_version}",
+  "lockfileVersion": 3,'''
+replace = '''"version": "{new_version}",
+  "lockfileVersion": 3,'''
+
+[[tool.bumpversion.files]]
+filename = "typescript/package-lock.json"
+search = '''"name": "@mpesa-sdk/core",
+      "version": "{current_version}",
+      "license": "MIT",'''
+replace = '''"name": "@mpesa-sdk/core",
+      "version": "{new_version}",
+      "license": "MIT",'''
+
+[[tool.bumpversion.files]]
+filename = "typescript/src/index.ts"
+search = 'export const VERSION = "{current_version}";'
+replace = 'export const VERSION = "{new_version}";'
+
+# The new heading keeps the date format used by the existing release sections.
+[[tool.bumpversion.files]]
+filename = "CHANGES.md"
+search = '# Unreleased'
+replace = '''# {new_version} ({now:%Y-%m-%d})
+
+# Unreleased'''
+
+[[tool.bumpversion.files]]
+filename = "python/CHANGES.md"
+search = '# Unreleased'
+replace = '''# {new_version} ({now:%Y-%m-%d})
+
+# Unreleased'''

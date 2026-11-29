@@ -149,16 +149,24 @@ jobs:
           cd python
           sdist="$(ls -1 dist/*.tar.gz)"
           wheel="$(ls -1 dist/*.whl)"
+          # `producer | grep -q` makes grep exit early; with pipefail the
+          # producer's SIGPIPE (141) is falsely reported as "file missing".
+          # Materialise the listings first so the check is deterministic.
+          sdist_list="$(mktemp)"
+          wheel_list="$(mktemp)"
+          metadata="$(mktemp)"
+          tar -tzf "$sdist" > "$sdist_list"
+          unzip -l "$wheel" | awk '{print $4}' > "$wheel_list"
+          unzip -p "$wheel" "*/METADATA" > "$metadata"
           for f in LICENSE CHANGES.md; do
-            tar -tzf "$sdist" | grep -q "/${f}$" \
+            grep -q "/${f}$" "$sdist_list" \
               || { echo "::error file=${f}::${f} is missing from ${sdist}"; exit 1; }
-            unzip -l "$wheel" | awk '{print $4}' | grep -q "/${f}$" \
+            grep -q "/${f}$" "$wheel_list" \
               || { echo "::error file=${f}::${f} is missing from ${wheel}"; exit 1; }
           done
-          tar -tzf "$sdist" | grep -q "/README.md$" \
+          grep -q "/README.md$" "$sdist_list" \
             || { echo "::error file=README.md::README.md is missing from ${sdist}"; exit 1; }
-          unzip -p "$wheel" "*/METADATA" \
-            | grep -q "^Description-Content-Type: text/markdown$" \
+          grep -q "^Description-Content-Type: text/markdown$" "$metadata" \
             || { echo "::error::the wheel METADATA carries no markdown long description"; exit 1; }
           echo "LICENSE and CHANGES.md in ${sdist} and ${wheel}; README.md in ${sdist}; long description in the wheel METADATA"
 

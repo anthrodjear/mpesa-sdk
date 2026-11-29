@@ -31,6 +31,21 @@ on:
   schedule:
     - cron: '17 * * * *'
 
+  # Trigger C - the reverse-sync safety net. A commit that reaches `main` by
+  # any route (a normal promotion merge, a `hotfix/*` merge, or a maintainer
+  # acting directly) fires the `reverse-sync` job below. It heals the
+  # main->develop drift that direct-to-main releases leave behind, but ONLY
+  # after the four CI checks are green for that exact SHA and ONLY by a
+  # fast-forward when develop is an ancestor of main. A diverged develop is
+  # never force-pushed: a reviewable sync PR is opened instead.
+  #
+  # This is deliberately a `push`, not another `workflow_run`: the checks we
+  # care about are the ones attached to the commit that actually landed on
+  # main, and a push carries that exact SHA. It is also the only way to see
+  # a direct push/merge that never had a promotion `workflow_run` at all.
+  push:
+    branches: [main]
+
 concurrency:
   group: promote-develop-main
   cancel-in-progress: false
@@ -42,6 +57,11 @@ concurrency:
 permissions:
   contents: read
   pull-requests: read
+  # `reverse-sync` reads the four CI check runs on the pushed main SHA with
+  # the automatic GITHUB_TOKEN. `GET /commits/{ref}/check-runs` needs
+  # "Checks: read"; `contents: read` does NOT imply it. Read-only, like every
+  # other token use in this workflow.
+  checks: read
 
 jobs:
   # A short-lived GitHub App installation token replaces the old long-lived
@@ -57,8 +77,14 @@ jobs:
   # report-only and has no business holding a write credential.
   mint-token:
     # Same three-clause fork guard as the promote job. A fork-triggered run
-    # must not even mint a maintainer-grade token.
+    # must not even mint a maintainer-grade token. The `push` disjunct is for
+    # the reverse-sync job only: `on.push.branches` already restricts it to
+    # this repository's `main`, and the ref check is repeated below as
+    # defence in depth. A main push needs a WRITE token (it may move the
+    # develop ref or open a sync PR); the schedule path stays read-only via
+    # the expressions in `permission-*` below.
     if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       github.event_name == 'schedule' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_branch == 'develop' &&
@@ -75,8 +101,9 @@ jobs:
           # key is a secret. No PAT, no user credentials, nothing long-lived.
           client-id: ${{ vars.PROMOTE_APP_CLIENT_ID }}
           private-key: ${{ secrets.PROMOTE_APP_PRIVATE_KEY }}
-          # Least privilege for the minted token, and read-only on the timer
-          # path - a scheduled run only reads refs to report drift.
+          # Least privilege for the minted token: read-only on the timer path
+          # (a scheduled run only reads refs to report drift), write on the
+          # green-develop and main-push paths (ref move / PR creation).
           permission-contents: ${{ github.event_name == 'schedule' && 'read' || 'write' }}
           permission-pull-requests: ${{ github.event_name == 'schedule' && 'read' || 'write' }}
 
@@ -96,6 +123,10 @@ jobs:
     # scheduled path below never opens or merges a pull request and never moves
     # a ref - it is report-only. The fork guard still holds in full for every
     # `workflow_run` event.
+    #
+    # `push` is intentionally NOT a disjunct here. A main push is handled by
+    # the separate `reverse-sync` job at the end of this file; this job's
+    # develop->main promotion logic must never run on a main push.
     if: >-
       github.event_name == 'schedule' ||
       (github.event.workflow_run.conclusion == 'success' &&
@@ -617,3 +648,267 @@ jobs:
             sleep "$SLEEP_FOR"
           done
           echo "Promotion complete."
+
+  # -------------------------------------------------------------------------
+  # Reverse sync: heal main -> develop drift after ANY commit reaches main.
+  #
+  # WHY: direct-to-main releases (and hotfix merges) leave develop behind main
+  # forever, because the normal promotion only moves develop when a green CI
+  # run on develop happens to fire `promote` afterwards. This job is the
+  # safety net. It is deliberately a `push`-triggered job, never a scheduled
+  # one: a timer must never move a ref without review (the schedule path
+  # above stays report-only).
+  #
+  # SAFETY ORDER (all of these must hold before any write):
+  #   1. go/python/typescript/security are ALL `success` for the exact pushed
+  #      main SHA, read with the read-only GITHUB_TOKEN.
+  #   2. main still points at that SHA (no stale push winning a race).
+  #   3. develop is an ANCESTOR of main (compare main...develop is `behind`
+  #      with 0 ahead) -> a strict fast-forward is possible.
+  #   4. develop has not moved since the comparison (TOCTOU re-check).
+  # Then a SINGLE PATCH moves develop with `force=false`, so the GitHub API
+  # itself rejects anything that is not a genuine fast-forward. If develop
+  # has commits main lacks, nothing is force-pushed: a reviewable
+  # `sync/main-to-develop` PR is opened instead.
+  #
+  # NO LOOP: fast-forwarding develop fires CI on develop, which fires this
+  # workflow's `workflow_run` path again. That path already treats identical
+  # develop/main trees as a clean no-op (see the `identical` branch above),
+  # so it does not re-promote, re-open a PR, or move a ref. The push here does
+  # not fire this job again (this job triggers on push to MAIN only).
+  #
+  # CREDENTIAL SHAPE (same pattern as `promote`): the only `uses:` in this
+  # workflow remains the pinned first-party action in `mint-token`. This job
+  # has NO `uses:` steps, and the write-capable App token is injected into
+  # this ONE step alone. All verification reads use the read-only
+  # GITHUB_TOKEN (`READ_TOKEN`), so a future third-party action inserted here
+  # could not be handed the write credential by job-level `env:`.
+  reverse-sync:
+    needs: mint-token
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Sync main back to develop when safe
+        env:
+          GH_REPO: ${{ github.repository }}
+          PUSH_SHA: ${{ github.sha }}
+          # Write-capable App token, scoped to THIS step. Used only for the
+          # ref PATCH and the sync PR creation.
+          GH_TOKEN: ${{ needs.mint-token.outputs.token }}
+          # Read-only automatic token for all verification queries. `gh`
+          # normally authenticates with GH_TOKEN, so reads pass an explicit
+          # Authorization header to use this one instead.
+          READ_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          api_read() {
+            gh api \
+              -H "Authorization: Bearer $READ_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$@"
+          }
+
+          echo "Reverse sync: main push ${PUSH_SHA}"
+
+          # -----------------------------------------------------------------
+          # 1. CI gate. The four job names are the bare check contexts ci.yml
+          # produces (no `name:` override on those jobs). Using the same
+          # "every run under an expected name must succeed" rule as
+          # required-checks.yml is deliberately conservative: a second, red
+          # run under one of these names holds the sync rather than letting a
+          # green run hide it.
+          # -----------------------------------------------------------------
+          EXPECTED='["go","python","typescript","security"]'
+          READY=0
+          DETAIL="no check runs were read"
+          for attempt in 1 2 3; do
+            if PAGES=$(api_read "repos/$GH_REPO/commits/$PUSH_SHA/check-runs?per_page=100" --paginate 2>/dev/null); then
+              if VERDICT=$(printf '%s\n' "$PAGES" | jq -s -c --argjson want "$EXPECTED" '
+                  (map(.check_runs // []) | add // []) as $runs
+                  | [ $runs[] | select(.name as $n | $want | index($n)) ] as $mine
+                  | {
+                      missing: [ $want[] as $n
+                                 | select( ([ $mine[] | select(.name == $n) ] | length) == 0 )
+                                 | $n ],
+                      pending: [ $mine[] | select(.status != "completed") | .name ],
+                      failed:  [ $mine[] | select(.status == "completed"
+                                                  and (.conclusion // "") != "success") | .name ]
+                    }' 2>/dev/null); then
+                MISSING=$(printf '%s' "$VERDICT" | jq -r '.missing | join(", ")')
+                PENDING=$(printf '%s' "$VERDICT" | jq -r '.pending | join(", ")')
+                FAILED=$(printf '%s' "$VERDICT" | jq -r '.failed | join(", ")')
+                DETAIL="missing=[${MISSING:-none}] pending=[${PENDING:-none}] failed=[${FAILED:-none}]"
+                if [ -z "$MISSING$PENDING$FAILED" ]; then
+                  READY=1
+                  break
+                fi
+              fi
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 10
+            fi
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "::warning::Reverse sync skipped: go/python/typescript/security are not all success for main SHA ${PUSH_SHA} (${DETAIL}). develop was not moved and no pull request was opened."
+            {
+              echo "### Reverse sync (main -> develop): SKIPPED - CI not green for pushed SHA"
+              echo
+              echo "- main SHA:  \`${PUSH_SHA}\`"
+              echo "- Checks:    ${DETAIL}"
+              echo "- develop was **not** moved; no pull request was opened."
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "CI gate passed: go/python/typescript/security all success for ${PUSH_SHA}."
+
+          # -----------------------------------------------------------------
+          # 2. Read the current graph and trees. `compare/main...develop` uses
+          # main as base and develop as head: `behind` with 0 ahead means
+          # develop is an ancestor of main (fast-forwardable); `diverged`
+          # means develop has commits main lacks.
+          # -----------------------------------------------------------------
+          if ! BEFORE=$(api_read "repos/$GH_REPO/compare/main...develop" --jq '"\(.status) \(.ahead_by) \(.behind_by)"' 2>&1); then
+            echo "::warning::Reverse sync skipped: could not compare main...develop (${BEFORE}). develop was not moved."
+            exit 0
+          fi
+          read -r STATUS AHEAD BEHIND <<< "$BEFORE"
+          echo "compare main...develop: ${BEFORE}"
+
+          MAIN_INFO=$(api_read "repos/$GH_REPO/commits/main" --jq '"\(.sha) \(.commit.tree.sha)"')
+          read -r MAIN_SHA MAIN_TREE <<< "$MAIN_INFO"
+          DEVELOP_INFO=$(api_read "repos/$GH_REPO/commits/develop" --jq '"\(.sha) \(.commit.tree.sha)"')
+          read -r DEVELOP_SHA DEVELOP_TREE <<< "$DEVELOP_INFO"
+          echo "main    ${MAIN_SHA} (tree ${MAIN_TREE})"
+          echo "develop ${DEVELOP_SHA} (tree ${DEVELOP_TREE})"
+
+          # A newer push to main landed while this job queued. Do not move
+          # develop onto a stale commit; the newer push fires its own run.
+          if [ "$MAIN_SHA" != "$PUSH_SHA" ]; then
+            echo "::notice::main is now ${MAIN_SHA}, not the pushed ${PUSH_SHA}. Skipping so develop is not moved onto a stale commit; the newer push runs its own reverse sync."
+            exit 0
+          fi
+
+          if [ "$STATUS" = "identical" ]; then
+            echo "develop already points at main (${DEVELOP_SHA}) - no reverse sync needed."
+            {
+              echo "### Reverse sync (main -> develop): no-op"
+              echo
+              echo "- develop and main are identical at \`${DEVELOP_SHA:0:7}\`."
+              echo "- No ref was moved and no pull request was opened."
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$STATUS" = "ahead" ]; then
+            echo "::notice::develop is ahead of main (ahead_by=${AHEAD}, behind_by=${BEHIND}) - it already contains main's commit, so there is nothing to fast-forward. develop was not moved."
+            exit 0
+          fi
+
+          if [ "$STATUS" = "behind" ] && [ "$AHEAD" = "0" ]; then
+            echo "develop is ${BEHIND} commit(s) behind main with 0 ahead - it is an ancestor of main, so a fast-forward is safe."
+            echo "Proposed fast-forward: develop ${DEVELOP_SHA} -> ${MAIN_SHA}"
+
+            # TOCTOU guard: re-read develop immediately before the write.
+            CUR_DEVELOP=$(api_read "repos/$GH_REPO/commits/develop" --jq '.sha')
+            if [ "$CUR_DEVELOP" != "$DEVELOP_SHA" ]; then
+              echo "::notice::develop moved to ${CUR_DEVELOP} during this run, so the comparison no longer applies. develop was not moved; a later push re-evaluates."
+              exit 0
+            fi
+
+            # The write uses the App token (GH_TOKEN), not GITHUB_TOKEN: App
+            # ref updates generate the push event that fires CI on develop.
+            # `force=false` makes the API itself refuse a non-fast-forward.
+            if NEW_DEVELOP=$(gh api --method PATCH "repos/$GH_REPO/git/refs/heads/develop" \
+              -F sha="$MAIN_SHA" -F force=false --jq '.object.sha' 2>&1); then
+              if [ "$NEW_DEVELOP" != "$MAIN_SHA" ]; then
+                echo "::error::PATCH returned develop=${NEW_DEVELOP}, expected ${MAIN_SHA} - the ref did not move as intended."
+                exit 1
+              fi
+            else
+              # A concurrent run may already have performed the same move.
+              # Only that exact outcome is benign; anything else fails loud.
+              CUR_DEVELOP=$(api_read "repos/$GH_REPO/commits/develop" --jq '.sha' || echo unknown)
+              if [ "$CUR_DEVELOP" = "$MAIN_SHA" ]; then
+                echo "::notice::develop was already advanced to ${MAIN_SHA} by a concurrent run. Treating as complete."
+              else
+                echo "::error::Fast-forward PATCH failed (${NEW_DEVELOP}); develop is at ${CUR_DEVELOP}, expected ${MAIN_SHA}. No force-push was attempted."
+                exit 1
+              fi
+            fi
+
+            AFTER=$(api_read "repos/$GH_REPO/compare/main...develop" --jq '"\(.status) \(.ahead_by) \(.behind_by)"')
+            {
+              echo "### Reverse sync (main -> develop): fast-forwarded"
+              echo
+              echo "- develop \`${DEVELOP_SHA:0:7}\` -> \`${MAIN_SHA:0:7}\` (force=false)."
+              echo "- main tree \`${MAIN_TREE}\`, develop tree \`${DEVELOP_TREE}\`."
+              echo "- before: \`${BEFORE}\`; after: \`${AFTER}\`."
+              echo "- CI gate: go/python/typescript/security all success for \`${PUSH_SHA}\`."
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Reverse sync complete: develop is at ${MAIN_SHA}."
+            exit 0
+          fi
+
+          # -----------------------------------------------------------------
+          # 3. Diverged (or an unrecognised shape): NEVER force-push. Open a
+          # reviewable main -> develop PR with the tree facts, unless one is
+          # already open (then emit a notice and open nothing).
+          # -----------------------------------------------------------------
+          if [ "$STATUS" != "diverged" ]; then
+            echo "::notice::Reverse sync skipped: compare main...develop returned '${STATUS}' (${BEFORE}), which is not safely fast-forwardable. develop was not moved."
+            exit 0
+          fi
+
+          echo "diverged (ahead_by=${AHEAD}, behind_by=${BEHIND}): a fast-forward would discard develop commits. Opening a sync PR instead."
+
+          EXISTING=""
+          if FOUND=$(api_read -X GET "repos/$GH_REPO/pulls" \
+            -f state=open -f base=develop -f head="$GH_REPO:main" \
+            --jq '.[0].number // empty' 2>/dev/null); then
+            EXISTING="$FOUND"
+          fi
+          if [ -n "$EXISTING" ]; then
+            echo "::notice::A sync/main-to-develop PR is already open (#${EXISTING}). No duplicate PR was opened and no ref was moved."
+            {
+              echo "### Reverse sync (main -> develop): sync PR already open"
+              echo
+              echo "- Existing PR: #${EXISTING}"
+              echo "- compare main...develop: \`${BEFORE}\` (ahead_by=${AHEAD}, behind_by=${BEHIND})"
+              echo "- develop was **not** moved and no duplicate PR was opened."
+              echo
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          BODY=$(printf '%s\n' \
+            "Reverse sync safety net: main cannot be fast-forwarded onto develop because the branches have diverged. This PR merges main into develop so the release lands back on the integration branch without discarding develop commits." \
+            "" \
+            "- main SHA: ${MAIN_SHA} (tree ${MAIN_TREE})" \
+            "- develop SHA: ${DEVELOP_SHA} (tree ${DEVELOP_TREE})" \
+            "- compare main...develop: ${BEFORE} (ahead_by=${AHEAD}, behind_by=${BEHIND})" \
+            "- CI gate: go/python/typescript/security all success for ${PUSH_SHA}" \
+            "" \
+            "Inspect the full tree diff: https://github.com/${GH_REPO}/compare/develop...main" \
+            "" \
+            "Automation did not force-move any ref. Review and merge this PR by hand.")
+          NEW_PR=$(gh api --method POST "repos/$GH_REPO/pulls" \
+            -f title="sync: main -> develop (reverse sync)" \
+            -f head="main" -f base="develop" -f body="$BODY" \
+            --jq '.number')
+          echo "::notice::Opened sync PR #${NEW_PR} (main -> develop) because develop has diverged. No ref was force-moved."
+          {
+            echo "### Reverse sync (main -> develop): PR opened"
+            echo
+            echo "- New PR: #${NEW_PR} (base \`develop\`, head \`main\`)"
+            echo "- compare main...develop: \`${BEFORE}\` (ahead_by=${AHEAD}, behind_by=${BEHIND})"
+            echo "- main tree \`${MAIN_TREE}\` vs develop tree \`${DEVELOP_TREE}\`."
+            echo "- develop was **not** moved; the merge is left to human review."
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"

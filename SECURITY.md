@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-The source tree tracks `0.10.0` in all three engines; the last published release is `0.9.0` (npm/Go publication of `0.10.0` is a separate, explicitly authorised owner action). Security fixes are applied to the **latest line only** — older patch lines do not receive backports.
+The source tree tracks `0.10.1` in all three engines; the last published release is `0.9.0` (npm/Go publication of `0.10.1` is a separate, explicitly authorised owner action). Security fixes are applied to the **latest line only** — older patch lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|
@@ -30,11 +30,14 @@ Please use GitHub's private vulnerability reporting — the **"Report a vulnerab
 
 ### Branch promotion
 
-Promotion is fully automated and runs on every green `develop` build.
+The intended flow is **PR → `develop` → CI → promote to `main`**. Promotion is fully automated and runs on every green `develop` build; direct merges into `main` are the exception, not the rule.
 
-- **`develop` is the integration branch.** All changes land there; it is the only branch with automated promotion.
+- **`develop` is the integration branch.** All normal changes land there; it is the only branch with automated promotion. `main` receives code by promotion from `develop` (or by an explicit hotfix — see below), never by a feature branch opening a PR straight into it.
 - **Owner approves into `develop`.** Nothing merges to `develop` without either an owner review or the single narrow automated exception below (Dependabot patch bumps of development dependencies only). Read the next sentence together with the *Dependency update automation* section: "nothing merges without owner review" means no **human-authored** change and no **production/GitHub Actions** change bypasses review — the only self-merging class is the development-dependency patch bump described there. Everything else, including every `.github/` change, requires an owner review.
-- **Green CI auto-promotes `develop` to `main`.** When the `go`, `python`, `typescript` and `security` jobs pass on `develop`, `.github/workflows/promote.yml` opens (or reuses) a `develop` → `main` pull request and enables auto-merge, which merges once the required checks are green. The `security` job (govulncheck / bandit / npm audit) is a hard gate, not advisory — a real vulnerability finding blocks the promotion.
+- **A `flow` check enforces the direction into `main`.** `.github/workflows/branch-policy.yml` runs on `pull_request` into `main` only and reports the bare check context `flow`. It passes only when the PR head is `develop` (the normal promotion path) or matches `hotfix/*`. It never checks out or executes PR code and uses a read-only token. **This check only blocks merges once the owner adds `flow` as a required status check in the `Protect main` ruleset** — see *Required checks and gate integrity* below.
+- **Hotfix escape hatch.** A genuine emergency may merge a `hotfix/<description>` branch directly into `main`; that is the one head-ref pattern `flow` permits besides `develop`. It still needs normal review and all required checks. Because a hotfix lands on `main` without first going through `develop`, follow up by merging `main` back into `develop` (or let the reverse-sync safety net below do it when safe) so the integration branch does not fall behind.
+- **Green CI auto-promotes `develop` to `main`.** When the `go`, `python`, `typescript` and `security` jobs pass on `develop`, `.github/workflows/promote.yml` opens (or reuses) a `develop` → `main` pull request and enables auto-merge, which merges once the required checks are green. The `security` job (govulncheck / bandit / npm audit) is a hard gate, not advisory — a real vulnerability finding blocks the promotion. `ci.yml` deliberately does **not** re-run on pushes to `main`, so a commit that reaches `main` directly has no fresh CI of its own; the reverse-sync gate below checks the CI runs attached to that exact SHA.
+- **Reverse-sync safety net heals `main` → `develop` drift.** `promote.yml` also triggers on a `push` to `main`. Its `reverse-sync` job first verifies that `go`, `python`, `typescript` and `security` are **all `success` for that exact pushed SHA** (using a read-only token); only then may it move a ref. When `develop` is an ancestor of `main` it fast-forwards `develop` to `main` with `force=false`, using the same short-lived App token pattern below. If `develop` has commits that are not on `main` (diverged), it does **not** force-push: it opens a `sync: main -> develop` pull request with the tree-diff details for human review, or emits a notice and opens nothing if such a PR is already open. A timer never moves a ref — the pre-existing hourly `schedule` path in `promote.yml` remains report-only. Fast-forwarding `develop` fires CI on `develop`, which re-enters `promote.yml`, but identical `develop`/`main` trees are an explicit no-op there, so this cannot loop.
 - **A short-lived GitHub App installation token performs the writes, not a long-lived token.** Both `.github/workflows/promote.yml` and `.github/workflows/dependabot-auto-merge.yml` mint the token with the pinned first-party `actions/create-github-app-token` action from two config entries: the App client ID in the repository variable **`PROMOTE_APP_CLIENT_ID`** (public config — *Settings → Secrets and variables → Actions → Variables*) and the App private key in the repository secret **`PROMOTE_APP_PRIVATE_KEY`** (*Settings → Secrets and variables → Actions → Secrets*). The token is short-lived and scoped to **this repository only**, limited to `contents:write` and `pull-requests:write` (read-only on `promote.yml`'s scheduled, report-only path). No long-lived token is stored in the repository.
 - **Owner and rotation.** The **repository maintainer** owns the GitHub App registration and both config entries (shared by the two workflows). To rotate: generate a new private key in the App's GitHub settings, update the `PROMOTE_APP_PRIVATE_KEY` repository secret with the new key, then **revoke the old key** in the App settings. Rotate immediately if the key may have leaked. Because a GitHub App installation token creates events that **do** trigger workflow runs, the promotion pull request receives its `required` check and auto-merge does not stall. Missing or invalid App credentials fail the token-mint step loudly, so the run fails visibly rather than hanging.
 
@@ -50,12 +53,18 @@ Promotion is fully automated and runs on every green `develop` build.
 
 ## Required checks and gate integrity
 
-The merge gate is the check context `required` that the `Protect main` ruleset
-(ruleset ID 23525701) requires. It is produced by
+The substance gate is the check context `required` that the `Protect main`
+ruleset (ruleset ID 23525701) requires. It is produced by
 `.github/workflows/required-checks.yml`, which runs on `pull_request` only and
 reports success after the `go`, `python`, `typescript` and `security` check
 runs from `ci.yml` have all concluded `success` for the PR head SHA. It never
 checks out or executes PR code and uses a read-only `GITHUB_TOKEN`.
+
+A second context, `flow`, is produced by `.github/workflows/branch-policy.yml`
+and must be added as a required status check in the same ruleset (see below).
+`required` judges *whether the code passed CI*; `flow` judges *whether the PR
+took the right route into `main`*. Both are needed — green CI on a feature
+branch is not permission to skip `develop`.
 
 **Why the self-hash check was removed (interim state).** The earlier revision
 compared its own file hash at the PR head with `origin/main` and failed when
@@ -78,11 +87,34 @@ blocks the merge (a bootstrap deadlock). `.github/CODEOWNERS` requires owner
 review for every workflow edit in the meantime. Treat the ruleset entry as an
 open owner-owned action, not a resolved control.
 
+**The `flow` context (branch direction) — owner action.** GitHub rulesets are
+not configurable from repository files, so the check from
+`.github/workflows/branch-policy.yml` does **not** block anything by itself.
+The owner must open *Settings → Rules → Rulesets → Protect main* and add
+`flow` to the required status checks list, next to `required`. Until that is
+done the job still reports `::error::` on a violating PR, but GitHub will
+allow the merge. Order matters: first land `branch-policy.yml` on `main` (it
+reaches `main` via the normal `develop` promotion), confirm a `flow` check run
+appears on a PR into `main`, and only then add it to the ruleset — requiring a
+check that can never run would block every PR into `main`. The job id is
+deliberately bare (`flow`, no `name:` override) so the check context stays
+exactly `flow`; renaming the job or adding a `name:` silently breaks the
+ruleset requirement. The workflow has
+exactly one trigger, `pull_request` into `main` — no `push`,
+`workflow_dispatch` or `workflow_run`, each of which would place a `flow`
+check on a ref this policy never evaluated. It shares the `required` gate's
+interim gap: under `pull_request` a PR could rewrite the workflow definition,
+so `.github/CODEOWNERS` owner review is the stopgap and the same owner-owned
+"Require workflows to pass from `main`" ruleset entry is the authoritative
+fix. Keep `flow` a flow check only: it does not replace review, the `required`
+gate, or the reverse-sync safety net.
+
 **Workflow files are CODEOWNER-protected.** `.github/CODEOWNERS` assigns
 `.github/workflows/` and `.github/dependabot.yml` to `@anthrodjear`, so any
-change to the gate, to `ci.yml`, to `publish-pypi.yml`, or to the Dependabot
-schedule/scope requires owner review before merge. This is also why GitHub
-Actions bumps from Dependabot are never auto-merged (see above).
+change to the gate, to `branch-policy.yml`, to `ci.yml`, to
+`publish-pypi.yml`, or to the Dependabot schedule/scope requires owner review
+before merge. This is also why GitHub Actions bumps from Dependabot are never
+auto-merged (see above).
 
 ## Release and tag contract
 
