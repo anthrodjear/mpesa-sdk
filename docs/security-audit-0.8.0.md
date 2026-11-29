@@ -1,11 +1,11 @@
 # Security Audit Report: M-Pesa Daraja SDK v0.8.0
 
-> This is a **fresh capability run plus security-scan triage** for release 0.8.0. It does not modify or supersede the historical v0.5.1 Capslock report in `docs/security-audit.md`; that file remains a record of what was measured at v0.5.1.
+> This is a **fresh capability run plus security-scan triage** for release 0.8.0. The fixes it records shipped in **0.8.1**; the capability run was not repeated because no dependency or privileged capability changed. It does not modify or supersede the historical v0.5.1 Capslock report in `docs/security-audit.md`; that file remains a record of what was measured at v0.5.1.
 
 **Version:** 0.8.0
 **Date:** 2026-11-29
 **Release commit:** `9f799f5a50f4c13cd08538d631333bd1390520cd` (promotion of `develop` to `main`)
-**Follow-up commits:** `1fec089` (historical audit pointer correction), `bd84134f31b8fe56d59a3cb2c859171ac0950e94` (linear parsing to clear CodeQL ReDoS alerts), `6bfe80222d3fc0ea65576ea8465e97e228108e2f` (linear trailing-dot trim in URL host validation), `cdfcc8ac1deb9d8982bb0916a2e11a98255a46e1` (regression test that actually exercises that trim), `181193c4f1c2baa4494af57b8d97883ede992d9a` and `8b4d125dbe0041fd7fcdf9b32922eeefc3b44387` (sanitized error logging in all TypeScript examples)
+**Follow-up commits:** `1fec089` (historical audit pointer correction), `bd84134` (linear quote/slash parsing), `6bfe802` (linear trailing-dot trim), `cdfcc8a` (test that reaches that trim), `4b8be3f` (shared bounded error diagnostics for all examples), `c87e17c` (inclusive 10^12 cap parity), `8286125` (typed amount assertion in the shared corpus)
 **Module:** `github.com/anthrodjear/mpesa-sdk/go`
 **Analysis tool:** Google Capslock v0.3.4 — confirmed the latest published module version at analysis time (`go list -m -versions github.com/google/capslock` ends at `v0.3.4`)
 **Toolchain:** Go 1.26.11 (Capslock binary compiled with Go 1.26.10, Go tools v0.51.0)
@@ -93,7 +93,7 @@ At the time of review, GitHub CodeQL reported 10 open alerts:
 |---|---|---|---|
 | #1 | `js/polynomial-redos`, `classification.ts:105` | Legitimate — quadratic quote trimming on unsigned callback `ResultCode`; ~566 ms at 1 MB input | **Fixed in `bd84134`** with a linear two-pointer trim |
 | #2–#4 | `js/polynomial-redos`, base-URL normalization in `auth.ts`, `config.ts`, `client.ts` | Low risk — input is an `Environment` value that is immediately allowlisted; still cheap to remove | **Fixed in `bd84134`** with a shared linear `normalizeBaseUrl` helper |
-| #5–#10 | `js/clear-text-logging`, `typescript/examples/*` | False positives — examples are not published (`files: ["dist"]`) and no plaintext password was logged, but the pattern was still worth removing | **Fixed in `181193c4` and `8b4d125d`** — every example now logs only `err.name`, `statusCode` and `errorCode`; no `err.message` or raw `${err}` stringification remains in `typescript/examples` |
+| #5–#10 | `js/clear-text-logging`, `typescript/examples/*` | False positives — examples are not published (`files: ["dist"]`) and no plaintext password was logged, but the pattern was still worth restructuring | **Fixed in `4b8be3f`** — all seven examples now call one bounded `reportAndExit` helper that emits sanitized gateway fields and SDK/runtime-authored messages, with no raw `${err}` stringification |
 
 All 10 alerts are now addressed in source. They remain open on GitHub only until the next CodeQL analysis runs on the updated code; no manual dismissal or `security_events` scope is required.
 
@@ -107,4 +107,4 @@ A separate linear-time fix in `6bfe802` replaced the same-shaped pre-existing re
 
 ## Conclusion
 
-The 0.8.0 capability profile is appropriate for a production payment SDK: network access to Daraja, JSON/reflection for Safaricom's inconsistent wire formats, and stdlib internals. The 0.8.0 money-grammar change narrowed accepted inputs and introduced no new dependency or privileged capability. No unexpected capability was introduced. All CodeQL findings were addressed in source — the real ReDoS cases were fixed with linear parsing rather than suppressed, and the false-positive logging alerts were removed by not logging raw error text at all.
+The 0.8.0 capability profile is appropriate for a production payment SDK: network access to Daraja, JSON/reflection for Safaricom's inconsistent wire formats, and stdlib internals. The 0.8.0 money-grammar change narrowed accepted inputs and introduced no new dependency or privileged capability. No unexpected capability was introduced. All CodeQL findings were addressed in source — the real ReDoS cases were fixed with linear parsing rather than suppressed, and the false-positive logging alerts were resolved by routing every example through one bounded diagnostic helper that emits sanitized gateway fields plus bounded SDK/runtime-authored messages.

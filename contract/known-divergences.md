@@ -31,8 +31,9 @@ the typed accessor (`Amount()` / `amount()` / `amount()`), not just the wire
 shape.
 
 **Why it is still here.** The body now has one outcome in all three engines,
-so it could be an ordinary corpus case; the fixture pins the wire shape while
-this entry keeps the history and the engine-specific fraction/cap pins.
+so it could be an ordinary corpus case; the fixture pins the wire shape and
+the typed accessor while this entry keeps the history and the engine-specific
+fraction/cap pins.
 
 ## Validation strictness: shortcode/identifier shape enforcement is not uniform
 
