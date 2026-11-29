@@ -85,7 +85,17 @@ import type {
   C2BAckResponse,
   QRCodeResponse,
 } from "./types.js";
-import { decodeQRCodeResponse } from "./types.js";
+import {
+  configureSecurityEventSink,
+  emitSecurityEvent,
+  securityAmountBucket,
+  decodeQRCodeResponse,
+} from "./types.js";
+import type { SecurityEventSink } from "./types.js";
+// Re-exported so consumers of client.js (and the package barrel in index.ts,
+// which already re-exports MpesaClientOptions from here) can name the sink
+// contract without reaching into an internal module.
+export type { SecurityEvent, SecurityEventName, SecurityEventSink } from "./types.js";
 import { MAX_AMOUNT } from "./coercion.js";
 import { CommandID, TransactionType, QRTrxCode } from "./enums.js";
 
@@ -135,6 +145,41 @@ const BILL_UPDATE_PATH = "/mpesa/billmanager/v1/update";
 
 /** Bill Manager — retire a bill path. */
 const BILL_DELETE_PATH = "/mpesa/billmanager/v1/delete";
+
+/**
+ * Service bucket for transport-level security events emitted by `_post`.
+ * Only the fixed endpoint path is inspected — never the payload, headers or
+ * caller-supplied URLs — so no caller data can reach an event through it.
+ */
+function serviceForPath(path: string): string {
+  switch (path) {
+    case STK_PUSH_PATH:
+    case STK_QUERY_PATH:
+      return "stk";
+    case B2C_PATH:
+      return "b2c";
+    case C2B_REGISTER_PATH:
+    case C2B_SIMULATE_PATH:
+      return "c2b";
+    case TX_STATUS_PATH:
+    case REVERSAL_PATH:
+    case ACCOUNT_BALANCE_PATH:
+      return "query";
+    case QR_CODE_PATH:
+      return "qr";
+    case B2B_PATH:
+      return "b2b";
+    case TAX_REMITTANCE_PATH:
+      return "tax";
+    case BILL_REGISTER_PATH:
+    case BILL_QUERY_PATH:
+    case BILL_UPDATE_PATH:
+    case BILL_DELETE_PATH:
+      return "bill";
+    default:
+      return "gateway";
+  }
+}
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -464,7 +509,23 @@ function isBlockedIP(host: string): boolean {
   return isBlockedIPv4(h);
 }
 
+/**
+ * Thin observer wrapper around {@link requireURLInner}. Every rejection is
+ * a real URL-detection site; the event carries only the fixed fact that a
+ * URL was rejected — never the value, its path, query or capability token.
+ */
 function requireURL(field: string, value: string): void {
+  try {
+    requireURLInner(field, value);
+  } catch (err) {
+    emitSecurityEvent("url_rejected", {
+      service: "callback", outcome: "rejected",
+    });
+    throw err;
+  }
+}
+
+function requireURLInner(field: string, value: string): void {
   requireNonEmpty(field, value);
   // UTF-8 bytes, NOT UTF-16 code units — a multibyte URL must be measured
   // the same way as the 1 MiB body caps (Go `len([]byte)` parity).
@@ -824,6 +885,19 @@ export interface MpesaClientOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly retryOnUnauthorized?: boolean;
   readonly errorLogger?: ErrorLogger;
+  /**
+   * OPT-IN observer for fixed, non-secret security events (refusals and
+   * recoveries). Absent — the default — means no event is built and no
+   * microtask is scheduled: zero telemetry cost. The sink receives a
+   * {@link SecurityEvent} whose field set is CLOSED; it never carries a raw
+   * body, URL, token, key, MSISDN, receipt or exact amount. Invoked outside
+   * the request path in a microtask; a thrown exception is swallowed so a
+   * broken sink cannot fail a payment. Registration is process-wide (same
+   * rule as Python): constructing a client without a sink does not clear a
+   * sink registered by another client. Call
+   * `configureSecurityEventSink(null)` to unregister explicitly.
+   */
+  readonly securityEventSink?: SecurityEventSink | undefined;
 }
 
 /**
@@ -924,6 +998,12 @@ export class MpesaClient {
     this._fetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
     this._retryOnUnauthorized = opts.retryOnUnauthorized ?? true;
     this._errorLogger = opts.errorLogger;
+    // Opt-in only: a client WITHOUT a sink leaves any process-wide
+    // registration untouched (Python parity). The emitter itself returns
+    // before building a timestamp when no sink is registered.
+    if (opts.securityEventSink !== undefined) {
+      configureSecurityEventSink(opts.securityEventSink);
+    }
     this._limits = opts.config.limits;
     this._trackDaily = opts.config.trackDaily;
     // Pure-default clients share one process-wide TokenManager per
@@ -1192,7 +1272,15 @@ export class MpesaClient {
    *   request is never sent).
    */
   private _enforceLimits(service: LimitService, amount: number): () => void {
-    enforcePerTransactionLimit(service, amount, this._limits);
+    const bucket = securityAmountBucket(amount);
+    try {
+      enforcePerTransactionLimit(service, amount, this._limits);
+    } catch (err) {
+      emitSecurityEvent("transaction_limit_rejected", {
+        service, outcome: "rejected", statusCode: 400, amountBucket: bucket,
+      });
+      throw err;
+    }
     if (!this._trackDaily) return () => {};
     const day = nairobiDayKey(this._now());
     // Forward-only day compare: a backward clock step (NTP correction,
@@ -1204,7 +1292,14 @@ export class MpesaClient {
       this._dailyDay = day;
     }
     const used = this._dailyUsed.get(service) ?? 0;
-    checkDailyLimit(service, amount, this._limits, used);
+    try {
+      checkDailyLimit(service, amount, this._limits, used);
+    } catch (err) {
+      emitSecurityEvent("daily_limit_rejected", {
+        service, outcome: "rejected", statusCode: 400, amountBucket: bucket,
+      });
+      throw err;
+    }
     this._dailyUsed.set(service, used + amount);
     return () => {
       if (this._dailyDay !== day) return; // day rolled — nothing to credit back
@@ -1404,6 +1499,9 @@ export class MpesaClient {
           const claimed = parseInt(contentLength, 10);
           if (Number.isFinite(claimed) && claimed > MAX_RESPONSE_LEN) {
             resp.body?.cancel();
+            emitSecurityEvent("oversize_rejected", {
+              service: serviceForPath(path), outcome: "rejected", statusCode: 413,
+            });
             throw bodyTooLargeError(path, MAX_RESPONSE_LEN, claimed);
           }
         }
@@ -1411,7 +1509,17 @@ export class MpesaClient {
         // Second guard: bounded stream read — aborts once the accumulated
         // chunk total passes the cap (never materializes an oversized body).
         // Abort-aware: a mid-body stall rejects with the typed timeout error.
-        const text = await readBodyBounded(resp.body, path, MAX_RESPONSE_LEN, signal);
+        let text: string;
+        try {
+          text = await readBodyBounded(resp.body, path, MAX_RESPONSE_LEN, signal);
+        } catch (err) {
+          if (err instanceof MpesaError && err.statusCode === 413) {
+            emitSecurityEvent("oversize_rejected", {
+              service: serviceForPath(path), outcome: "rejected", statusCode: 413,
+            });
+          }
+          throw err;
+        }
 
         return { status: resp.status, contentType: ct, body: text };
       } finally {
@@ -1430,6 +1538,12 @@ export class MpesaClient {
     if (result.status === 401 && this._retryOnUnauthorized) {
       const probe = tryDecodeJsonObject(result.body);
       if (probe?.["errorCode"] === ERR_CODE_INVALID_TOKEN) {
+        emitSecurityEvent("unauthorized_retry", {
+          service: serviceForPath(path),
+          outcome: "retried",
+          statusCode: 401,
+          gatewayErrorCode: ERR_CODE_INVALID_TOKEN,
+        });
         let freshTok: string;
         try {
           freshTok = await this._tokens.refreshAfterInvalidToken(gen);

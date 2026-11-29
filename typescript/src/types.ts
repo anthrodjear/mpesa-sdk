@@ -35,6 +35,144 @@ import { ResultClass, classifyResultCode } from "./classification.js";
 import { MpesaDecodeError, decodeJsonObject } from "./errors.js";
 import { bodyTooLargeError } from "./_bounded-read.js";
 
+// ─── Section 1b: opt-in security event sink ──────────────────────────────────
+//
+// Dependency-free, process-wide observer for a CLOSED set of non-secret
+// operational facts. Mirrors python/mpesa/config.py (`SecurityEvent`,
+// `_SecurityEventEmitter`, `configure_security_event_sink`) and go/config.go
+// (`SecurityEvent`, `SecurityEventSink`). Registration is process-wide so the
+// pure helpers in this module (and the shared process-wide TokenManager in
+// client.ts) can emit from their real detection sites without threading a
+// callback through every function signature. The SDK never writes to disk,
+// logs or the network; the application owns delivery and retention.
+
+/** The complete, fixed vocabulary of emitted event names. */
+export type SecurityEventName =
+  | "callback_parse_rejected"
+  | "callback_token_mismatch"
+  | "refresh_forced"
+  | "refresh_rate_limited"
+  | "unauthorized_retry"
+  | "daily_limit_rejected"
+  | "transaction_limit_rejected"
+  | "oversize_rejected"
+  | "url_rejected"
+  | "tls_pin_failed";
+
+/**
+ * A strictly non-secret telemetry record. The field set is CLOSED: no request
+ * body, raw URL, bearer/OAuth token, consumer key/secret, passkey, MSISDN,
+ * receipt or exact amount can be represented here. `amountBucket` is a power
+ * of ten exponent (e.g. `5` means 100000..999999 KES), never a value.
+ */
+export interface SecurityEvent {
+  readonly event: SecurityEventName;
+  readonly sdk: "typescript";
+  readonly sdkVersion: string;
+  readonly timestampUTC: string;
+  readonly sequence: number;
+  readonly service: string;
+  readonly outcome: string;
+  readonly statusCode: number;
+  readonly gatewayErrorCode: string | null;
+  readonly generation: number | null;
+  readonly amountBucket: number | null;
+}
+
+/** Receives a non-secret security event. Exceptions are swallowed by the SDK. */
+export type SecurityEventSink = (event: SecurityEvent) => void;
+
+/** Caller-supplied facts; the SDK fills clock/sdk/sequence fields itself. */
+export interface SecurityEventFields {
+  readonly service: string;
+  readonly outcome: string;
+  readonly statusCode?: number | undefined;
+  readonly gatewayErrorCode?: string | null | undefined;
+  readonly generation?: number | null | undefined;
+  readonly amountBucket?: number | null | undefined;
+}
+
+// Compile-time guard: adding/removing/renaming a field is a reviewable API
+// change. `SecurityEventKeys` is the agreed cross-engine schema; if it ever
+// drifts from `keyof SecurityEvent`, assigning `true` below fails typecheck.
+type SecurityEventKeys =
+  | "event" | "sdk" | "sdkVersion" | "timestampUTC" | "sequence"
+  | "service" | "outcome" | "statusCode" | "gatewayErrorCode"
+  | "generation" | "amountBucket";
+type IsExactly<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2)
+    ? (<T>() => T extends B ? 1 : 2) extends (<T>() => T extends A ? 1 : 2)
+      ? true
+      : false
+    : false;
+export type SecurityEventShapeIsClosed = IsExactly<keyof SecurityEvent, SecurityEventKeys>;
+const _securityEventShapeIsClosed: SecurityEventShapeIsClosed = true;
+void _securityEventShapeIsClosed;
+
+/** Reported on every event; keep in sync with package.json and src/index.ts VERSION. */
+const SECURITY_EVENT_SDK_VERSION = "0.9.0";
+
+let securityEventSequence = 0;
+let securityEventSink: SecurityEventSink | null = null;
+
+/**
+ * Register the process-wide observer, or pass `null` to unregister.
+ *
+ * Constructing a client WITHOUT `securityEventSink` does not clear another
+ * client's registration (same rule as Python). `null` is the default state:
+ * {@link emitSecurityEvent} returns before building a timestamp or advancing
+ * the counter, so an SDK with no sink pays no telemetry cost.
+ */
+export function configureSecurityEventSink(sink: SecurityEventSink | null): void {
+  securityEventSink = sink;
+}
+
+/**
+ * Coarse power-of-ten exponent for an amount — `Math.floor(log10(amount))`.
+ * Non-positive, non-finite or non-numeric input yields `null`. The exact
+ * value is never returned, so two amounts in the same band are
+ * indistinguishable to a sink.
+ */
+export function securityAmountBucket(amount: unknown): number | null {
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) return null;
+  return Math.floor(Math.log10(amount));
+}
+
+/**
+ * Emit one fixed-shape event. The sink is invoked in a microtask (never on
+ * the caller's stack) and both scheduling and invocation are wrapped in
+ * try/catch, so a broken observer can neither block nor fail a payment path.
+ * The counter increments synchronously, preserving emission order.
+ */
+export function emitSecurityEvent(event: SecurityEventName, fields: SecurityEventFields): void {
+  const sink = securityEventSink;
+  if (sink === null) return; // opt-in fast path: zero work when off
+  const record: SecurityEvent = {
+    event,
+    sdk: "typescript",
+    sdkVersion: SECURITY_EVENT_SDK_VERSION,
+    timestampUTC: new Date().toISOString(),
+    sequence: ++securityEventSequence,
+    service: fields.service,
+    outcome: fields.outcome,
+    statusCode: fields.statusCode ?? 0,
+    gatewayErrorCode: fields.gatewayErrorCode ?? null,
+    generation: fields.generation ?? null,
+    amountBucket: fields.amountBucket ?? null,
+  };
+  try {
+    queueMicrotask(() => {
+      try {
+        sink(record);
+      } catch {
+        // Telemetry must never change the caller's control flow.
+      }
+    });
+  } catch {
+    // Even a broken queueMicrotask implementation cannot fail the request.
+  }
+}
+
 // ─── Section 2: Request interfaces ───────────────────────────────────────────
 
 /** STK Push (Lipa Na M-Pesa Online) request body. */
@@ -897,13 +1035,23 @@ export function parseAsyncResultJson(raw: string | Uint8Array): AsyncResultEnvel
     // failure mode — the same taxonomy as the auth/client transport caps.
     // Label "async result body" preserves the historic message text; the
     // measured byteLen rides along as the `actual` size.
+    emitSecurityEvent("oversize_rejected", {
+      service: "callback", outcome: "rejected", statusCode: 413,
+    });
     throw bodyTooLargeError("async result body", MAX_ASYNC_RESULT_BYTES, byteLen);
   }
   const text =
     typeof raw === "string"
       ? raw
       : new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw);
-  return parseAsyncResult(decodeJsonObject<Record<string, unknown>>(text, "async result"));
+  try {
+    return parseAsyncResult(decodeJsonObject<Record<string, unknown>>(text, "async result"));
+  } catch (err) {
+    emitSecurityEvent("callback_parse_rejected", {
+      service: "callback", outcome: "rejected",
+    });
+    throw err;
+  }
 }
 
 // ─── Section 6b: full async-result envelope (ParsedAsyncResult) ──────────────
@@ -1219,11 +1367,21 @@ export function parseAsyncResultBody(raw: string | Uint8Array): ParsedAsyncResul
     // failure mode — the same taxonomy as the auth/client transport caps.
     // Label "async result body" preserves the historic message text; the
     // measured byteLen rides along as the `actual` size.
+    emitSecurityEvent("oversize_rejected", {
+      service: "callback", outcome: "rejected", statusCode: 413,
+    });
     throw bodyTooLargeError("async result body", MAX_ASYNC_RESULT_BYTES, byteLen);
   }
   const text =
     typeof raw === "string"
       ? raw
       : new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw);
-  return ParsedAsyncResult.parse(decodeJsonObject<Record<string, unknown>>(text, "async result"));
+  try {
+    return ParsedAsyncResult.parse(decodeJsonObject<Record<string, unknown>>(text, "async result"));
+  } catch (err) {
+    emitSecurityEvent("callback_parse_rejected", {
+      service: "callback", outcome: "rejected",
+    });
+    throw err;
+  }
 }

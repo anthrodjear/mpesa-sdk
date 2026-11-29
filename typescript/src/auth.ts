@@ -34,6 +34,7 @@
 import { MpesaDecodeError, MpesaError, decodeJsonObject } from "./errors.js";
 import { ConfigError, TRUSTED_BASE_URLS, normalizeBaseUrl } from "./config.js";
 import { readBodyBounded, bodyTooLargeError } from "./_bounded-read.js";
+import { emitSecurityEvent } from "./types.js";
 import type { OAuthToken } from "./types.js";
 
 /**
@@ -273,6 +274,11 @@ export class TokenManager {
 
     const normalizedBaseUrl = normalizeBaseUrl(opts.baseUrl);
     if (!TRUSTED_BASE_URLS.has(normalizedBaseUrl)) {
+      // The rejected URL is NEVER copied into the event: it may carry a
+      // query string, a callback capability token or a confused-deputy host.
+      emitSecurityEvent("url_rejected", {
+        service: "oauth", outcome: "rejected",
+      });
       throw new ConfigError(
         `mpesa: refusing untrusted base_url ${JSON.stringify(normalizedBaseUrl)} ` +
         `(want https://sandbox.safaricom.co.ke or https://api.safaricom.co.ke)`,
@@ -523,6 +529,12 @@ export class TokenManager {
         now - this._lastAttemptMs < REFRESH_RATE_LIMIT_MS
       ) {
         const agoMs = now - this._lastAttemptMs;
+        emitSecurityEvent("refresh_rate_limited", {
+          service: "oauth",
+          outcome: "rate_limited",
+          statusCode: 429,
+          generation: this._generation,
+        });
         // Typed (MpesaError, HTTP 429) instead of a bare Error so callers
         // catching the SDK taxonomy see rate limiting like any other
         // failure mode. renderMessage prepends the canonical "mpesa: ".
@@ -530,6 +542,16 @@ export class TokenManager {
           `refresh rate limited after ${this._failures} consecutive failures ` +
           `(last attempt ${agoMs}ms ago, need ${REFRESH_RATE_LIMIT_MS}ms)`);
       }
+    } else {
+      // A forced round is exactly the 401.003.01 recovery path. It is emitted
+      // only when THIS caller claims the round: `_doRefresh(true)` adopts an
+      // in-flight peer's mint instead of calling `_refresh(true)`, and an
+      // adopted token emits nothing (matches Python's refresh_forced rule).
+      emitSecurityEvent("refresh_forced", {
+        service: "oauth",
+        outcome: "forced",
+        generation: this._generation,
+      });
     }
     // The clock advances on EVERY attempt — forced (401-triggered)
     // refreshes bypass the guard above but must still move the window,
@@ -608,6 +630,9 @@ export class TokenManager {
         const claimed = parseInt(contentLength, 10);
         if (Number.isFinite(claimed) && claimed > MAX_BODY_BYTES) {
           resp.body?.cancel();
+          emitSecurityEvent("oversize_rejected", {
+            service: "oauth", outcome: "rejected", statusCode: 413,
+          });
           throw bodyTooLargeError(OAUTH_PATH, MAX_BODY_BYTES, claimed);
         }
       }
@@ -624,7 +649,15 @@ export class TokenManager {
       try {
         text = await readBodyBounded(resp.body, OAUTH_PATH, MAX_BODY_BYTES, controller.signal);
       } catch (err) {
-        if (err instanceof MpesaError) throw err;
+        if (err instanceof MpesaError) {
+          // The bounded reader reports a body over the cap as HTTP 413.
+          if (err.statusCode === 413) {
+            emitSecurityEvent("oversize_rejected", {
+              service: "oauth", outcome: "rejected", statusCode: 413,
+            });
+          }
+          throw err;
+        }
         if (err instanceof NotDispatchedError) throw err;
         const msg = err instanceof Error ? err.message : String(err);
         throw new NotDispatchedError(`mpesa: oauth request: ${msg}`, { cause: err });

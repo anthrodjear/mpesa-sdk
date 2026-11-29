@@ -90,6 +90,14 @@ export type { TokenManagerOptions } from "./auth.js";
 export { MpesaClient, createClient, createClientFromEnv } from "./client.js";
 export type { MpesaClientOptions } from "./client.js";
 
+// ── Security observability ──────────────────────────────────────────────
+export { configureSecurityEventSink } from "./types.js";
+export type {
+  SecurityEvent,
+  SecurityEventName,
+  SecurityEventSink,
+} from "./types.js";
+
 // ── Errors ──────────────────────────────────────────────────────────────
 export { MpesaError, MpesaDecodeError } from "./errors.js";
 export type { ErrorLogger } from "./errors.js";
