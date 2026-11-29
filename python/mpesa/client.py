@@ -31,6 +31,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -49,7 +50,7 @@ from ._limits import MAX_BODY_BYTES as _MAX_RESPONSE_BYTES  # noqa: F401
 from ._limits import read_capped
 from .auth import TokenManager, _mark_not_dispatched, _not_dispatched
 from .config import Config
-from .enums import CommandID
+from .enums import CommandID, Environment
 from .exceptions import MpesaError
 from .helpers import EAT, generate_password, new_originator_id
 from .limits import (
@@ -227,6 +228,43 @@ class MpesaClient:
     check on the same quota. See :mod:`mpesa.limits` for why the daily
     accumulator is opt-in (one process cannot see its peers' traffic).
     """
+
+    @classmethod
+    def from_env(cls, env: object = None) -> "MpesaClient":
+        """Build a client from the four required ``MPESA_*`` variables.
+
+        A missing variable raises ``ValueError`` naming it, so a typo fails
+        at construction instead of at the first API call. ``env`` overrides
+        ``MPESA_ENVIRONMENT`` and accepts the same spellings as
+        :meth:`Environment.from_config` (sandbox / production / prod).
+        """
+        names = (
+            ("MPESA_CONSUMER_KEY", "consumer_key"),
+            ("MPESA_CONSUMER_SECRET", "consumer_secret"),
+            ("MPESA_SHORTCODE", "shortcode"),
+            ("MPESA_PASSKEY", "passkey"),
+        )
+        values: dict[str, str] = {}
+        missing: list[str] = []
+        for variable, field in names:
+            value = os.environ.get(variable, "")
+            if not value:
+                missing.append(variable)
+            values[field] = value
+        if missing:
+            raise ValueError(
+                "mpesa: missing required env var(s): " + ", ".join(missing))
+
+        # Environment.from_config accepts None / sandbox / production / prod,
+        # but NOT "". An empty variable means "unset", so normalize it here.
+        raw = env if env is not None else (os.environ.get("MPESA_ENVIRONMENT") or None)
+        return cls(Config(
+            consumer_key=values["consumer_key"],
+            consumer_secret=values["consumer_secret"],
+            shortcode=values["shortcode"],
+            passkey=values["passkey"],
+            environment=Environment.from_config(raw),
+        ))
 
     def __init__(self, config: Config) -> None:
         # Fail-fast credential validation (Go NewClient() cfg.Validate() parity):
