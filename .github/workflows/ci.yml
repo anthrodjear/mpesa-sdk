@@ -283,6 +283,8 @@ jobs:
             '''(^|/)typescript/test/''',
             '''(^|/)docs/''',
             '''(^|/)examples/''',
+            '''(^|/)go/[^/]*_test\.go$''',
+            '''(^|/)CODE_REVIEW_REPORT\.md$''',
             '''(^|/)(README|SECURITY)\.md$''',
           ]
           EOF
