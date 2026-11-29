@@ -1,3 +1,13 @@
+# Unreleased (2026-11-29)
+
+- **First-run DX parity.** Go gains `ConfigFromEnv()` / `NewClientFromEnv()`, Python gains `MpesaClient.from_env()`, and TypeScript's `fromEnv()` now names every missing `MPESA_*` variable. All three error with the same `mpesa: missing required env var(s): …` shape and accept the documented environment spellings. Manual `Config` constructors are unchanged and never read the environment.
+- **Storefronts.** `python/README.md` now exists (PyPI reads it as `long_description`); the Go, Python and TypeScript engine READMEs each carry a one-call quick start and a complete callback handler. Callback examples gate on the URL token first, cap bodies, require a query verdict plus a stored-amount check before settlement, mark every non-paid outcome pending reconciliation, and ACK malformed bodies. `ResultClass.INDETERMINATE` is canonical in docs; `INCONCLUSIVE` is a deprecated alias. `contract/README.md` was corrected to match.
+- **Contributor documentation.** `CONTRIBUTING.md` now owns setup, local checks, branch workflow, promotion, contract rules and code standards; the root README keeps user-facing content and a short Development stub. Contributor process is linked, not copied, so CI and security files remain the source of truth.
+- **Discovery / agent usability.** Added `context7.json` to configure coding-agent documentation retrieval from the repository (owner submission to Context7 is still pending), and tightened npm/PyPI descriptions to lead with one hardened core in three languages under one executable wire contract. The zero-runtime-dependency label is **retained** for Go and TypeScript but paired with the tri-language contract because other SDKs now make the same claim. Deliberately not adopted: `llms.txt`/`robots.txt`/JSON-LD (no docs domain we control), programmatic comparison-page fleets, social/content calendars, paid tiers, hosted callback capture, and money-moving MCP tools. Read-only agent tooling is deferred until typed outcomes are available.
+- No version bump, dependency change, wire/fixture change, workflow change, or base-URL override.
+
+---
+
 # Changes — 0.8.1 (2026-11-29)
 
 - **Security hardening from CodeQL triage.** Replaced quadratic backtracking regexes with linear parsing in TypeScript (`classification.ts`, `config.ts`, `auth.ts`, `client.ts`). The worst shape — trailing dots in a caller-supplied callback host — took ~20 s at 100 KB; it is now O(n). No suppression or CodeQL config change was used.

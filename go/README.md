@@ -30,21 +30,14 @@ package main
 import (
 	"context"
 	"log"
-	"os"
 
 	mpesa "github.com/anthrodjear/mpesa-sdk/go"
 )
 
 func main() {
-	client, err := mpesa.NewClient(mpesa.Config{
-		ConsumerKey:    os.Getenv("MPESA_CONSUMER_KEY"),
-		ConsumerSecret: os.Getenv("MPESA_CONSUMER_SECRET"),
-		Shortcode:      os.Getenv("MPESA_SHORTCODE"),
-		Passkey:        os.Getenv("MPESA_PASSKEY"),
-		// Environment zero value is mpesa.Sandbox; mpesa.Production when live.
-	})
+	client, err := mpesa.NewClientFromEnv()
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal(err) // names the missing MPESA_* variable
 	}
 	defer client.Close()
 
@@ -67,6 +60,53 @@ func main() {
 Accepted ≠ paid: `ResponseCode "0"` means Daraja queued the prompt. The
 verdict arrives on your `CallBackURL` — or poll `STKQuery`. See
 [stk-push.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/docs/apis/stk-push.md).
+
+## Receiving callbacks
+
+`tokenOnFile`, `repo`, `markPaid`, `markPendingReconcile` and `client` are application code.
+
+A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment.
+
+```go
+// tokenOnFile was generated with mpesa.NewCallbackToken() and stored with the order.
+func stkCallback(w http.ResponseWriter, r *http.Request) {
+	got := strings.TrimPrefix(r.URL.Path, "/mpesa/callback/")
+	if !mpesa.CallbackTokenEqual(tokenOnFile, got) {
+		http.NotFound(w, r) // identical answer for wrong and unknown paths
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err != nil {
+		w.WriteHeader(http.StatusOK) // always ACK Safaricom
+		return
+	}
+	res, err := mpesa.ParseSTKCallback(body)
+	if err != nil || res == nil {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	order, ok := repo.ByCheckoutID(res.CheckoutRequestID)
+	if !ok {
+		w.WriteHeader(http.StatusOK) // unknown: ACK and ignore
+		return
+	}
+	if res.Classify() == mpesa.ResultClassSuccess {
+		q, err := client.STKQuery(r.Context(),
+			mpesa.STKQueryRequest{CheckoutRequestID: res.CheckoutRequestID})
+		if err == nil && q.ResultCode == "0" && res.AmountMatches(order.Amount) {
+			markPaid(order) // settled by query, never by the bare hit
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
+	markPendingReconcile(order) // failure/indeterminate: never auto-fail
+	w.WriteHeader(http.StatusOK)
+}
+```
+
+> **One hardened core, three languages.** Go, Python and TypeScript share one executable wire contract, pinned by a fixture corpus across all three engines. Go and TypeScript have no runtime dependencies.
+
+> **Money is whole KES.** Amounts are integers, never floats; inbound callback amounts are validated against a canonical grammar with no rounding or fractional KES. A callback amount is advisory until checked against your stored order.
 
 ## Endpoints
 

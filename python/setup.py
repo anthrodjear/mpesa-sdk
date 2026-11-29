@@ -9,36 +9,17 @@ Runtime dependencies:
 Go reference implementation lives in go/ ; API contracts live in docs/apis/.
 """
 
+from pathlib import Path
+
 from setuptools import find_packages, setup
 
-LONG_DESCRIPTION = """# mpesa-sdk
-
-Python SDK for the Safaricom M-Pesa Daraja API.
-
-A Python engine for integrating M-Pesa payments via the Daraja platform,
-mirroring the semantics of the Go reference implementation in this
-monorepo. Covers:
-
-- OAuth token generation
-- STK Push (M-Pesa Express) and STK Query
-- B2C v3 payouts
-- C2B URL registration and payment simulation
-- Transaction Status queries
-- Reversal
-- Account Balance
-- Dynamic QR generation
-
-against sandbox and production endpoints.
-
-**Requirements:** Python >= 3.11.
-"""
+LONG_DESCRIPTION = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
 
 setup(
     name="mpesa-sdk",
     version="0.8.1",
-    description=("Python SDK for the Safaricom M-Pesa Daraja API "
-                 "(OAuth, STK Push/Query, B2C v3, C2B register/simulate, "
-                 "Transaction Status, Reversal, Account Balance, Dynamic QR)"),
+    description=("M-Pesa Daraja SDK for Python — one hardened core shared with Go "
+                 "and TypeScript under a single executable wire contract."),
     long_description=LONG_DESCRIPTION,
     long_description_content_type="text/markdown",
     author="mpesa-sdk maintainers",

@@ -1,7 +1,7 @@
 {
   "name": "@mpesa-sdk/core",
   "version": "0.8.1",
-  "description": "Zero-dependency TypeScript SDK engine for the Safaricom M-Pesa Daraja API (Node >=20 native fetch + node:crypto).",
+  "description": "M-Pesa Daraja SDK in Go, Python and TypeScript under one executable wire contract. Zero runtime dependencies in Go and TypeScript.",
   "keywords": [
     "mpesa",
     "daraja",
