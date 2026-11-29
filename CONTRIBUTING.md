@@ -81,5 +81,5 @@ The Python distribution is `mpesa-daraja-core`; its import package is `mpesa`. P
 - Once the release is on `main`, push the matching `vX.Y.Z` tag. `.github/workflows/publish-pypi.yml` verifies the tag equals `setup.py --version`, builds the sdist and wheel, and publishes with `pypa/gh-action-pypi-publish@release/v1`.
 - The job runs in the `pypi` GitHub environment. Configure that environment in repository settings with required reviewers; only maintainers who should be able to publish may approve it.
 - The PyPI trusted publisher is registered with owner `anthrodjear`, repository `mpesa-sdk`, workflow `publish-pypi.yml`, environment `pypi`, project `mpesa-daraja-core`.
-- `workflow_dispatch` allows an owner-triggered publish of the current checkout and skips the tag/version check.
+- Releases are **tag-only**: there is no `workflow_dispatch` trigger. A manual dispatch runs in the default branch's write-capable cache scope while checking out a caller-selected ref, which CodeQL flags as a cache-poisoning path. Push `vX.Y.Z` (and `go/vX.Y.Z` for the Go module) from `main` instead; the tag push is the explicit owner authorisation.
 - Reruns are idempotent: if the version already exists on PyPI, the publish step is skipped with a log line instead of failing on PyPI's immutable-file rule. A genuinely failed first publish still attempts the upload.
