@@ -33,10 +33,10 @@ Please use GitHub's private vulnerability reporting — the **"Report a vulnerab
 Promotion is fully automated and runs on every green `develop` build.
 
 - **`develop` is the integration branch.** All changes land there; it is the only branch with automated promotion.
-- **Owner approves into `develop`.** Nothing merges to `develop` without an owner review.
+- **Owner approves into `develop`.** Nothing merges to `develop` without either an owner review or the single narrow automated exception below (Dependabot patch bumps of development dependencies only). Read the next sentence together with the *Dependency update automation* section: "nothing merges without owner review" means no **human-authored** change and no **production/GitHub Actions** change bypasses review — the only self-merging class is the development-dependency patch bump described there. Everything else, including every `.github/` change, requires an owner review.
 - **Green CI auto-promotes `develop` to `main`.** When the `go`, `python`, `typescript` and `security` jobs pass on `develop`, `.github/workflows/promote.yml` opens (or reuses) a `develop` → `main` pull request and enables auto-merge, which merges once the required checks are green. The `security` job (govulncheck / bandit / npm audit) is a hard gate, not advisory — a real vulnerability finding blocks the promotion.
-- **`PROMOTE_PAT` is a required repo secret.** It must be a **fine-grained personal access token** with **`contents:write`** and **`pull-requests:write`**, scoped to **this repository only**. The owner creates it under **Settings → Secrets and variables → Actions → New repository secret**.
-- **Without `PROMOTE_PAT`, promotion stalls.** The workflow falls back to the built-in `GITHUB_TOKEN`, but GitHub does not run workflows for events created by `GITHUB_TOKEN`. The promotion pull request therefore never receives its required checks, and auto-merge waits forever. A loud warning is emitted on each run so the stall is visible rather than silent.
+- **A short-lived GitHub App installation token performs the writes, not a long-lived token.** Both `.github/workflows/promote.yml` and `.github/workflows/dependabot-auto-merge.yml` mint the token with the pinned first-party `actions/create-github-app-token` action from two config entries: the App client ID in the repository variable **`PROMOTE_APP_CLIENT_ID`** (public config — *Settings → Secrets and variables → Actions → Variables*) and the App private key in the repository secret **`PROMOTE_APP_PRIVATE_KEY`** (*Settings → Secrets and variables → Actions → Secrets*). The token is short-lived and scoped to **this repository only**, limited to `contents:write` and `pull-requests:write` (read-only on `promote.yml`'s scheduled, report-only path). No long-lived token is stored in the repository.
+- **Owner and rotation.** The **repository maintainer** owns the GitHub App registration and both config entries (shared by the two workflows). To rotate: generate a new private key in the App's GitHub settings, update the `PROMOTE_APP_PRIVATE_KEY` repository secret with the new key, then **revoke the old key** in the App settings. Rotate immediately if the key may have leaked. Because a GitHub App installation token creates events that **do** trigger workflow runs, the promotion pull request receives its `required` check and auto-merge does not stall. Missing or invalid App credentials fail the token-mint step loudly, so the run fails visibly rather than hanging.
 
 ### Dependency update automation
 
@@ -46,7 +46,66 @@ Promotion is fully automated and runs on every green `develop` build.
   - **all minor bumps** and **all major bumps**, development or not;
   - **GitHub Actions bumps** — workflow changes are supply-chain-relevant by definition and are always reviewed by a person.
 - **Every skipped case emits a step summary.** A skipped auto-merge is reported in the run's job summary rather than silently ignored, so a stalled queue is visible.
-- **The same `PROMOTE_PAT` caveat applies.** A merge performed with the default `GITHUB_TOKEN` does not trigger workflow runs, so the push to `develop` would never fire CI and `promote.yml` would never promote the update to `main`. The workflow prefers `PROMOTE_PAT` for exactly this reason.
+- **The same GitHub App token applies here.** `.github/workflows/dependabot-auto-merge.yml` mints the same short-lived, repository-scoped installation token from `vars.PROMOTE_APP_CLIENT_ID` and `secrets.PROMOTE_APP_PRIVATE_KEY`. An App-created merge creates events that **do** trigger workflow runs, so the push to `develop` fires CI and `promote.yml` still promotes the update to `main`.
+
+## Required checks and gate integrity
+
+The merge gate is the check context `required` that the `Protect main` ruleset
+(ruleset ID 23525701) requires. It is produced by
+`.github/workflows/required-checks.yml`, which runs on `pull_request` only and
+reports success only after the `go`, `python`, `typescript` and `security`
+check runs from `ci.yml` have all concluded `success` for the PR head SHA.
+
+**A PR cannot be the authority on whether its own gate passed.** A
+`pull_request` workflow's definition is taken from the PR's head ref, so a PR
+can rewrite `required-checks.yml` — including any verdict logic in it — to
+`echo pass` while keeping the job id `required`, and branch protection would
+then credit a green `required` check that evaluated nothing. Two layers address
+this:
+
+1. **In-workflow detection (already configured).** `required-checks.yml`
+   compares the byte-for-byte hash of its own file at the PR head with the hash
+   of the same file on `origin/main`, using read-only `git show` against a
+   throwaway shallow fetch — no PR code is checked out or executed. Any
+   difference fails the `required` check loudly. This makes tampering visible
+   and blocks a naive rewrite, but it cannot protect itself against a PR that
+   replaces the entire file. It is a **detection layer, not the authoritative
+   control**.
+2. **Ruleset required workflow (owner configuration — REQUIRED).** The
+   authoritative check must be a **required workflow whose definition is taken
+   from the default branch (`main`)**. Configure it in repository rulesets:
+   Settings → Rules → Rulesets → `Protect main` → *Require workflows to pass* →
+   add the required-checks workflow **from `main`**. A `workflow_run`-based
+   check computed from the default-branch workflow is the practical form of
+   this, but a `workflow_run` trigger is deliberately NOT added to the
+   PR-facing job: it would land a second `required` check on non-PR refs,
+   which is the exact skipped-check bug this gate was moved out of `ci.yml` to
+   eliminate. Until that ruleset entry exists, the hash check is the only
+   thing between a modified PR and a green `required` context — treat that as
+   an open, owner-owned action item, not a resolved control.
+
+   A PR that legitimately changes `required-checks.yml` (for example to add a
+   fifth CI job to `EXPECTED_CHECKS`) will fail the hash check **by design**.
+   Gate changes must land on `main` through owner review first and then
+   propagate to PRs from the default-branch definition.
+
+**Workflow files are CODEOWNER-protected.** `.github/CODEOWNERS` assigns
+`.github/workflows/` and `.github/dependabot.yml` to `@anthrodjear`, so any
+change to the gate, to `ci.yml`, to `publish-pypi.yml`, or to the Dependabot
+schedule/scope requires owner review before merge. This is also why GitHub
+Actions bumps from Dependabot are never auto-merged (see above).
+
+## Release and tag contract
+
+- Tags are **exactly `vX.Y.Z`** (for example `v0.9.0`) and must equal the
+  version reported by `python/setup.py --version`; `publish-pypi.yml` enforces
+  this before it builds or uploads anything.
+- **Never create `v/*` tags** (for example `v/0.9.0`). A slash-containing tag
+  is out of contract: it does not match the `vX.Y.Z` convention and is not a
+  valid distribution version. A `v/0.9.0` tag exists from a past mistake; do
+  not repeat, imitate, or promote it.
+- Cut a release tag **from `main` only**, after the automated `develop` →
+  `main` promotion has completed. Never tag a `develop` commit.
 
 ## Engine scope of the security controls
 

@@ -1,0 +1,6 @@
+# Workflows and Dependabot policy are supply-chain-critical: a change here can
+# rewrite what branch protection considers a passing gate. Every change under
+# .github/workflows/ and to the Dependabot schedule/scope therefore requires
+# review from @anthrodjear before it can land.
+/.github/workflows/    @anthrodjear
+/.github/dependabot.yml @anthrodjear
