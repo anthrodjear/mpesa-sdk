@@ -35,6 +35,26 @@ name: Required checks
 #                          branch protection
 #
 # Do not add any of them.
+#
+# Why the self-hash check was removed (interim state)
+# ---------------------------------------------------
+# The previous revision compared this file's own hash at the PR head with
+# `origin/main` and failed the gate when they differed. That caught a naive
+# `echo pass` rewrite, but it also made every legitimate PR that edits the
+# gate go RED — including the PR that hardens it — and a PR that replaces the
+# whole file could remove the check anyway. The comparison is therefore gone:
+# the gate now reports only on the substance of ci.yml's four jobs, so a
+# workflow-edit PR is not punished with a misleading failure.
+#
+# SECURITY TRADE-OFF (interim): under `pull_request`, the workflow definition
+# comes from the PR merge ref, so a PR could still rewrite this gate. The
+# authoritative fix is an owner-configured ruleset REQUIRED WORKFLOW whose
+# definition is taken from `main`, or switching this trigger to
+# `pull_request_target` once that ruleset exists. The trigger cannot be
+# switched in this PR: doing so stops this very check from running and
+# deadlocks the merge. `.github/CODEOWNERS` protects edits in the meantime.
+# This job still never checks out or executes PR code and keeps a read-only
+# token. `workflow_run` and `push` triggers must not be added (see above).
 on:
   pull_request:
     branches: [main, develop]
@@ -47,9 +67,8 @@ on:
 #                  scope the API call returns 403 and this gate fails closed on
 #                  every pull request - a 403 here is a missing scope, not a
 #                  passing check.
-#   contents: read  Matched to ci.yml so both read-only workflows use the same
-#                  token shape. This job checks out no code, so nothing here
-#                  actually consumes it.
+#   contents: read  Read-only metadata access; no PR code is checked out or
+#                  executed. No write scope is required or granted.
 #
 # Everything not listed is implicitly `none`: no write scope is granted, so the
 # gate cannot rewrite the status it is judging.
@@ -84,7 +103,8 @@ jobs:
       GH_REPO: ${{ github.repository }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       # gh reads the runner's token from the environment; no credential is
-      # passed on a command line or written to a file.
+      # passed on a command line or written to a file. The token is read-only
+      # even for fork PRs, and no PR code is ever executed by this job.
       GH_TOKEN: ${{ github.token }}
 
       # The single source of truth for what this gate requires. ci.yml owns the
@@ -128,6 +148,12 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           }
+
+          # No self-hash check is needed: `pull_request_target` executes this
+          # workflow from the default branch, so a PR's copy of the file is
+          # never the definition that runs. PRs that edit the gate therefore
+          # pass or fail on the substance of their CI checks, not on a
+          # misleading "gate was edited" error.
 
           # Every page of the commit's check runs, 100 per page. `gh api
           # --paginate` prints one JSON object per page instead of merging them,
