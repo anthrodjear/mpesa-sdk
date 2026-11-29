@@ -60,7 +60,7 @@ import {
   normalizePhone,
   newOriginatorID,
 } from "./helpers.js";
-import { NotDispatchedError, TokenManager } from "./auth.js";
+import { NotDispatchedError, TokenManager, isNotDispatchedError } from "./auth.js";
 import { readBodyBounded, bodyTooLargeError } from "./_bounded-read.js";
 import type {
   STKPushRequest,
@@ -166,7 +166,83 @@ const MAX_URL_LEN = 8192;
  * refused: they are NOT transport failures and never trigger a refund.
  */
 function isOAuthTransportFailure(err: unknown): boolean {
-  return err instanceof NotDispatchedError;
+  // Typed-identity check: ONLY a `NotDispatchedError` counts. A plain
+  // `Error`, a typed `MpesaError`, or a wrapped `{ cause }` carrier is
+  // NOT misclassified as an OAuth transport failure.
+  return isNotDispatchedError(err);
+}
+
+/**
+ * Normalize an OAuth-leg failure. A `NotDispatchedError` from
+ * {@link TokenManager} is rethrown AS-IS. A typed `MpesaError` (gateway
+ * non-2xx, 413 oversize, 408 body-timeout, 429 rate-limit, decode) is
+ * NOT transport and passes through. A NON-NotDispatchedError OAuth
+ * TRANSPORT failure (e.g. an aborted/raw rejection reaching us unwrapped)
+ * is wrapped in `NotDispatchedError` with `{ cause }`, `message` kept
+ * `mpesa: oauth request: <cause>`. Anything else (local `mpesa:` error)
+ * passes through unchanged.
+ */
+function wrapOAuthTransport(err: unknown): unknown {
+  if (isNotDispatchedError(err)) return err;   // already typed — rethrown as-is
+  if (err instanceof MpesaError) return err;   // typed OAuth failure — not transport
+  if (isAbortFailure(err)) {
+    // OAuth round-trip aborted and reached us unwrapped → not-dispatched.
+    const msg = err instanceof Error ? err.message : String(err);
+    return new NotDispatchedError(`mpesa: oauth request: ${msg}`, { cause: err });
+  }
+  return err;
+}
+
+/** Names a runtime uses for an abort/timeout rejection. */
+const ABORT_ERROR_NAMES = new Set(["AbortError", "TimeoutError"]);
+
+/** Is `value` an abort-shaped error (DOMException/Error named AbortError|TimeoutError)? */
+function isAbortShaped(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return false;
+  const name = (value as { name?: unknown }).name;
+  return typeof name === "string" && ABORT_ERROR_NAMES.has(name);
+}
+
+/**
+ * Classify a transport failure as an ABORT: an internal-timeout
+ * `controller.abort()`, a `close()`-triggered abort, or a caller
+ * `signal` abort. Walks the `{ cause }` chain (a transport wrapper such
+ * as {@link NotDispatchedError} may carry an abort `cause`). Aborts are
+ * NOT quota-refundable — only genuine transport failures of a dispatched
+ * request are.
+ */
+function isAbortFailure(err: unknown): boolean {
+  let cur: unknown = err;
+  // Bounded walk so a self-referential `cause` can never loop forever.
+  for (let depth = 0; cur !== null && cur !== undefined && depth < 16; depth++) {
+    if (isAbortShaped(cur)) return true;
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+/**
+ * Combine a request's internal-timeout signal with an optional caller
+ * `AbortSignal` into one signal. Uses `AbortSignal.any([...])` (Node >=
+ * 20.3); falls back to a tiny manual merge if the runtime/type lacks it
+ * (no new dependency). An already-aborted input yields an already-aborted
+ * result.
+ */
+function combineAbortSignals(signals: readonly AbortSignal[]): AbortSignal {
+  const list = signals.filter((s): s is AbortSignal => s !== null && s !== undefined);
+  // `AbortSignal.any([...])` — present on Node >= 20.3 and in current
+  // type defs; checked at runtime so an older engine falls back cleanly.
+  if (typeof AbortSignal.any === "function") return AbortSignal.any(list);
+  // Minimal fallback (defensive; no new dependency).
+  const controller = new AbortController();
+  const onAbort = (signal: AbortSignal): void => {
+    if (!controller.signal.aborted) controller.abort(signal.reason);
+  };
+  for (const signal of list) {
+    if (signal.aborted) { onAbort(signal); break; }
+    signal.addEventListener("abort", () => onAbort(signal), { once: true });
+  }
+  return controller.signal;
 }
 
 /**
@@ -727,6 +803,20 @@ function sharedTokenManager(
    *     (src/auth.ts), which has no sink, so ONLY the business leg reaches
    *     this option.
    */
+/**
+ * Shared base for every public endpoint's per-call options object.
+ *
+ * `signal` is an OPTIONAL `AbortSignal`, combined with the per-request
+ * internal timeout via `AbortSignal.any([...])`. A pre-aborted caller
+ * signal fails fast with `NotDispatchedError` (no fetch, no quota
+ * refund); a caller abort mid-flight is classified as an abort (no
+ * quota refund) and wrapped `NotDispatchedError` with `{ cause }`.
+ * Never serialized onto the wire.
+ */
+export interface CallOptions {
+  readonly signal?: AbortSignal | undefined;
+}
+
 export interface MpesaClientOptions {
   readonly config: Config;
   readonly timeoutMs?: number;
@@ -798,6 +888,23 @@ export class MpesaClient {
    * removed on its own exit path, so this set only holds live requests.
    */
   private readonly _activeControllers = new Set<AbortController>();
+  /**
+   * Whether `_fetch` was explicitly injected (`MpesaClientOptions.fetch`).
+   * An injected transport's rejection is treated as an **injected-fetch
+   * error** (request provably not dispatched / not-dispatched): the daily
+   * quota is NOT refunded. A default `globalThis.fetch` transport failure
+   * of a dispatched request IS refundable. Non-enumerable.
+   */
+  private readonly _fetchIsInjected: boolean;
+  /**
+   * Whether THIS client owns its {@link TokenManager} PRIVATELY. `true`
+   * when any of `fetch`/`now`/`timeoutMs` was injected (private manager
+   * constructed); `false` for pure-default clients that share the
+   * process-wide `sharedTokenManager`. No externally-supplied token
+   * manager is injectable. {@link MpesaClient.close} clears the cached
+   * token ONLY when `_ownsTokens`. Non-enumerable.
+   */
+  private readonly _ownsTokens: boolean;
 
   /**
    * Build a MpesaClient.
@@ -824,19 +931,26 @@ export class MpesaClient {
     // per-instance caches self-amplify into 401.003.01 storms). Clients
     // with ANY injected dependency (fetch/now/timeoutMs) keep a private
     // manager so the injection stays instance-scoped.
-    this._tokens =
+    this._fetchIsInjected = opts.fetch !== undefined;
+    const pureDefaults =
       opts.fetch === undefined &&
       opts.now === undefined &&
-      opts.timeoutMs === undefined
-        ? sharedTokenManager(this._baseUrl, opts.config.consumerKey, opts.config.consumerSecret)
-        : new TokenManager({
-            baseUrl: this._baseUrl,
-            consumerKey: opts.config.consumerKey,
-            consumerSecret: opts.config.consumerSecret,
-            timeoutMs: this._timeoutMs,
-            now: this._now,
-            fetch: this._fetch,
-          });
+      opts.timeoutMs === undefined;
+    // `_ownsTokens` is true ONLY when a PRIVATE manager is constructed
+    // (not the shared process-wide cache, not any externally supplied
+    // manager — none is injectable). close() clears the cached token
+    // only in that case.
+    this._ownsTokens = !pureDefaults;
+    this._tokens = pureDefaults
+      ? sharedTokenManager(this._baseUrl, opts.config.consumerKey, opts.config.consumerSecret)
+      : new TokenManager({
+          baseUrl: this._baseUrl,
+          consumerKey: opts.config.consumerKey,
+          consumerSecret: opts.config.consumerSecret,
+          timeoutMs: this._timeoutMs,
+          now: this._now,
+          fetch: this._fetch,
+        });
     // `_config` and `_tokens` are the two holders of live credential
     // material (key/secret/passkey/bearer). Their own classes keep those
     // values in module-level WeakMaps — never own properties — so even a
@@ -845,6 +959,8 @@ export class MpesaClient {
     // nested objects. Values stay readable on the client; public API is unchanged.
     Object.defineProperty(this, "_config", { enumerable: false });
     Object.defineProperty(this, "_tokens", { enumerable: false });
+    Object.defineProperty(this, "_fetchIsInjected", { enumerable: false });
+    Object.defineProperty(this, "_ownsTokens", { enumerable: false });
   }
 
   /**
@@ -863,11 +979,17 @@ export class MpesaClient {
   }
 
   /**
-   * Create a MpesaClient from environment variables. Reads
-   * `MPESA_CONSUMER_KEY`, `MPESA_CONSUMER_SECRET`, `MPESA_SHORTCODE`,
-   * `MPESA_PASSKEY`, and optionally `MPESA_ENVIRONMENT`. Credentials are
-   * trimmed: a blank/whitespace-only value counts as missing and is NAMED
-   * in the error.
+   * Create a MpesaClient from environment variables.
+   *
+   * `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET` are the ONLY hard
+   * requirements; `MPESA_SHORTCODE` and `MPESA_PASSKEY` are OPTIONAL and
+   * `MPESA_ENVIRONMENT` is optional. All values are trimmed
+   * (env normalization kept); a blank/whitespace-only optional value is
+   * OMITTED. `MPESA_CONSUMER_KEY`/`MPESA_CONSUMER_SECRET` missing-or-blank
+   * throws a FIELD-SPECIFIC `ConfigError`. `MPESA_PASSKEY` is LAZILY
+   * required by STK Push/Query (bound into the request Password) and
+   * `MPESA_SHORTCODE` is optional (a shortcode-free client works; any
+   * endpoint needing one rejects a missing one where it is required).
    *
    * The environment is normalized ONCE (trimmed and lowercased) from either
    * the explicit `env` argument or `MPESA_ENVIRONMENT`. Accepted spellings:
@@ -897,22 +1019,26 @@ export class MpesaClient {
    * ```
    */
   static fromEnv(env?: "sandbox" | "production" | "prod"): MpesaClient {
-    const names = [
-      "MPESA_CONSUMER_KEY",
-      "MPESA_CONSUMER_SECRET",
-      "MPESA_SHORTCODE",
-      "MPESA_PASSKEY",
-    ] as const;
-    const values = names.map((name) => (process.env[name] ?? "").trim());
-    const missing = names.filter((_, index) => values[index] === "");
-    if (missing.length > 0) {
-      throw new ConfigError(
-        `mpesa: missing required env var(s): ${missing.join(", ")}`,
-      );
+    // Credentials: the consumer key and secret are the ONLY hard env
+    // requirements (Go/Python parity — Config.Validate enforces nothing
+    // beyond them). Each missing/blank one throws a FIELD-SPECIFIC error
+    // naming the exact variable the operator must set.
+    const key = (process.env.MPESA_CONSUMER_KEY ?? "").trim();
+    const secret = (process.env.MPESA_CONSUMER_SECRET ?? "").trim();
+    if (key === "") {
+      throw new ConfigError("mpesa: missing required env var: MPESA_CONSUMER_KEY");
     }
-    const [key, secret, shortcode, passkey] = values as [
-      string, string, string, string,
-    ];
+    if (secret === "") {
+      throw new ConfigError("mpesa: missing required env var: MPESA_CONSUMER_SECRET");
+    }
+    // Shortcode and passkey are OPTIONAL: a blank/whitespace-only value is
+    // OMITTED entirely (Config defaults them to "" — Go/Python parity), and
+    // each endpoint that needs one enforces it LAZILY: STK Push/Query reject
+    // a blank passkey, and shortcode-bearing endpoints reject a missing one
+    // where it is actually required. A key/secret-only client therefore
+    // works for B2C/B2B/C2B and other flows that carry their own shortcode.
+    const shortcode = (process.env.MPESA_SHORTCODE ?? "").trim();
+    const passkey = (process.env.MPESA_PASSKEY ?? "").trim();
 
     const raw = (env ?? process.env.MPESA_ENVIRONMENT ?? "sandbox").trim().toLowerCase();
     let environment: Environment;
@@ -941,7 +1067,13 @@ export class MpesaClient {
     }
 
     return new MpesaClient({
-      config: new Config({ consumerKey: key, consumerSecret: secret, shortcode, passkey, environment }),
+      config: new Config({
+        consumerKey: key,
+        consumerSecret: secret,
+        ...(shortcode !== "" && { shortcode }),
+        ...(passkey !== "" && { passkey }),
+        environment,
+      }),
     });
   }
 
@@ -962,22 +1094,29 @@ export class MpesaClient {
   /**
    * Release resources owned by THIS client. Idempotent.
    *
-   * - Marks the client closed: every subsequent endpoint call fails fast in
-   *   `_post` with a clear error instead of dispatching a request.
+   * - Marks the client closed (`_closed`): every subsequent endpoint call
+   *   fails fast in `_post` with a `NotDispatchedError` instead of
+   *   dispatching a request; a closed client dispatches nothing.
    * - Aborts all in-flight requests dispatched by this client (their
-   *   timeout timers are cleared on the normal exit path as before).
-   * - Neutralizes this client's own cached token reference if one is ever
-   *   held directly. Today the bearer lives EXCLUSIVELY inside
-   *   {@link TokenManager} in a module-level WeakMap, so there is no direct
-   *   reference to clear here.
+   *   timeout timers are cleared on the normal exit path as before);
+   *   `_activeControllers` is emptied. Aborted in-flight calls are
+   *   classified as aborts (no quota refund).
+   * - Clears the cached token ONLY when THIS client OWNS its
+   *   {@link TokenManager} PRIVATELY (`_ownsTokens` — any injected
+   *   `fetch`/`now`/`timeoutMs` constructs a private manager). The
+   *   process-wide SHARED token manager is left intact for sibling
+   *   clients, and no externally supplied manager is cleared (none is
+   *   injectable). After a private clear, a subsequent use would mint a
+   *   fresh bearer — but a closed client dispatches nothing.
    *
-   * LIMITATION — DELIBERATE: `close()` does NOT clear the token inside
-   * `TokenManager` (auth.ts) and does NOT evict or disturb the process-wide
-   * SHARED token manager. The shared cache is used by sibling clients, so
-   * invalidating it here would break them; the token manager is also owned
-   * by another module whose internals are intentionally private. The only
-   * guarantee `close()` provides is that THIS client issues no further
-   * requests and releases its own in-flight abort controllers.
+   * **In-flight OAuth residual:** `close()` does NOT cancel an OAuth
+   * refresh already in flight. A `_doRefresh` that has already started
+   * may still COMMIT after the clear — re-caching a token and bumping
+   * `_generation` on a private manager (or refreshing a shared one)
+   * after `clear()`. That re-cached token is never USED by this closed
+   * client, which dispatches nothing further.
+   *
+   * `close()` is idempotent: a second call is a no-op.
    */
   close(): void {
     if (this._closed) return;
@@ -991,8 +1130,12 @@ export class MpesaClient {
       }
     }
     this._activeControllers.clear();
-    // No direct bearer reference is held by this client: the token lives in
-    // TokenManager's WeakMap (see limitation above). Nothing to neutralize.
+    // Clear the cached bearer ONLY for a privately-owned manager. The
+    // shared process-wide manager is left intact for sibling clients;
+    // generation + failure counters are untouched by `clear()`.
+    if (this._ownsTokens) {
+      this._tokens.clear();
+    }
   }
 
   /**
@@ -1073,6 +1216,24 @@ export class MpesaClient {
     };
   }
 
+  /**
+   * Whether a transport failure refunds the daily quota. Applies to BOTH
+   * legs symmetrically — the business-leg fetch and the OAuth token legs
+   * (the cold-start `getTokenWithGen` leg and the forced-refresh leg on
+   * the 401 retry path).
+   *
+   * Transport-only rollback is preserved EXCEPT: an **abort** (internal
+   * timeout `controller.abort()`, `close()` abort, caller `signal`
+   * abort) or an **injected-fetch error** (`this._fetch` rejects before
+   * dispatch / not-dispatched) is NOT refunded. Only a genuine transport
+   * failure of a dispatched request refunds.
+   */
+  private _shouldRefundOnTransport(err: unknown): boolean {
+    if (isAbortFailure(err)) return false;   // abort: not refundable
+    if (this._fetchIsInjected) return false; // injected-fetch error: not refundable
+    return true;                             // genuine transport failure of a dispatched request
+  }
+
   // ── Shared POST helper ────────────────────────────────────────────────────
 
   /**
@@ -1096,19 +1257,41 @@ export class MpesaClient {
    * the OAuth GET not-dispatched. Typed failures (gateway non-2xx,
    * oversize, decode, rate limit) always keep the reservation.
    *
+   * On EVERY leg the refund fires ONLY for a genuine transport failure:
+   * an ABORT (internal timeout, `close()` abort, caller `signal` abort)
+   * and an injected-fetch rejection (`fetch` configured by the caller, so
+   * `this._fetch` rejects before dispatch) are never refunded — the
+   * OAuth legs apply the exact same rule, via the same
+   * `_shouldRefundOnTransport` helper, as the business leg.
+   *
    * @param opts.onTransportError - Refund hook, invoked under the rule above
    *   — never for gateway responses, including 413 oversize and non-2xx
    *   `MpesaError`.
+   * @param opts.signal - Optional caller `AbortSignal`, combined with the
+   *   per-request internal timeout via `AbortSignal.any`. A pre-aborted
+   *   caller signal fails fast with `NotDispatchedError` (no fetch, no
+   *   quota refund); a caller abort mid-flight is classified as an abort
+   *   (no quota refund) and wrapped `NotDispatchedError` with `{ cause }`.
    */
   private async _post<T>(
     path: string,
     payload: unknown,
     out: (body: string) => T,
-    opts?: { onTransportError?: () => void },
+    opts?: { onTransportError?: () => void; signal?: AbortSignal },
   ): Promise<T> {
     // Fail fast for a closed client — no token read, no fetch, no ledger hit.
     if (this._closed) {
-      throw new Error("mpesa: MpesaClient is closed; no further requests are accepted");
+      throw new NotDispatchedError("mpesa: MpesaClient is closed; no further requests are accepted");
+    }
+
+    // A pre-aborted CALLER signal fails fast: no fetch, no OAuth, no
+    // quota refund — nothing is dispatched. Typed `NotDispatchedError`.
+    const callerSignal = opts?.signal;
+    if (callerSignal?.aborted) {
+      throw new NotDispatchedError(
+        `mpesa: POST ${path}: request aborted before dispatch`,
+        { cause: callerSignal.reason },
+      );
     }
 
     // Wire-format gate: refuse any amount that JSON.stringify would emit in
@@ -1132,23 +1315,50 @@ export class MpesaClient {
       // Cold start / forced refresh: no business request has left this
       // process, so an OAuth transport failure means nothing was
       // dispatched and the daily reservation is refunded. Typed failures
-      // (gateway answer / local gate) keep it.
-      if (!businessAttemptDispatched && isOAuthTransportFailure(err)) {
+      // (gateway answer / local gate) keep it. A `NotDispatchedError`
+      // from TokenManager is rethrown AS-IS; any non-NotDispatchedError
+      // OAuth transport failure is wrapped with `{ cause }`. ABORTS are
+      // not refundable. OAuth-leg refund is keyed on `isOAuthTransportFailure`
+      // AND the same `_shouldRefundOnTransport` rule the business leg uses,
+      // so an aborted OAuth round-trip and an injected-fetch rejection
+      // behave identically on both legs.
+      const wrapped = wrapOAuthTransport(err);
+      if (!businessAttemptDispatched
+          && isOAuthTransportFailure(wrapped)
+          && this._shouldRefundOnTransport(wrapped)) {
         opts?.onTransportError?.();
       }
-      throw err;
+      throw wrapped;
     }
 
     const attempt = async (token: string): Promise<{ status: number; contentType: string; body: string }> => {
       // `close()` may have run while the token promise was pending — never
       // dispatch after close even if the post-guard check passed earlier.
       if (this._closed) {
-        throw new Error("mpesa: MpesaClient is closed; request aborted before dispatch");
+        throw new NotDispatchedError("mpesa: MpesaClient is closed; request aborted before dispatch");
+      }
+      // Caller signal may have aborted while awaiting the token — re-check
+      // before dispatching; nothing is sent, nothing is refunded.
+      if (callerSignal?.aborted) {
+        throw new NotDispatchedError(
+          `mpesa: POST ${path}: request aborted before dispatch`,
+          { cause: callerSignal.reason },
+        );
       }
       const controller = new AbortController();
       this._activeControllers.add(controller);
-      if (this._closed) controller.abort();
+      if (this._closed) {
+        // `close()` raced us between the check above and registration:
+        // never dispatch after close; abort + release + throw typed.
+        controller.abort();
+        this._activeControllers.delete(controller);
+        throw new NotDispatchedError("mpesa: MpesaClient is closed; request aborted before dispatch");
+      }
       const timer = setTimeout(() => controller.abort(), this._timeoutMs);
+      // Combine caller signal + internal timeout. `AbortSignal.any([...])`.
+      const signal = callerSignal !== undefined
+        ? combineAbortSignals([controller.signal, callerSignal])
+        : controller.signal;
 
       // One clear, on EVERY exit path: the timeout must cover the BODY read
       // too (a server that trickles the body after the headers would
@@ -1165,16 +1375,22 @@ export class MpesaClient {
               "Authorization": `Bearer ${token}`,
             },
             body: JSON.stringify(payload),
-            signal: controller.signal,
+            signal,
           });
         } catch (err) {
-          // Transport-level failure: the request may never have reached
-          // the gateway, so the daily accrual taken at the gate is
+          // Transport-level failure: wrapped in a typed `NotDispatchedError`
+          // with `{ cause }`. The daily accrual taken at the gate is
           // refunded (transport-only rollback — gateway responses below
-          // keep the reservation).
-          opts?.onTransportError?.();
+          // keep the reservation) ONLY for a GENUINE transport failure of
+          // a dispatched request: NOT for an ABORT (internal timeout,
+          // `close()` abort, caller `signal` abort) and NOT for an
+          // INJECTED-FETCH error (`this._fetch` rejects before dispatch /
+          // not-dispatched).
+          if (this._shouldRefundOnTransport(err)) {
+            opts?.onTransportError?.();
+          }
           const msg = err instanceof Error ? err.message : String(err);
-          throw new Error(`mpesa: POST ${path}: ${msg}`);
+          throw new NotDispatchedError(`mpesa: POST ${path}: ${msg}`, { cause: err });
         }
 
         const ct = resp.headers.get("content-type") ?? "";
@@ -1195,7 +1411,7 @@ export class MpesaClient {
         // Second guard: bounded stream read — aborts once the accumulated
         // chunk total passes the cap (never materializes an oversized body).
         // Abort-aware: a mid-body stall rejects with the typed timeout error.
-        const text = await readBodyBounded(resp.body, path, MAX_RESPONSE_LEN, controller.signal);
+        const text = await readBodyBounded(resp.body, path, MAX_RESPONSE_LEN, signal);
 
         return { status: resp.status, contentType: ct, body: text };
       } finally {
@@ -1221,10 +1437,14 @@ export class MpesaClient {
           // 401 RETRY PATH: a refresh-leg transport failure refunds like
           // Go (the OAuth GET raises ErrNotDispatched — STKPush matches
           // it) and Python (the OAuth GET is marked not-dispatched).
-          if (isOAuthTransportFailure(err)) {
+          // `NotDispatchedError` rethrown as-is / wrapped with `{ cause }`;
+          // ABORTS and injected-fetch rejections are not refundable — the
+          // same rule (and helper) the business leg applies.
+          const wrapped = wrapOAuthTransport(err);
+          if (isOAuthTransportFailure(wrapped) && this._shouldRefundOnTransport(wrapped)) {
             opts?.onTransportError?.();
           }
-          throw err;
+          throw wrapped;
         }
         result = await attempt(freshTok);
       }
@@ -1265,7 +1485,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async stkPush(req: STKPushRequest): Promise<STKPushResponse> {
+  async stkPush(req: STKPushRequest & CallOptions): Promise<STKPushResponse> {
     // Value copy — caller's object is never mutated
     const r = { ...req };
 
@@ -1362,7 +1582,7 @@ export class MpesaClient {
       STK_PUSH_PATH,
       payload,
       (body) => decodeJsonObject<STKPushResponse>(body, STK_PUSH_PATH),
-      { onTransportError: rollbackDaily },
+      { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -1385,7 +1605,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async stkQuery(req: STKQueryRequest): Promise<STKQueryResponse> {
+  async stkQuery(req: STKQueryRequest & CallOptions): Promise<STKQueryResponse> {
     // Value copy
     const r = { ...req };
 
@@ -1442,7 +1662,7 @@ export class MpesaClient {
       // Normalize the string|number wire trap to string (parseAsyncResult
       // pattern) so callers always observe `ResultCode: string`.
       return { ...parsed, ResultCode: String(parsed.ResultCode ?? "") };
-    });
+    }, { ...(r.signal !== undefined && { signal: r.signal }) });
   }
 
   /**
@@ -1470,7 +1690,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async b2cPayout(req: B2CRequest): Promise<ConversationResponse> {
+  async b2cPayout(req: B2CRequest & CallOptions): Promise<ConversationResponse> {
     // Value copy
     const r = { ...req };
 
@@ -1534,7 +1754,7 @@ export class MpesaClient {
           decodeJsonObject<ConversationResponse>(body, B2C_PATH),
           r.originatorConversationID,
         ),
-      { onTransportError: rollbackDaily },
+      { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -1563,7 +1783,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async b2bPayment(req: B2BPaymentRequest): Promise<ConversationResponse> {
+  async b2bPayment(req: B2BPaymentRequest & CallOptions): Promise<ConversationResponse> {
     // Value copy — caller's object is never mutated
     const r = { ...req };
 
@@ -1633,7 +1853,7 @@ export class MpesaClient {
           decodeJsonObject<ConversationResponse>(body, B2B_PATH),
           r.originatorConversationID,
         ),
-      { onTransportError: rollbackDaily },
+      { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -1660,7 +1880,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async taxRemittance(req: TaxRemittanceRequest): Promise<ConversationResponse> {
+  async taxRemittance(req: TaxRemittanceRequest & CallOptions): Promise<ConversationResponse> {
     // Value copy — caller's object is never mutated
     const r = { ...req };
 
@@ -1735,7 +1955,7 @@ export class MpesaClient {
           decodeJsonObject<ConversationResponse>(body, TAX_REMITTANCE_PATH),
           r.originatorConversationID,
         ),
-      { onTransportError: rollbackDaily },
+      { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -1759,7 +1979,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async transactionStatus(req: TransactionStatusRequest): Promise<ConversationResponse> {
+  async transactionStatus(req: TransactionStatusRequest & CallOptions): Promise<ConversationResponse> {
     // Value copy (spread of the XOR union stays non-mutating)
     const r = { ...req };
 
@@ -1814,6 +2034,7 @@ export class MpesaClient {
 
     return this._post(TX_STATUS_PATH, payload, (body) =>
       decodeJsonObject<ConversationResponse>(body, TX_STATUS_PATH),
+      { ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -1839,7 +2060,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async reversal(req: ReversalRequest): Promise<ConversationResponse> {
+  async reversal(req: ReversalRequest & CallOptions): Promise<ConversationResponse> {
     // Value copy
     const r = { ...req };
 
@@ -1882,7 +2103,7 @@ export class MpesaClient {
       REVERSAL_PATH,
       payload,
       (body) => decodeJsonObject<ConversationResponse>(body, REVERSAL_PATH),
-      { onTransportError: rollbackDaily },
+      { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -1904,7 +2125,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async accountBalance(req: AccountBalanceRequest): Promise<ConversationResponse> {
+  async accountBalance(req: AccountBalanceRequest & CallOptions): Promise<ConversationResponse> {
     // Value copy
     const r = { ...req };
 
@@ -1940,6 +2161,7 @@ export class MpesaClient {
 
     return this._post(ACCOUNT_BALANCE_PATH, payload, (body) =>
       decodeJsonObject<ConversationResponse>(body, ACCOUNT_BALANCE_PATH),
+      { ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -1959,7 +2181,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async c2bRegisterURL(req: C2BRegisterRequest): Promise<C2BAckResponse> {
+  async c2bRegisterURL(req: C2BRegisterRequest & CallOptions): Promise<C2BAckResponse> {
     // Value copy
     const r = { ...req };
 
@@ -1992,6 +2214,7 @@ export class MpesaClient {
 
     return this._post(C2B_REGISTER_PATH, payload, (body) =>
       decodeJsonObject<C2BAckResponse>(body, C2B_REGISTER_PATH),
+      { ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -2010,7 +2233,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async c2bSimulate(req: C2BSimulateRequest): Promise<C2BAckResponse> {
+  async c2bSimulate(req: C2BSimulateRequest & CallOptions): Promise<C2BAckResponse> {
     // Value copy
     const r = { ...req };
 
@@ -2051,7 +2274,7 @@ export class MpesaClient {
       C2B_SIMULATE_PATH,
       payload,
       (body) => decodeJsonObject<C2BAckResponse>(body, C2B_SIMULATE_PATH),
-      { onTransportError: rollbackDaily },
+      { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -2079,7 +2302,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async billRegister(req: BillRegisterRequest): Promise<BillAckResponse> {
+  async billRegister(req: BillRegisterRequest & CallOptions): Promise<BillAckResponse> {
     // Value copy — caller's object is never mutated
     const r = { ...req };
 
@@ -2135,7 +2358,7 @@ export class MpesaClient {
       BILL_REGISTER_PATH,
       payload,
       (body) => decodeJsonObject<BillAckResponse>(body, BILL_REGISTER_PATH),
-      { onTransportError: rollbackDaily },
+      { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -2153,7 +2376,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async billQuery(req: BillQueryRequest): Promise<BillAckResponse> {
+  async billQuery(req: BillQueryRequest & CallOptions): Promise<BillAckResponse> {
     // Value copy — caller's object is never mutated
     const r = { ...req };
 
@@ -2174,6 +2397,7 @@ export class MpesaClient {
       BILL_QUERY_PATH,
       payload,
       (body) => decodeJsonObject<BillAckResponse>(body, BILL_QUERY_PATH),
+      { ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -2196,7 +2420,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async billUpdate(req: BillUpdateRequest): Promise<BillAckResponse> {
+  async billUpdate(req: BillUpdateRequest & CallOptions): Promise<BillAckResponse> {
     // Value copy — caller's object is never mutated
     const r = { ...req };
 
@@ -2261,7 +2485,7 @@ export class MpesaClient {
       BILL_UPDATE_PATH,
       payload,
       (body) => decodeJsonObject<BillAckResponse>(body, BILL_UPDATE_PATH),
-      { onTransportError: rollbackDaily },
+      { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -2279,7 +2503,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async billDelete(req: BillDeleteRequest): Promise<BillAckResponse> {
+  async billDelete(req: BillDeleteRequest & CallOptions): Promise<BillAckResponse> {
     // Value copy — caller's object is never mutated
     const r = { ...req };
 
@@ -2300,6 +2524,7 @@ export class MpesaClient {
       BILL_DELETE_PATH,
       payload,
       (body) => decodeJsonObject<BillAckResponse>(body, BILL_DELETE_PATH),
+      { ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 
@@ -2318,7 +2543,7 @@ export class MpesaClient {
    * });
    * ```
    */
-  async generateQRCode(req: DynamicQRRequest): Promise<QRCodeResponse> {
+  async generateQRCode(req: DynamicQRRequest & CallOptions): Promise<QRCodeResponse> {
     // Value copy
     const r = { ...req };
 
@@ -2370,7 +2595,7 @@ export class MpesaClient {
       // QRCode is an opaque base64/data-URI payload: decode it with the
       // non-truncating QR decoder, unlike the generic 4096-capped coercion.
       (body) => decodeQRCodeResponse(body, QR_CODE_PATH),
-      { onTransportError: rollbackDaily },
+      { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
 }

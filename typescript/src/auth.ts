@@ -98,13 +98,27 @@ type TokenSnapshot = [token: string, generation: number];
  * now carries the meaning the client's cold-start refund decision needs.
  */
 export class NotDispatchedError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: { cause?: unknown }) {
+    // `{ cause }` is forwarded to `Error`, preserving the underlying
+    // transport error on `err.cause` while `message` stays stable.
+    // `undefined` options and an absent `cause` key are both fine.
+    super(message, options);
     this.name = "NotDispatchedError";
     // Restore the prototype chain when downlevelled to ES5 targets so
     // `err instanceof NotDispatchedError` stays reliable.
     Object.setPrototypeOf(this, NotDispatchedError.prototype);
   }
+}
+
+/**
+ * Type guard for {@link NotDispatchedError}. The transport-failure marker
+ * used by `MpesaClient`'s daily-quota refund classification. Returns
+ * `true` ONLY for a `NotDispatchedError` instance — a plain `Error`
+ * carrying the same message, or any typed `MpesaError`, is NOT
+ * not-dispatched.
+ */
+export function isNotDispatchedError(err: unknown): boolean {
+  return err instanceof NotDispatchedError;
 }
 
 // ─── Refresh cadence ──────────────────────────────────────────────────────────
@@ -408,6 +422,33 @@ export class TokenManager {
     return { generation: this._generation, cached: this._token !== null };
   }
 
+  /**
+   * Drop the cached bearer WITHOUT touching refresh bookkeeping.
+   *
+   * Sets `_token` to `null` and resets `_expiresAt` to `0`, so a
+   * subsequent {@link getToken}/{@link getTokenWithGen} MUST mint a fresh
+   * bearer rather than replaying a cached (possibly revoked) one. The
+   * generation counter `_generation` and the rate-limit failure counters
+   * (`_failures`, `_lastAttemptMs`) are deliberately left UNTOUCHED:
+   * clearing is not a refresh, so it neither invalidates a concurrent
+   * 401-generation guard nor re-arms the refresh rate-limit gate.
+   *
+   * Called by `MpesaClient.close()` ONLY for a PRIVATELY-OWNED manager;
+   * the process-wide shared manager is never cleared.
+   *
+   * **Concurrency residual:** an in-flight `_doRefresh` promise is NOT
+   * cancelled. If a refresh is already in progress when `clear()` runs,
+   * its `_fetchToken` critical section may still COMMIT — re-caching a
+   * token and bumping `_generation` — after this returns. Clearing does
+   * not race-guard against that; a closed `MpesaClient` simply dispatches
+   * nothing further (its `_closed` flag refuses every endpoint, so no
+   * re-cached token can be USED through the closed client).
+   */
+  clear(): void {
+    this._token = null;
+    this._expiresAt = 0;
+  }
+
   // ── Private ───────────────────────────────────────────────────────────────
 
   /**
@@ -550,10 +591,14 @@ export class TokenManager {
           signal: controller.signal,
         });
       } catch (err) {
+        // A `NotDispatchedError` from the (possibly injected) transport is
+        // rethrown AS-IS; any other transport rejection is wrapped in a
+        // typed `NotDispatchedError` with `{ cause }`, so the client can
+        // refund by `instanceof` instead of matching a message prefix.
+        // `message` text stays `mpesa: oauth request: <cause>`.
+        if (err instanceof NotDispatchedError) throw err;
         const msg = err instanceof Error ? err.message : String(err);
-        // Typed, so the client can refund a cold-start reservation by
-        // `instanceof` instead of matching this message across files.
-        throw new NotDispatchedError(`mpesa: oauth request: ${msg}`);
+        throw new NotDispatchedError(`mpesa: oauth request: ${msg}`, { cause: err });
       }
 
       // First guard: honest Content-Length over the cap → cancel without
@@ -572,7 +617,18 @@ export class TokenManager {
       // Second guard: bounded stream read — aborts once the accumulated chunk
       // total passes the cap even when Content-Length is absent or dishonest.
       // Abort-aware: a mid-body stall rejects with the typed timeout error.
-      const text = await readBodyBounded(resp.body, OAUTH_PATH, MAX_BODY_BYTES, controller.signal);
+      // TYPED failures (413 oversize / 408 abort-timeout `MpesaError`) pass
+      // through unchanged; a raw stream/transport rejection on the OAuth
+      // leg is wrapped in `NotDispatchedError` with `{ cause }`.
+      let text: string;
+      try {
+        text = await readBodyBounded(resp.body, OAUTH_PATH, MAX_BODY_BYTES, controller.signal);
+      } catch (err) {
+        if (err instanceof MpesaError) throw err;
+        if (err instanceof NotDispatchedError) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new NotDispatchedError(`mpesa: oauth request: ${msg}`, { cause: err });
+      }
 
       if (resp.status < 200 || resp.status > 299) {
         throw MpesaError.fromResponse(resp.status, text, contentType);

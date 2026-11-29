@@ -373,13 +373,15 @@ describe("MpesaClient.fromEnv", () => {
     expect((caught as Error).message).toContain("live");
   });
 
-  it("rejects whitespace-only credentials and names the variable", () => {
+  it("rejects whitespace-only hard-required credentials and names the variable", () => {
+    // Task 3.3: ONLY MPESA_CONSUMER_KEY + MPESA_CONSUMER_SECRET are hard
+    // requirements. A blank/whitespace-only OPTIONAL MPESA_SHORTCODE /
+    // MPESA_PASSKEY is OMITTED (not an error) — tested separately below.
+    // (Updated from the old behavior that also required shortcode+passkey.)
     for (const blank of [" ", "\t", "\n"]) {
       for (const name of [
         "MPESA_CONSUMER_KEY",
         "MPESA_CONSUMER_SECRET",
-        "MPESA_SHORTCODE",
-        "MPESA_PASSKEY",
       ]) {
         stubCredentials();
         delete process.env.MPESA_ENVIRONMENT;
@@ -410,7 +412,11 @@ describe("MpesaClient.fromEnv", () => {
     expect(client.toString()).toContain("production");
   });
 
-  it("names every missing MPESA_* variable", () => {
+  it("names every missing hard-required MPESA_* variable; shortcode/passkey optional", () => {
+    // Task 3.3: only MPESA_CONSUMER_KEY + MPESA_CONSUMER_SECRET are hard
+    // requirements. Missing/blank MPESA_SHORTCODE / MPESA_PASSKEY no
+    // longer throw here; passkey is lazily required by STK endpoints and
+    // shortcode is optional. (Updated from old requires-all-four behavior.)
     vi.stubEnv("MPESA_CONSUMER_KEY", "key");
     vi.stubEnv("MPESA_CONSUMER_SECRET", "");
     vi.stubEnv("MPESA_SHORTCODE", "");
@@ -420,10 +426,9 @@ describe("MpesaClient.fromEnv", () => {
     expect(() => MpesaClient.fromEnv()).toThrow(
       /MPESA_CONSUMER_SECRET/,
     );
-    expect(() => MpesaClient.fromEnv()).toThrow(
-      /MPESA_SHORTCODE/,
-    );
-    expect(() => MpesaClient.fromEnv()).toThrow(/MPESA_PASSKEY/);
+    // shortcode + passkey are NOT hard requirements:
+    vi.stubEnv("MPESA_CONSUMER_SECRET", "secret");
+    expect(() => MpesaClient.fromEnv()).not.toThrow();
   });
 });
 
