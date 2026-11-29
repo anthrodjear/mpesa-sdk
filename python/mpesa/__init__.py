@@ -76,7 +76,7 @@ from .responses import (
 )
 from .results import AsyncResult, BalanceSegment, parse_balance_segments
 
-__version__ = "0.8.0"
+__version__ = "0.8.1"
 
 __all__ = [
     "AccountBalanceRequest",
