@@ -63,9 +63,11 @@ verdict arrives on your `CallBackURL` — or poll `STKQuery`. See
 
 ## Receiving callbacks
 
-`tokenOnFile`, `repo`, `markPaid`, `markPendingReconcile` and `client` are application code.
+`tokenOnFile`, `repo`, `events`, `enqueue`, `limiter`, `db`, `log`, `markPendingReconcile` and `client` are application code; credentials come from `mpesa.NewClientFromEnv()` — no key/secret/passkey literal anywhere.
 
-A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment.
+A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. Keep the established four-layer hierarchy intact — settle only via `STKQuery` bound to your stored `CheckoutRequestID`; gate the endpoint with `NewCallbackToken()`/`CallbackTokenEqual()`; bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route (`429` + `Retry-After`) and log **structured identifiers only** (`checkout_request_id`, result code, event key) — never full bodies, tokens or secrets.
+
+**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `ParseSTKCallback` only parses and validates.
 
 ```go
 // tokenOnFile was generated with mpesa.NewCallbackToken() and stored with the order.
@@ -75,32 +77,81 @@ func stkCallback(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r) // identical answer for wrong and unknown paths
 		return
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	if !limiter.Allow(r.RemoteAddr) { // 5th control: route rate limit
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests) // 429: over budget, retry later
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20)) // 1 MiB cap
 	if err != nil {
 		w.WriteHeader(http.StatusOK) // always ACK Safaricom
 		return
 	}
 	res, err := mpesa.ParseSTKCallback(body)
 	if err != nil || res == nil {
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusOK) // malformed: ACK, never 5xx
+		return
+	}
+	resultCode := fmt.Sprint(res.Classify())
+	receipt := fmt.Sprint(res.MetadataMap()["MpesaReceiptNumber"]) // advisory, dedup component only
+	key := [3]string{res.CheckoutRequestID, resultCode, receipt}    // unique dedup key (ADR-010)
+	if !events.InsertUnique(key, body) { // persist BEFORE any settlement
+		w.WriteHeader(http.StatusOK) // at-least-once redelivery: ACK, ignore
+		return
+	}
+	slog.Info("stk.callback", "checkout_request_id", res.CheckoutRequestID,
+		"result_code", resultCode, "event_id", key) // structured IDs ONLY; no body/token/secrets
+	enqueue(key)                 // app-side worker picks it up
+	w.WriteHeader(http.StatusOK) // ACK immediately — no query, no settle
+}
+
+// --- app-side worker (runs after the 200 has been sent) ---
+func handleSTKEvent(ctx context.Context, key [3]string, raw []byte) {
+	res, err := mpesa.ParseSTKCallback(raw)
+	if err != nil || res == nil {
 		return
 	}
 	order, ok := repo.ByCheckoutID(res.CheckoutRequestID)
 	if !ok {
-		w.WriteHeader(http.StatusOK) // unknown: ACK and ignore
-		return
+		return // unknown: nothing to settle
 	}
+	paid := false
 	if res.Classify() == mpesa.ResultClassSuccess {
-		q, err := client.STKQuery(r.Context(),
+		q, err := client.STKQuery(ctx,
 			mpesa.STKQueryRequest{CheckoutRequestID: res.CheckoutRequestID})
 		if err == nil && q.ResultCode == "0" && res.AmountMatches(order.Amount) {
-			markPaid(order) // settled by query, never by the bare hit
-			w.WriteHeader(http.StatusOK)
-			return
+			rcpt := fmt.Sprint(res.MetadataMap()["MpesaReceiptNumber"]) // advisory only
+			paid = settle(order, rcpt, res.Amount())                    // CAS + outbox, below
 		}
 	}
-	markPendingReconcile(order) // failure/indeterminate: never auto-fail
-	w.WriteHeader(http.StatusOK)
+	if !paid {
+		markPendingReconcile(order) // failure/indeterminate: never auto-fail
+	}
+}
+
+// --- settle() stub: conditional (CAS) transition + outbox — application-side (ADR-010) ---
+func settle(order Order, receipt string, amount int64) bool {
+	tx, err := db.Begin()
+	if err != nil {
+		return false
+	}
+	defer tx.Rollback()
+	r, err := tx.Exec(
+		"UPDATE orders SET status='paid', receipt=?, amount=? "+
+			"WHERE id=? AND status IN ('pending','awaiting_callback')",
+		receipt, amount, order.ID)
+	if err != nil {
+		return false
+	}
+	if n, _ := r.RowsAffected(); n != 1 {
+		return false // already settled / not pending
+	}
+	if _, err := tx.Exec(
+		"INSERT INTO outbox(topic,payload) VALUES('payment.paid',?)",
+		fmt.Sprintf(`{"order_id":%d,"receipt":%q}`, order.ID, receipt)); err != nil {
+		return false
+	}
+	return tx.Commit() == nil
 }
 ```
 

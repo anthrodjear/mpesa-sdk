@@ -221,75 +221,178 @@ classifyResultCode("1037") === ResultClass.INDETERMINATE // canonical member nam
 
 ### Receiving payment callbacks (STK Push results)
 
-Daraja POSTs the push outcome to your `CallBackURL`. Callbacks are **unsigned** — there is no signature to verify, so rank your controls: settle **only** via a query bound to your stored `CheckoutRequestID` (a forged body parses fine and never survives the round-trip); gate the endpoint with URL tokens (`new_callback_token()` / Go `NewCallbackToken()` / TS `newCallbackToken()`); bind on `CheckoutRequestID` for **dedup only — it authenticates nothing against forgery**; IP allowlists are defense-in-depth. Full threat model: [SECURITY.md](SECURITY.md).
+Daraja POSTs the push outcome to your `CallBackURL`. Callbacks are **unsigned** — there is no signature to verify. Keep the established four-layer control hierarchy intact:
 
-**Amounts are advisory too.** STK Query does not return an amount, so additionally require the callback's amount to equal the amount **your order stored**: `result.verify_amount(order.amount)` (Python), `result.AmountMatches(orderAmount)` (Go), or `result.amountMatches(order.amount)` (TypeScript). Here `result` is the parsed STK callback for that CheckoutRequestID. These helpers fail closed on absent, duplicate-key, non-positive, malformed or mismatched amounts. The plain `amount()` / `Amount()` accessors are display-grade, never settlement-grade. Settle-first in each language:
+1. **Settle only via a query bound to your stored `CheckoutRequestID`** — a forged body parses fine and never survives the round-trip.
+2. **Gate the endpoint with URL tokens** (`new_callback_token()` / Go `NewCallbackToken()` / TS `newCallbackToken()`) — a valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment.
+3. **Bind on `CheckoutRequestID` for dedup only** — it authenticates nothing against forgery.
+4. **IP allowlists** — defense-in-depth.
+
+Add a **fifth control**: rate-limit the callback route and log **structured identifiers only**. Over-budget requests get `429` plus a `Retry-After` header; log `(checkout_request_id, result_code, event_id)` — never the raw body, never the URL token, never credentials. Full threat model: [SECURITY.md](SECURITY.md).
+
+**The handler never settles.** Callback delivery is at-least-once: the same outcome can be POSTed twice. The handler's only job is token gate → 1 MiB-capped read → parse → persist the raw event under a unique key `(checkout_request_id, result_code, receipt)` → ACK `200` immediately → enqueue. The query, stored-amount check and settlement move to an **app-side worker**; its `settle()` does a conditional/CAS state transition (only from pending states) plus an outbox write. **Dedup and CAS are application-side, not SDK behaviour (ADR-010)** — the SDK parsers only parse and validate.
+
+**Amounts are advisory too.** STK Query does not return an amount, so additionally require the callback's amount to equal the amount **your order stored**: `result.verify_amount(order.amount)` (Python), `res.AmountMatches(order.Amount)` (Go), or `result.amountMatches(order.amount)` (TypeScript). Here `result` is the parsed STK callback for that CheckoutRequestID. These helpers fail closed on absent, duplicate-key, non-positive, malformed or mismatched amounts. The plain `amount()` / `Amount()` accessors are display-grade, never settlement-grade.
+
+All three SDK helpers belong in the **app-side worker**, never in the HTTP handler — the 200 has already been ACKed by the time they run:
 
 ```python
+# app-side worker (ACK already returned to Daraja)
 resp = client.stk_query(STKQueryRequest(checkout_request_id=crid))
 if resp.result_code == "0" and result.verify_amount(order.amount):
-    settle(order)   # settled by query, never by the bare hit
+    settle(order)   # CAS + outbox, stub below — settled by query, never by the bare hit
 ```
 
 ```go
-res, err := c.STKQuery(ctx, mpesa.STKQueryRequest{CheckoutRequestID: crid})
-if err == nil && res.Classify() == mpesa.ResultClassSuccess && result.AmountMatches(orderAmount) {
-    settle(order) // settled by query, never by the bare hit
+// app-side worker (ACK already returned to Daraja)
+q, err := client.STKQuery(ctx, mpesa.STKQueryRequest{CheckoutRequestID: crid})
+if err == nil && q.Classify() == mpesa.ResultClassSuccess && res.AmountMatches(order.Amount) {
+    settle(order) // CAS + outbox, stub below — settled by query, never by the bare hit
 }
 ```
 
 ```ts
-const res = await client.stkQuery({ checkoutRequestID: crid });
-if (res.ResultCode === "0" && result.amountMatches(order.amount)) settle(order); // stkQuery normalizes ResultCode to string; raw callback JSON may carry "0" or 0 — normalize with String(), never parseInt (the number arm fails)
+// app-side worker (ACK already returned to Daraja)
+const q = await client.stkQuery({ checkoutRequestID: crid });
+if (q.ResultCode === "0" && result.amountMatches(order.amount)) settle(order); // CAS + outbox, stub below
 ```
+
+`stkQuery` normalizes `ResultCode` to string; raw callback JSON may carry `"0"` or `0` — normalize with `String()`, never `parseInt` (the number arm fails).
 
 Python has the most convenient parser:
 
 ```python
-from mpesa import ResultClass, STKQueryRequest, StkCallbackResult
 from flask import Flask, request
+from mpesa import ResultClass, STKQueryRequest, StkCallbackResult, callback_token_equal
 
 app = Flask(__name__)
-orders = {}  # checkout_request_id → your original order record
+app.config["MAX_CONTENT_LENGTH"] = 1 << 20   # 1 MiB cap at the framework too
 
-@app.post("/stk/callback")
-def stk_callback():
-    result = StkCallbackResult.from_json(request.get_data())  # raw body bytes
+# token_on_file, repo, events, enqueue, limiter, db, log, client, settle and
+# mark_pending_reconcile are application code. Load credentials via
+# MpesaClient.from_env() — no key/secret/passkey literal anywhere.
 
-    order = orders.get(result.checkout_request_id)            # dedup FIRST (not authentication)
+@app.post("/mpesa/callback/<token>")
+def stk_callback(token: str):
+    if not callback_token_equal(token_on_file, token):          # token gate FIRST
+        return "", 200
+    if not limiter.allow(client_ip(request)):                   # 5th control: route rate limit
+        return "", 429, {"Retry-After": "1"}                    # over budget: no ACK, retry later
+    raw = request.get_data()                                    # already capped at 1 MiB
+    try:
+        result = StkCallbackResult.from_json(raw)
+    except ValueError:
+        return "", 200                                          # malformed: ACK, never 5xx
+    result_code = str(result.classify())                        # result-code class, app-side dedup
+    key = (result.checkout_request_id, result_code,             # unique key (checkout_request_id,
+           result.mpesa_receipt() or "")                        #   result_code, receipt)
+    if not events.insert_unique(key, raw_body=raw):             # persist BEFORE any settlement
+        return "", 200                                          # at-least-once redelivery: ACK, ignore
+    log.info("stk.callback", checkout_request_id=key[0],        # structured IDs ONLY —
+             result_code=result_code, event_id=key)             # never body, token or secrets
+    enqueue(key)                                                # app-side worker picks it up
+    return "", 200                                              # ACK immediately — no query, no settle
+
+
+# --- app-side worker (runs after the 200 has been sent) ---
+def handle_stk_event(event):
+    result = StkCallbackResult.from_json(event.raw_body)
+    order = repo.by_checkout(result.checkout_request_id)
     if order is None:
-        return "", 200                                        # unknown: ACK, ignore
-
-    if result.classify() is ResultClass.SUCCESS:              # callback = hint only…
-        resp = client.stk_query(STKQueryRequest(              # …settle via the query round-trip
+        return                                                  # unknown: nothing to settle
+    paid = False
+    if result.classify() is ResultClass.SUCCESS:                # callback = hint only…
+        resp = client.stk_query(STKQueryRequest(                # …settle via the query round-trip
             checkout_request_id=result.checkout_request_id))
         if resp.result_code == "0" and result.verify_amount(order.amount):
-            # Query confirms payment; the amount matches OUR stored order record.
-            # receipt still comes from the advisory body — display-grade only.
-            settle(order, receipt=result.mpesa_receipt(), amount=result.amount())
-    else:
+            paid = settle(order, receipt=result.mpesa_receipt(),
+                          amount=result.amount())               # CAS + outbox, stub below
+    if not paid:
         mark_pending_reconcile(order)   # failure/indeterminate → stk_query decides, never refund here
 
-    return "", 200                                            # ACK immediately
+
+# --- settle() stub: conditional (CAS) transition + outbox — application-side (ADR-010) ---
+def settle(order, *, receipt, amount):
+    with db.transaction():
+        n = db.execute(
+            "UPDATE orders SET status='paid', receipt=?, amount=? "
+            "WHERE id=? AND status IN ('pending','awaiting_callback')",
+            (receipt, amount, order.id)).rowcount
+        if n != 1:
+            return False                                        # already settled / not pending
+        db.execute("INSERT INTO outbox(topic,payload) VALUES('payment.paid',?)",
+                   (json.dumps({"order_id": order.id, "receipt": receipt}),))
+    return True
 ```
 
-(`client`, `settle`, `mark_pending_reconcile` are your functions.) Typed metadata helpers: `amount()`, `mpesa_receipt()`, `phone_number()`, `transaction_date()`, the settlement gate `verify_amount(expected)`, plus `metadata()` for the raw first-wins map — Go exposes `STKCallbackResult.MetadataMap()` plus the strict `Amount()` and `AmountMatches(expected)`; TypeScript `parseSTKCallback(rawBody)` returns a `StkCallback` with `metadata()` (a first-wins `MetadataMap`), `amount()`, `amountMatches(expected)`, `mpesaReceiptNumber()`, `transactionDate()`, `phoneNumber()`, `duplicateKeys()`, and `classify()`; the `MetadataMap` values are also reachable via `.get(key)`. Async results expose the equivalent `verify_amount` / `amountMatches` on `AsyncResult` / `ParsedAsyncResult`. All amount accessors reject non-positive, fractional, sub-cent, whitespace-padded and above-10^12 values; all verification helpers additionally refuse duplicated metadata keys. `parseSTKCallback` accepts the full `{"Body":{"stkCallback":{…}}}` envelope OR a bare result object, refuses bodies over 1 MiB (UTF-8 bytes), and raises a typed `MpesaDecodeError` (never a raw `SyntaxError`/`TypeError`) on malformed shapes. `classifyResultCode` mirrors Python's `classify_result_code`. Cap request bodies at your framework level too; `parseSTKCallback` enforces the same 1 MiB cap itself. Callbacks late or missing? Poll synchronously: `stk_query(STKQueryRequest(checkout_request_id=…))` returns the outcome directly (`resp.result_code`, string-normalized) — back off between polls (+30s/+60s/+120s), classify each result, and only settle on terminal codes.
+(`client`, `settle`, `mark_pending_reconcile`, `events`, `enqueue`, `limiter`, `db`, `log` and `client_ip` are your application code — the SDK does **not** dedup or perform CAS; that is application-side, ADR-010.) Typed metadata helpers: `amount()`, `mpesa_receipt()`, `phone_number()`, `transaction_date()`, the settlement gate `verify_amount(expected)`, plus `metadata()` for the raw first-wins map — Go exposes `STKCallbackResult.MetadataMap()` plus the strict `Amount()` and `AmountMatches(expected)`; TypeScript `parseSTKCallback(rawBody)` returns a `StkCallback` with `metadata()` (a first-wins `MetadataMap`), `amount()`, `amountMatches(expected)`, `mpesaReceiptNumber()`, `transactionDate()`, `phoneNumber()`, `duplicateKeys()`, and `classify()`; the `MetadataMap` values are also reachable via `.get(key)`. Async results expose the equivalent `verify_amount` / `amountMatches` on `AsyncResult` / `ParsedAsyncResult`. All amount accessors reject non-positive, fractional, sub-cent, whitespace-padded and above-10^12 values; all verification helpers additionally refuse duplicated metadata keys. `parseSTKCallback` accepts the full `{"Body":{"stkCallback":{…}}}` envelope OR a bare result object, refuses bodies over 1 MiB (UTF-8 bytes), and raises a typed `MpesaDecodeError` (never a raw `SyntaxError`/`TypeError`) on malformed shapes. `classifyResultCode` mirrors Python's `classify_result_code`. Cap request bodies at your framework level too; `parseSTKCallback` enforces the same 1 MiB cap itself. Callbacks late or missing? Poll synchronously: `stk_query(STKQueryRequest(checkout_request_id=…))` returns the outcome directly (`resp.result_code`, string-normalized) — back off between polls (+30s/+60s/+120s), classify each result, and only settle on terminal codes.
 
 TypeScript STK callback example:
 
 ```ts
-import { parseSTKCallback, ResultClass } from "@mpesa-sdk/core";
+import express from "express";
+import { callbackTokenEqual, parseSTKCallback, ResultClass } from "@mpesa-sdk/core";
 
-const result = parseSTKCallback(reqBodyRaw);            // string | Uint8Array
-const order = repo.byCheckout(result.CheckoutRequestID); // dedup FIRST
-if (order === undefined) return ack();                   // unknown: ACK, ignore
-if (result.classify() === ResultClass.SUCCESS) {         // HINT only —
-  const resp = await client.stkQuery({ checkoutRequestID: result.CheckoutRequestID });
-  if (resp.ResultCode === "0" && result.amountMatches(order.amount)) {
-    settle(order, result.mpesaReceiptNumber(), result.amount());
+// tokenOnFile, repo, events, enqueue, limiter, db, log, client, settle and
+// markPendingReconcile are application code; get credentials via MpesaClient.fromEnv().
+app.post("/mpesa/callback/:token", express.raw({ type: "application/json", limit: "1mb" }),
+  async (req, res) => {
+    if (!callbackTokenEqual(tokenOnFile, req.params.token)) return res.status(404).end();
+    if (!limiter.allow(req.ip)) {                       // 5th control: route rate limit
+      res.set("Retry-After", "1");
+      return res.status(429).end();                     // over budget: no ACK, retry later
+    }
+    let result: ReturnType<typeof parseSTKCallback>;
+    try {
+      result = parseSTKCallback(req.body);              // parser also enforces the 1 MiB cap
+    } catch {
+      return res.status(200).end();                     // malformed: always ACK
+    }
+    const resultCode = String(result.classify());
+    const key = `${result.CheckoutRequestID}|${resultCode}|${result.mpesaReceiptNumber() ?? ""}`;
+    if (!events.insertUnique(key, req.body)) return res.status(200).end(); // persist BEFORE settle
+    log.info("stk.callback", {                          // structured IDs ONLY —
+      checkoutRequestId: result.CheckoutRequestID, resultCode, eventId: key,
+    });                                                 // never body, token or secrets
+    enqueue(key);                                       // app-side worker picks it up
+    return res.status(200).end();                       // ACK immediately — no query, no settle
+  });
+
+// --- app-side worker (runs after the 200 has been sent) ---
+async function handleStkEvent(event: { key: string; raw: Buffer }) {
+  const result = parseSTKCallback(event.raw);
+  const order = repo.byCheckout(result.CheckoutRequestID);
+  if (!order) return;                                   // unknown: nothing to settle
+  let paid = false;
+  if (result.classify() === ResultClass.SUCCESS) {      // HINT only —
+    const q = await client.stkQuery({ checkoutRequestID: result.CheckoutRequestID });
+    if (q.ResultCode === "0" && result.amountMatches(order.amount)) {
+      paid = settle(order, result.mpesaReceiptNumber(), result.amount()); // CAS + outbox, below
+    }
   }
-} else {
-  markPendingReconcile(order);   // failure/indeterminate → stk_query decides
+  if (!paid) markPendingReconcile(order);               // failure/indeterminate → stk_query decides
+}
+
+// --- settle() stub: conditional (CAS) transition + outbox — application-side (ADR-010) ---
+function settle(order: Order, receipt: string, amount: number): boolean {
+  db.exec("BEGIN IMMEDIATE");                           // CAS + outbox in ONE transaction
+  try {
+    const updated = db.prepare(
+      "UPDATE orders SET status='paid', receipt=?, amount=? " +
+      "WHERE id=? AND status IN ('pending','awaiting_callback')"
+    ).run(receipt, amount, order.id).changes;
+    if (updated !== 1) {                                // already settled / not pending
+      db.exec("ROLLBACK");
+      return false;
+    }
+    db.prepare("INSERT INTO outbox(topic,payload) VALUES('payment.paid',?)")
+      .run(JSON.stringify({ orderId: order.id, receipt }));
+    db.exec("COMMIT");
+    return true;
+  } catch (err) {
+    db.exec("ROLLBACK");                                // never leave the txn open
+    throw err;
+  }
 }
 ```
 
