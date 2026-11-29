@@ -5,8 +5,11 @@
  *
  *   export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=... \
  *          MPESA_INITIATOR_NAME=... MPESA_INITIATOR_PASSWORD=... \
- *          MPESA_CERT_PATH=/path/to/mpesa_public_cert.cer
+ *          MPESA_CERT_PATH=/path/to/mpesa_public_cert.cer \
+ *          MPESA_RECIPIENT_MSISDN=2547XXXXXXXX
  *   npx tsx examples/b2c_payout.ts
+ *
+ * The recipient MSISDN is PII: supplied at runtime, never hard-coded here.
  */
 import { readFileSync } from "node:fs";
 import {
@@ -40,12 +43,13 @@ async function main(): Promise<void> {
     const cred = securityCredential(cert, requiredEnv("MPESA_INITIATOR_PASSWORD"));
 
     // partyA and originatorConversationID are client-injected when omitted.
+    // partyB is the recipient MSISDN (PII) — read it from the environment.
     const req = {
       initiatorName: requiredEnv("MPESA_INITIATOR_NAME"),
       securityCredential: cred,
       commandID: CommandID.BusinessPayment,
       amount: 100,
-      partyB: "254712345678",
+      partyB: requiredEnv("MPESA_RECIPIENT_MSISDN"),
       remarks: "payout",
       queueTimeOutURL: "https://example.com/b2c/timeout",
       resultURL: "https://example.com/b2c/result",

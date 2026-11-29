@@ -63,7 +63,7 @@ Failures use the standard `requestId`/`errorCode`/`errorMessage` envelope.
 
 ## SDK Design Notes
 
-- Single method per language: `GenerateQR(req)` / `generate_qr()` / `generateQr()`.
+- Single method per language: `GenerateQRCode(req)` (Go, `go/client.go`) / `generate_qr_code(...)` (Python, `client.generate_qr_code`) / `generateQRCode(req)` (TypeScript, `client.generateQRCode`) — all three take one `QRCodeRequest` and return the typed `QRCodeResponse`.
 - Return typed struct exposing `QRCode` payload verbatim (no server-side decoding).
 - Unit-test: happy path passthrough, TrxCode whitelist rejection, RefNo field-name assertion
   (serialize and assert `"RefNo"` key present, `"RefNumber"` absent).

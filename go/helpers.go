@@ -33,7 +33,8 @@ func GeneratePassword(shortcode, passkey string, t time.Time) (password, timesta
 	}
 	// Fail fast on a misconfigured passkey instead of emitting a
 	// well-formed-looking base64 password that the gateway rejects with an
-	// opaque 500.001.1001. Python/TypeScript reject blank passkeys too.
+	// opaque 500.001.1001. Python rejects blank passkeys too, and TypeScript
+	// now does as well in generatePassword.
 	if strings.TrimSpace(passkey) == "" {
 		return "", "", fmt.Errorf("mpesa: passkey must not be empty")
 	}

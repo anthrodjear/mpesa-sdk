@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-All three SDK engines are currently released as `0.9.0`. Security fixes are applied to the **latest release only** — older patch lines do not receive backports.
+The source tree tracks `0.10.0` in all three engines; the last published release is `0.9.0` (npm/Go publication of `0.10.0` is a separate, explicitly authorised owner action). Security fixes are applied to the **latest line only** — older patch lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|
@@ -33,10 +33,10 @@ Please use GitHub's private vulnerability reporting — the **"Report a vulnerab
 Promotion is fully automated and runs on every green `develop` build.
 
 - **`develop` is the integration branch.** All changes land there; it is the only branch with automated promotion.
-- **Owner approves into `develop`.** Nothing merges to `develop` without an owner review.
+- **Owner approves into `develop`.** Nothing merges to `develop` without either an owner review or the single narrow automated exception below (Dependabot patch bumps of development dependencies only). Read the next sentence together with the *Dependency update automation* section: "nothing merges without owner review" means no **human-authored** change and no **production/GitHub Actions** change bypasses review — the only self-merging class is the development-dependency patch bump described there. Everything else, including every `.github/` change, requires an owner review.
 - **Green CI auto-promotes `develop` to `main`.** When the `go`, `python`, `typescript` and `security` jobs pass on `develop`, `.github/workflows/promote.yml` opens (or reuses) a `develop` → `main` pull request and enables auto-merge, which merges once the required checks are green. The `security` job (govulncheck / bandit / npm audit) is a hard gate, not advisory — a real vulnerability finding blocks the promotion.
-- **`PROMOTE_PAT` is a required repo secret.** It must be a **fine-grained personal access token** with **`contents:write`** and **`pull-requests:write`**, scoped to **this repository only**. The owner creates it under **Settings → Secrets and variables → Actions → New repository secret**.
-- **Without `PROMOTE_PAT`, promotion stalls.** The workflow falls back to the built-in `GITHUB_TOKEN`, but GitHub does not run workflows for events created by `GITHUB_TOKEN`. The promotion pull request therefore never receives its required checks, and auto-merge waits forever. A loud warning is emitted on each run so the stall is visible rather than silent.
+- **A short-lived GitHub App installation token performs the writes, not a long-lived token.** Both `.github/workflows/promote.yml` and `.github/workflows/dependabot-auto-merge.yml` mint the token with the pinned first-party `actions/create-github-app-token` action from two config entries: the App client ID in the repository variable **`PROMOTE_APP_CLIENT_ID`** (public config — *Settings → Secrets and variables → Actions → Variables*) and the App private key in the repository secret **`PROMOTE_APP_PRIVATE_KEY`** (*Settings → Secrets and variables → Actions → Secrets*). The token is short-lived and scoped to **this repository only**, limited to `contents:write` and `pull-requests:write` (read-only on `promote.yml`'s scheduled, report-only path). No long-lived token is stored in the repository.
+- **Owner and rotation.** The **repository maintainer** owns the GitHub App registration and both config entries (shared by the two workflows). To rotate: generate a new private key in the App's GitHub settings, update the `PROMOTE_APP_PRIVATE_KEY` repository secret with the new key, then **revoke the old key** in the App settings. Rotate immediately if the key may have leaked. Because a GitHub App installation token creates events that **do** trigger workflow runs, the promotion pull request receives its `required` check and auto-merge does not stall. Missing or invalid App credentials fail the token-mint step loudly, so the run fails visibly rather than hanging.
 
 ### Dependency update automation
 
@@ -46,7 +46,62 @@ Promotion is fully automated and runs on every green `develop` build.
   - **all minor bumps** and **all major bumps**, development or not;
   - **GitHub Actions bumps** — workflow changes are supply-chain-relevant by definition and are always reviewed by a person.
 - **Every skipped case emits a step summary.** A skipped auto-merge is reported in the run's job summary rather than silently ignored, so a stalled queue is visible.
-- **The same `PROMOTE_PAT` caveat applies.** A merge performed with the default `GITHUB_TOKEN` does not trigger workflow runs, so the push to `develop` would never fire CI and `promote.yml` would never promote the update to `main`. The workflow prefers `PROMOTE_PAT` for exactly this reason.
+- **The same GitHub App token applies here.** `.github/workflows/dependabot-auto-merge.yml` mints the same short-lived, repository-scoped installation token from `vars.PROMOTE_APP_CLIENT_ID` and `secrets.PROMOTE_APP_PRIVATE_KEY`. An App-created merge creates events that **do** trigger workflow runs, so the push to `develop` fires CI and `promote.yml` still promotes the update to `main`.
+
+## Required checks and gate integrity
+
+The merge gate is the check context `required` that the `Protect main` ruleset
+(ruleset ID 23525701) requires. It is produced by
+`.github/workflows/required-checks.yml`, which runs on `pull_request` only and
+reports success after the `go`, `python`, `typescript` and `security` check
+runs from `ci.yml` have all concluded `success` for the PR head SHA. It never
+checks out or executes PR code and uses a read-only `GITHUB_TOKEN`.
+
+**Why the self-hash check was removed (interim state).** The earlier revision
+compared its own file hash at the PR head with `origin/main` and failed when
+they differed. That caught a naive `echo pass` rewrite, but it also made every
+legitimate PR that edits the gate go RED — including the PR that hardens it —
+and a PR replacing the whole file could remove the check anyway. The gate now
+reports only on the substance of ci.yml's four jobs, so workflow-edit PRs are
+not judged by a misleading "gate was edited" failure. The job keeps the bare
+id `required` (no `name:` override) so branch protection still sees the same
+context. `workflow_run` and `push` triggers remain forbidden: each would create
+a second `required` check on refs the PR never evaluated.
+
+**A PR can still rewrite this gate under `pull_request` — this is the known
+interim gap.** The authoritative fix is an owner-configured ruleset *Require
+workflows to pass* entry that takes the workflow definition from `main`, or a
+switch of this job to `pull_request_target` once that ruleset exists. The
+trigger cannot be switched first: doing so stops the `required` check from
+running on the PR that makes the change, and the repository ruleset then
+blocks the merge (a bootstrap deadlock). `.github/CODEOWNERS` requires owner
+review for every workflow edit in the meantime. Treat the ruleset entry as an
+open owner-owned action, not a resolved control.
+
+**Workflow files are CODEOWNER-protected.** `.github/CODEOWNERS` assigns
+`.github/workflows/` and `.github/dependabot.yml` to `@anthrodjear`, so any
+change to the gate, to `ci.yml`, to `publish-pypi.yml`, or to the Dependabot
+schedule/scope requires owner review before merge. This is also why GitHub
+Actions bumps from Dependabot are never auto-merged (see above).
+
+## Release and tag contract
+
+- Tags are **exactly `vX.Y.Z`** (for example `v0.9.0`) and must equal the
+  version reported by `python/setup.py --version`; `publish-pypi.yml` enforces
+  this before it builds or uploads anything.
+- **Never create `v/*` tags** (for example `v/0.9.0`). A slash-containing tag
+  is out of contract: it does not match the `vX.Y.Z` convention and is not a
+  valid distribution version. A `v/0.9.0` tag exists from a past mistake; do
+  not repeat, imitate, or promote it.
+- Cut a release tag **from `main` only**, after the automated `develop` →
+  `main` promotion has completed. Never tag a `develop` commit.
+- A tag alone is **not** a publication: PyPI and npm publishing are separate,
+  explicitly authorised owner actions. `publish-npm.yml` uses npm trusted
+  publishing (OIDC, `npm publish --provenance`, environment `npm`); no
+  `NPM_TOKEN` is stored in the repository. Both publish workflows require an
+  existing `vX.Y.Z` tag and a version equal to the checked-in literals, and
+  skip only on a byte-identical registry artifact. `go/vX.Y.Z` is likewise a
+  deliberate owner action; CI reports registry lag informationally.
 
 ## Engine scope of the security controls
 
@@ -64,6 +119,8 @@ from this document should treat the table below as the authoritative scope — a
 | Client-side transaction limits (per-transaction ceiling; per-day ceiling opt-in) | ✅ `go/limits.go`, enforced through `ValidateWithLimits` | ✅ `python/mpesa/limits.py`, enforced through each model's `validate()` | ✅ `typescript/src/limits.ts`, enforced through `MpesaClient._enforceLimits` |
 | 1 MiB body cap enforced before parsing — STK callback | ✅ `ParseSTKCallback` | ✅ `StkCallbackResult.from_json` | ✅ `parseSTKCallback` |
 | 1 MiB body cap enforced before parsing — async `Result` envelope | ❌ absent — no SDK-side parse entry point; ingestion is `json.Unmarshal` in your own `ResultURL` handler | ✅ `AsyncResult.from_json` | ✅ `parseAsyncResultJson` / `parseAsyncResultBody` |
+
+**On injected Go transports:** the OAuth leg sends the Consumer Key and Secret as HTTP Basic credentials and every business call sends a bearer token, so an injected `Config.HTTPClient` is part of the trust boundary. By default `NewClient` fails closed: it deep-clones an injected `*http.Transport` (including a separate clone of its `TLSClientConfig`), refuses any reachable transport with `InsecureSkipVerify` set — including one reached through `Unwrap()` or a struct field, and failing closed on a panicking or over-deep chain — and refuses a custom `RoundTripper` whose TLS settings cannot be inspected (for example a wrapper hiding an inner transport behind a func/closure field). The supported approach for proxies, tracing and tests is to configure the underlying `*http.Transport` (`Proxy`, `DialContext`, `RootCAs`, etc.) directly, or expose it through `Unwrap()`/a field so the check can see it; a default refusal names the concrete transport type. For genuinely opaque custom `RoundTripper`s — tracing or service-mesh wrappers and test doubles that cannot expose their inner transport — `Config.AllowOpaqueHTTPTransport` (default `false`) is an explicit power-user escape hatch: setting it lets `NewClient` accept an uninspectable transport, and the caller then guarantees that the wrapper performs proper TLS verification. That guarantee matters because an unverified TLS peer can take the Basic credential or a live bearer and act as the merchant. The flag relaxes **nothing else**: an inspectable transport with `InsecureSkipVerify` is still refused, an insecure process-wide `http.DefaultTransport` is still refused (a nil injected `Transport` uses the SDK's checked transport), the trusted base-URL allowlist still applies, and `Config.TLSPinningEnabled` still refuses custom/wrapped `RoundTripper`s (install `VerifyPeerCertificate` via `mpesa.SPKIVerifier` yourself if you pin your own transport). Prefer an inspectable transport whenever you can — the flag is a last resort, not a configuration shortcut. Mutating the caller's original transport after `NewClient` also cannot weaken TLS on the live client, which uses the SDK's clones.
 
 **On the Python `close()` gap:** `MpesaClient.close()` calls `self._session.close()` and nothing
 more. `TokenManager._token` is left in place, so closing a client does **not** erase the cached
@@ -103,6 +160,43 @@ its own parser. The async `Result` envelope is capped in Python and TypeScript; 
 parse entry point for it — your `ResultURL` handler unmarshals the body itself — so there is no
 SDK-side cap to audit there. Bound it yourself, e.g. by wrapping the request body in
 `http.MaxBytesReader` before `json.Unmarshal`, exactly as the callback parsers document.
+
+## Operator detection (opt-in security event sink)
+
+All three engines expose an opt-in, dependency-free sink for a fixed, non-secret
+event record. It is a detection aid, **not** a security control: the SDK never
+forwards raw callback bodies, bearer tokens, consumer keys/passkeys, URLs with
+query strings, MSISDNs, receipts or exact amounts into it.
+
+| Field | Meaning |
+|---|---|
+| `event` | One of the fixed names below |
+| `sdk` / `sdkVersion` | `"go"` / `"python"` / `"typescript"` plus the SDK version |
+| `timestampUTC` | UTC time of emission (RFC 3339 / ISO 8601 string) |
+| `sequence` | Monotonic counter, safe to use as an ordering key: per-client in Go, process-wide in Python and TypeScript |
+| `service` | Bucket name (e.g. `stk`, `b2c`, `b2b`, `tax`, `bill`, `oauth`, `callback`) |
+| `outcome` | e.g. `rejected`, `rate_limited`, `forced`, `retried` |
+| `statusCode` | HTTP status when one is known, otherwise absent/0 |
+| `gatewayErrorCode` | Daraja `errorCode` only (no `errorMessage`) when available |
+| `generation` | OAuth token generation, when the event relates to a token |
+| `amountBucket` | Coarse magnitude bucket, never an exact amount |
+
+Events: `callback_parse_rejected`, `callback_token_mismatch`, `refresh_forced`,
+`refresh_rate_limited`, `unauthorized_retry`, `daily_limit_rejected`,
+`transaction_limit_rejected`, `oversize_rejected`, `url_rejected`,
+`tls_pin_failed`. An engine that cannot observe a condition does not emit that
+event instead of inventing behaviour — Go emits all ten; Python emits nine
+(no `tls_pin_failed`: no pinning site exists); TypeScript emits eight (no
+`callback_token_mismatch` in the wired files and no `tls_pin_failed`, which is
+Go-only). See `contract/known-divergences.md` ("Security event sink coverage")
+for the per-engine detail.
+
+**Responsibility split.** The SDK emits the record into your callback and
+never writes to disk, logs, or the network itself. Your application owns
+sink registration, delivery, retention, alert thresholds and correlation with
+its own callback-outbox ledger. A sink exception is swallowed so it cannot
+turn a rejected request into an outage; alert on missing events as well as
+spikes, because a silent sink is indistinguishable from no attack.
 
 ## User-Facing Hardening Notes
 

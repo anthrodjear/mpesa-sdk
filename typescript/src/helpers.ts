@@ -56,7 +56,8 @@ const EAT_OFFSET_MS = 3 * 60 * 60 * 1000;
  * @param timestamp - The instant to derive the EAT timestamp from.
  *                    Defaults to `new Date()` (single-clock safe).
  * @returns Object with `password` (base64) and `timestamp` (EAT string).
- * @throws {Error} If the timestamp is invalid (NaN epoch).
+ * @throws {Error} If the timestamp is invalid (NaN epoch) or the passkey is
+ *   not a non-blank string.
  *
  * @example Golden vector (2021-06-28T09:24:08Z → EAT "20210628122408"):
  * ```ts
@@ -75,6 +76,12 @@ export function generatePassword(
   passkey: string,
   timestamp?: Date,
 ): { password: string; timestamp: string } {
+  // Fail before ANY derivation: a blank passkey would otherwise mint a
+  // predictable, well-formed-looking password that the gateway rejects with
+  // an opaque 500.001.1001 (Go/Python parity).
+  if (typeof passkey !== "string" || passkey.trim() === "") {
+    throw new Error("mpesa: passkey must not be empty");
+  }
   const at = timestamp ?? new Date();
   if (Number.isNaN(at.getTime())) {
     throw new Error("mpesa: invalid Date cannot produce an EAT timestamp");
@@ -345,6 +352,12 @@ export function newOriginatorID(): string {
  *   `billRefNumber` is deliberately ABSENT: it is the join key a caller
  *   reconciles on, not a secret, and masking it would break log-based
  *   debugging.
+ * - MSISDN / phone fields (`PartyA`, `PartyB`, `PhoneNumber`, `Msisdn` and
+ *   their common aliases) are caller-supplied PII. A raw `2547…` number in
+ *   a log line is a customer identifier, so every spelling renders as
+ *   `"[REDACTED]"` regardless of the value type. Matching is
+ *   case-insensitive, so the PascalCase wire keys and the camelCase request
+ *   keys share one rule.
  * - The five URL fields can carry an unguessable callback capability token
  *   ANYWHERE in the value — SECURITY.md recommends the token in the URL
  *   PATH, not only the query string (see callback-token.ts: a token "leaks
@@ -362,6 +375,18 @@ const REDACTED_FIELDS: ReadonlySet<string> = new Set([
   "taxPayerPIN",
   "payerName",
   "payerNumber",
+  // MSISDN / phone PII — wire spellings first, then caller aliases.
+  "partyA",
+  "partyB",
+  "phoneNumber",
+  "msisdn",
+  "phone",
+  "phoneNo",
+  "mobileNumber",
+  "subscriberNumber",
+  "customerNumber",
+  "recipientNumber",
+  "senderNumber",
 ]);
 
 const URL_FIELDS: ReadonlySet<string> = new Set([

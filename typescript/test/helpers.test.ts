@@ -126,6 +126,21 @@ describe("generatePassword", () => {
     ).toThrow("mpesa: invalid Date");
   });
 
+  it("rejects empty, whitespace-only and non-string passkeys before derivation", () => {
+    for (const passkey of ["", " ", "\t", "\n", "   "]) {
+      expect(() =>
+        generatePassword(SHORTCODE, passkey, new Date("2021-06-28T09:24:08Z")),
+      ).toThrow("mpesa: passkey must not be empty");
+    }
+    expect(() =>
+      generatePassword(
+        SHORTCODE,
+        42 as unknown as string,
+        new Date("2021-06-28T09:24:08Z"),
+      ),
+    ).toThrow("mpesa: passkey must not be empty");
+  });
+
   it("password is valid base64", () => {
     const { password } = generatePassword(
       SHORTCODE,
@@ -498,9 +513,27 @@ describe("logSafeRequest", () => {
     expect(blob).not.toContain("example.com");
   });
 
-  it("passes through non-secret fields untouched", () => {
-    const req = { amount: 50, partyB: "254705912645", remarks: "payout order 42" };
+  it("passes through non-secret, non-PII fields untouched", () => {
+    const req = { amount: 50, commandID: "BusinessPayment", remarks: "payout order 42" };
     expect(logSafeRequest(req)).toEqual(req);
+  });
+
+  it("redacts PartyA / PartyB / PhoneNumber / msisdn as caller PII", () => {
+    // Phase 5.2: MSISDN fields are PII, not ordinary wire scalars. The
+    // caller's object is never mutated.
+    const req = {
+      amount: 50,
+      partyA: "254705912645",
+      partyB: "254705912645",
+      phoneNumber: "254705912645",
+      msisdn: "254705912645",
+    };
+    const out = logSafeRequest(req);
+    for (const key of ["partyA", "partyB", "phoneNumber", "msisdn"] as const) {
+      expect(out[key]).toBe("[REDACTED]");
+    }
+    expect(req.partyA).toBe("254705912645"); // no mutation
+    expect(JSON.stringify(out)).not.toContain("254705912645");
   });
 
   it("JSON.stringify of the redacted copy carries no secret", () => {

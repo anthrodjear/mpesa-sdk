@@ -90,8 +90,16 @@ export type { TokenManagerOptions } from "./auth.js";
 export { MpesaClient, createClient, createClientFromEnv } from "./client.js";
 export type { MpesaClientOptions } from "./client.js";
 
+// ── Security observability ──────────────────────────────────────────────
+export { configureSecurityEventSink } from "./types.js";
+export type {
+  SecurityEvent,
+  SecurityEventName,
+  SecurityEventSink,
+} from "./types.js";
+
 // ── Errors ──────────────────────────────────────────────────────────────
-export { MpesaError, MpesaDecodeError } from "./errors.js";
+export { MpesaError, MpesaDecodeError, scrubPiiFromMessage } from "./errors.js";
 export type { ErrorLogger } from "./errors.js";
 
 // ── Callbacks (STK Push ingestion) ──────────────────────────────────────
@@ -184,4 +192,4 @@ export type {
 
 // ── Version ─────────────────────────────────────────────────────────────
 /** SDK version — kept in sync with package.json. */
-export const VERSION = "0.9.0";
+export const VERSION = "0.10.0";

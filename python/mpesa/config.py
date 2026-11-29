@@ -23,18 +23,179 @@ client docs when they land; this module stays single-responsibility.
 
 from __future__ import annotations
 
+import math
 import re
+import threading
 import warnings
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
 import requests
 
+from ._redaction import scrub_text
 from .enums import Environment
 from .limits import TransactionLimits
 
-__all__ = ["Config"]
+__all__ = [
+    "Config",
+    "SecurityEvent",
+    "amount_bucket",
+    "configure_security_event_sink",
+    "emit_security_event",
+]
+
+#: Fallback for :func:`_current_sdk_version`, used only if the package
+#: version cannot be resolved. Kept local to avoid a package-import cycle
+#: (``mpesa/__init__.py`` imports Config before defining ``__version__``).
+_SDK_VERSION = "0.9.0"
+
+
+def _current_sdk_version() -> str:
+    """Package version at emit time; lazy import breaks the init cycle."""
+    try:
+        from . import __version__
+        return str(__version__)
+    except Exception:
+        return _SDK_VERSION
+
+
+@dataclass(frozen=True)
+class SecurityEvent:
+    """A strictly non-secret security-telemetry record.
+
+    The field set is CLOSED: no request body, raw URL, bearer/OAuth token,
+    consumer key, password, passkey, MSISDN, receipt or exact amount can be
+    represented here. ``amount_bucket`` carries only a power-of-ten band
+    (``10^3`` means the 1000-9999 KES range). Callers construct these only
+    through :func:`emit_security_event`, which fills the clock/sequence/sdk
+    fields; the defaults exist so a sink test can build a value directly.
+    """
+
+    event: str
+    sdk: str = "python"
+    sdk_version: str = _SDK_VERSION
+    timestamp_utc: str = ""
+    sequence: int = 0
+    service: str = ""
+    outcome: str = ""
+    status_code: Optional[int] = None
+    gateway_error_code: Optional[str] = None
+    generation: Optional[int] = None
+    amount_bucket: Optional[str] = None
+
+
+def amount_bucket(amount: object) -> Optional[str]:
+    """Coarse power-of-ten band for *amount*, e.g. ``10^3`` == 1000-9999.
+
+    Returns ``None`` for absent, non-numeric, non-finite or non-positive
+    values. The exact amount is NEVER rendered: a 5000-digit int (which
+    would trip CPython's int-to-str guard) and an overflowing float both
+    degrade safely to ``None`` rather than leaking a magnitude via text.
+    """
+    if amount is None or isinstance(amount, bool):
+        return None
+    try:
+        value = float(amount)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    return f"10^{math.floor(math.log10(value))}"
+
+
+class _SecurityEventEmitter:
+    """Process-wide opt-in sink with an atomic, monotonic sequence.
+
+    ``configure(None)`` is the default state: :meth:`emit` returns BEFORE
+    building a timestamp or taking the counter lock, so an SDK with no sink
+    configured pays no telemetry cost. The sink is invoked OUTSIDE the lock
+    and OUTSIDE every SDK lock, so a slow observer cannot block a request;
+    any ``Exception`` it raises is swallowed because telemetry must never
+    change the caller's control flow.
+    """
+
+    __slots__ = ("_lock", "_sequence", "_sink")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sequence = 0
+        self._sink: Optional[Callable[[SecurityEvent], None]] = None
+
+    def configure(self, sink: Optional[Callable[[SecurityEvent], None]]) -> None:
+        with self._lock:
+            self._sink = sink
+
+    def emit(
+        self,
+        event: str,
+        *,
+        service: str = "",
+        outcome: str = "",
+        status_code: Optional[int] = None,
+        gateway_error_code: Optional[str] = None,
+        generation: Optional[int] = None,
+        amount_bucket: Optional[str] = None,
+    ) -> None:
+        if self._sink is None:  # fast path: opt-in means zero work when off
+            return
+        with self._lock:
+            self._sequence += 1
+            sequence = self._sequence
+            sink = self._sink
+        if sink is None:  # configure(None) raced with the sequence bump
+            return
+        record = SecurityEvent(
+            event=event,
+            sdk="python",
+            sdk_version=_current_sdk_version(),
+            timestamp_utc=datetime.now(timezone.utc).isoformat(),
+            sequence=sequence,
+            service=service,
+            outcome=outcome,
+            status_code=status_code,
+            gateway_error_code=gateway_error_code,
+            generation=generation,
+            amount_bucket=amount_bucket,
+        )
+        try:
+            sink(record)
+        except Exception:
+            # A broken observer must never surface on a payment path.
+            pass
+
+
+_EMITTER = _SecurityEventEmitter()
+
+
+def configure_security_event_sink(
+        sink: Optional[Callable[[SecurityEvent], None]]) -> None:
+    """Register the process-wide observer, or pass ``None`` to unregister.
+
+    Registration is process-wide so that pure helpers with no Config in scope
+    (``callback_token_equal``, ``AsyncResult.from_json``) can emit from their
+    real detection sites. :class:`~mpesa.client.MpesaClient` registers the
+    sink from ``Config.security_event_sink`` at construction. Constructing a
+    client WITHOUT a sink does not clear another client's registration.
+    """
+    _EMITTER.configure(sink)
+
+
+def emit_security_event(
+    event: str,
+    *,
+    service: str = "",
+    outcome: str = "",
+    status_code: Optional[int] = None,
+    gateway_error_code: Optional[str] = None,
+    generation: Optional[int] = None,
+    amount_bucket: Optional[str] = None,
+) -> None:
+    """Emit one fixed-shape :class:`SecurityEvent` to the configured sink."""
+    _EMITTER.emit(
+        event, service=service, outcome=outcome, status_code=status_code,
+        gateway_error_code=gateway_error_code, generation=generation,
+        amount_bucket=amount_bucket)
 
 
 def _mask_credential(value: str) -> str:
@@ -108,6 +269,14 @@ class Config:
     #: (typescript/src/client.ts, where the option lives on the CLIENT
     #: options object, not on ``Config``).
     retry_on_unauthorized: bool = True
+    #: OPT-IN observer for fixed-shape, secret-free :class:`SecurityEvent`
+    #: records. ``None`` (the default) means no telemetry and zero overhead.
+    #: A client registers this sink process-wide at construction; the sink
+    #: must accept one argument and SHOULD be non-blocking -- the SDK calls
+    #: it synchronously (outside all internal locks) and swallows any
+    #: ``Exception`` it raises. The sink never receives credentials, PII or
+    #: raw request/response data.
+    security_event_sink: Optional[Callable[[SecurityEvent], None]] = None
 
     def __post_init__(self) -> None:
         # Fail fast on credential SHAPE (Go config.go Validate() parity):
@@ -126,6 +295,15 @@ class Config:
             raise ValueError(
                 "mpesa: Config.consumer_key and Config.consumer_secret "
                 "must be ASCII")
+        # A duck-typed environment is a production-HTTPS bypass: the client
+        # gates callbacks on `environment is Environment.PRODUCTION`, which a
+        # look-alike with `.name`/`.base_url` never satisfies. Only genuine
+        # members may enter Config; use Environment.from_config(raw) for env
+        # vars/strings (its None/sandbox/production/prod semantics are intact).
+        if not isinstance(self.environment, Environment):
+            raise TypeError(
+                "mpesa: Config.environment must be an Environment member "
+                "(use Environment.from_config(raw) for env vars/strings)")
         if self.now is not None and not callable(self.now):
             raise TypeError("mpesa: Config.now must be callable or None")
         if self.limits is not None and not isinstance(self.limits,
@@ -143,6 +321,10 @@ class Config:
         # stopped accepting our tokens.
         if not isinstance(self.retry_on_unauthorized, bool):
             raise TypeError("mpesa: Config.retry_on_unauthorized must be a bool")
+        if (self.security_event_sink is not None
+                and not callable(self.security_event_sink)):
+            raise TypeError(
+                "mpesa: Config.security_event_sink must be callable or None")
         if getattr(self.http_client, "verify", True) is not True:
             warnings.warn(
                 "TokenManager refuses OAuth over insecure sessions and "
@@ -165,9 +347,9 @@ class Config:
         return self.environment.base_url
 
     def log_safe(self) -> dict:
-        """Secret-free dict for structured logging: shortcode/environment/timeout."""
+        """Secret-free, PII-scrubbed dict for structured logging."""
         return {
-            "shortcode": self.shortcode,
+            "shortcode": scrub_text(self.shortcode),
             "environment": self.environment.name,
             "timeout_seconds": self.timeout_seconds,
         }
@@ -181,7 +363,10 @@ class Config:
         it authenticates every OAuth token request, so cleartext in logs,
         APM traces or crash dumps outlives the process.
         """
-        return (
+        # Final scrub covers every interpolated value, including the masked
+        # key anchors and a hostile shortcode: PII hygiene is the LAST step
+        # before text leaves the SDK.
+        return scrub_text(
             f"mpesa.Config(consumer_key={_mask_credential(self.consumer_key)!r}, "
             f"shortcode={self.shortcode!r}, "
             f"environment=Environment.{self.environment.name}, "

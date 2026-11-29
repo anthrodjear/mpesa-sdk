@@ -4,7 +4,6 @@
 package mpesa
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -30,9 +29,11 @@ type STKPushRequest struct {
 	TransactionDesc   string `json:"TransactionDesc"`
 }
 
-// GoString redacts CallBackURL for %#v formatting.
+// GoString redacts CallBackURL and the two customer MSISDN fields for %#v
+// formatting. PartyB stays visible: on STK Push it is the merchant shortcode,
+// not a phone number (value-based scrubbing still catches any real MSISDN).
 func (r STKPushRequest) GoString() string {
-	return redactCredentials(r, "CallBackURL")
+	return redactCredentials(r, "CallBackURL", "PartyA", "PhoneNumber")
 }
 
 // Format routes EVERY fmt verb through the redacted form (GoStringer only
@@ -53,7 +54,7 @@ func (r STKPushRequest) Format(f fmt.State, verb rune) {
 // leaked callback credential. LogSafe preserves every other wire key
 // verbatim for debuggability while redacting only the URL.
 func (r STKPushRequest) LogSafe() map[string]any {
-	return logSafeRedacted(r, "CallBackURL")
+	return logSafeRedacted(r, "CallBackURL", "PartyA", "PhoneNumber")
 }
 
 // STKQueryRequest checks an existing push outcome. Password and Timestamp
@@ -82,9 +83,11 @@ type B2CPayoutRequest struct {
 	Occassion          string    `json:"Occassion,omitempty"`
 }
 
-// GoString redacts SecurityCredential, ResultURL and QueueTimeOutURL for %#v formatting.
+// GoString redacts SecurityCredential, both callback URLs and PartyB (the
+// customer MSISDN) for %#v formatting. PartyA stays visible: on B2C it is the
+// paying organization's shortcode, not PII.
 func (r B2CPayoutRequest) GoString() string {
-	return redactCredentials(r, "SecurityCredential", "ResultURL", "QueueTimeOutURL")
+	return redactCredentials(r, "SecurityCredential", "ResultURL", "QueueTimeOutURL", "PartyB")
 }
 
 // Format routes EVERY fmt verb through the redacted form (GoStringer only
@@ -103,7 +106,7 @@ func (r B2CPayoutRequest) Format(f fmt.State, verb rune) {
 // aggregators. LogSafe preserves every other wire key verbatim for
 // debuggability while redacting only the secret.
 func (r B2CPayoutRequest) LogSafe() map[string]any {
-	return logSafeRedacted(r, "SecurityCredential", "ResultURL", "QueueTimeOutURL")
+	return logSafeRedacted(r, "SecurityCredential", "ResultURL", "QueueTimeOutURL", "PartyB")
 }
 
 // TransactionStatusRequest queries by receipt XOR original conversation ID.
@@ -236,18 +239,9 @@ func (r AccountBalanceRequest) LogSafe() map[string]any {
 // Cost: a full marshal + unmarshal on EVERY call. Fine for log lines; do not
 // call LogSafe() in tight loops or hot request paths.
 func logSafeRedacted(v any, secretFields ...string) map[string]any {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return map[string]any{"redacted": "[REDACTED]"}
-	}
-	var m map[string]any
-	if err := json.Unmarshal(b, &m); err != nil {
-		return map[string]any{"redacted": "[REDACTED]"}
-	}
-	for _, k := range secretFields {
-		if _, ok := m[k]; ok {
-			m[k] = "[REDACTED]"
-		}
+	m := redactedWireMap(v, secretFields...)
+	if m == nil {
+		return map[string]any{"redacted": redactedMarker}
 	}
 	return m
 }
@@ -287,13 +281,32 @@ func (r C2BRegisterRequest) LogSafe() map[string]any {
 	return logSafeRedacted(r, "ConfirmationURL", "ValidationURL")
 }
 
-// C2BSimulateRequest fakes an inbound payment (sandbox only).
+// C2BSimulateRequest fakes an inbound payment (sandbox only). Msisdn is the
+// test customer's phone number (PII) and is redacted at every render.
 type C2BSimulateRequest struct {
 	ShortCode     string    `json:"ShortCode,omitempty"`
 	CommandID     CommandID `json:"CommandID"`
 	Amount        int64     `json:"Amount"`
 	Msisdn        string    `json:"Msisdn"`
 	BillRefNumber string    `json:"BillRefNumber,omitempty"`
+}
+
+// GoString redacts Msisdn for %#v formatting.
+func (r C2BSimulateRequest) GoString() string {
+	return redactCredentials(r, "Msisdn")
+}
+
+// Format routes EVERY fmt verb through the redacted form: %+v on a struct
+// without Format prints raw fields, so GoString alone is not enough.
+func (r C2BSimulateRequest) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, r.GoString())
+}
+
+// LogSafe returns the JSON wire shape as a map with Msisdn replaced by
+// "[REDACTED]" for structured logging. Never json.Marshal(req) for logging:
+// that bypasses these hooks and writes the test number in cleartext.
+func (r C2BSimulateRequest) LogSafe() map[string]any {
+	return logSafeRedacted(r, "Msisdn")
 }
 
 // QRCodeRequest generates a dynamic M-PESA QR image. RefNo must stay un-aliased.
@@ -480,13 +493,35 @@ func normalizeNumericHost(host string) (net.IP, bool) {
 	return net.IPv4(byte(value>>24), byte(value>>16), byte(value>>8), byte(value)), true
 }
 
+// Additional SSRF ranges added in Phase 6.4. Each is a distinct reason so a
+// refusal can be diagnosed without echoing the address back into the error
+// text. Parsed once at init; net.ParseCIDR returns an error only for a typo
+// in these constants, so a panic here is a programming error caught by tests.
+func mustIPNet(cidr string) *net.IPNet {
+	_, n, err := net.ParseCIDR(cidr)
+	if err != nil {
+		panic("mpesa: invalid blocklist CIDR constant " + cidr)
+	}
+	return n
+}
+
+var (
+	nat64WellKnownNet = mustIPNet("64:ff9b::/96")   // RFC 6052 well-known prefix
+	nat64LocalUseNet  = mustIPNet("64:ff9b:1::/48") // RFC 8215 local-use prefix
+	siteLocalIPv6Net  = mustIPNet("fec0::/10")      // deprecated RFC 3513 site-local
+	cgnatNet          = mustIPNet("100.64.0.0/10")  // RFC 6598 shared address space
+	reservedIPv4Net   = mustIPNet("240.0.0.0/4")    // RFC 6890 reserved / class E
+)
+
 // nonRoutableIPReason reports why ip must not be used as a callback target,
 // or "" when it is publicly routable. Loopback, RFC1918, unspecified,
-// link-local (unicast + multicast), interface-local and other multicast
-// ranges are all SSRF sinks. Intentionally NOT blocked (documented
-// cross-language decision, Python/TS parity): fec0::/10 (legacy
-// site-local), 2001:db8::/32 (documentation), 100.64.0.0/10 (CGNAT) and
-// 198.18.0.0/15 (benchmarking) — every engine treats these as allowed.
+// link-local (unicast + multicast), interface-local, multicast, NAT64
+// (well-known and local-use), IPv6 site-local, CGNAT and the 240.0.0.0/4
+// reserved block are all SSRF sinks. NAT64 matters because a public-looking
+// IPv4 literal can be embedded in a 64:ff9b:: prefix and resolved to an
+// internal host by a NAT64 resolver. Still intentionally allowed (documented
+// cross-language decision): 2001:db8::/32 (documentation) and 198.18.0.0/15
+// (benchmarking).
 func nonRoutableIPReason(ip net.IP) string {
 	switch {
 	case ip.IsLoopback():
@@ -503,6 +538,16 @@ func nonRoutableIPReason(ip net.IP) string {
 		return "interface-local"
 	case ip.IsMulticast():
 		return "multicast"
+	case nat64WellKnownNet.Contains(ip):
+		return "nat64-well-known"
+	case nat64LocalUseNet.Contains(ip):
+		return "nat64-local-use"
+	case siteLocalIPv6Net.Contains(ip):
+		return "site-local"
+	case cgnatNet.Contains(ip):
+		return "cgnat"
+	case reservedIPv4Net.Contains(ip):
+		return "reserved"
 	}
 	return ""
 }
@@ -514,12 +559,35 @@ func nonRoutableIPReason(ip net.IP) string {
 // runes.
 const maxURLLen = 8192
 
+// requireURL is the package-level URL gate: scheme, shape, embedded
+// credentials, SSRF blocklist. Sandbox semantics are unchanged (http is
+// accepted). Callers that know the environment use requireURLPolicy.
 func requireURL(field, v string) error {
+	return requireURLPolicy(field, v, false)
+}
+
+// requireURLPolicy is requireURL with an optional PRODUCTION HTTPS gate.
+// Daraja production callbacks carry customer PII over the public internet; a
+// plaintext http callback exposes that PII in transit, so production refuses
+// it at the same point every other URL rule is enforced — before any DNS or
+// network use. The base-URL allowlist in Config.Validate is untouched by
+// this policy.
+func requireURLPolicy(field, v string, production bool) error {
 	if err := requireNonEmpty(field, v); err != nil {
 		return err
 	}
 	if len(v) > maxURLLen {
 		return fmt.Errorf("mpesa: %s exceeds %d bytes (got %d)", field, maxURLLen, len(v))
+	}
+	// Whitespace gate: TrimSpace-detecting leading/trailing whitespace before
+	// the parser, plus an any-position check so an internal space cannot ride
+	// through in a URL path (TS/Python already reject it). Errors report only
+	// the field, never the URL text, which may carry a capability token.
+	if v != strings.TrimSpace(v) {
+		return fmt.Errorf("mpesa: %s must not contain leading or trailing whitespace", field)
+	}
+	if strings.IndexFunc(v, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("mpesa: %s must not contain whitespace", field)
 	}
 	u, err := url.Parse(v)
 	if err != nil {
@@ -527,6 +595,9 @@ func requireURL(field, v string) error {
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("mpesa: %s must use http or https scheme, got %q", field, u.Scheme)
+	}
+	if production && u.Scheme != "https" {
+		return fmt.Errorf("mpesa: %s must use https when Environment is Production", field)
 	}
 	if u.User != nil {
 		return fmt.Errorf("mpesa: %s must not contain embedded credentials", field)
@@ -552,7 +623,9 @@ func requireURL(field, v string) error {
 	// scoped literal would slip past every IP guard below and reach the
 	// resolver. Reject the zone form outright — Python/TS parity.
 	if i := strings.IndexByte(host, '%'); i >= 0 {
-		return fmt.Errorf("mpesa: %s must not contain an IPv6 zone identifier (%q)", field, host[i:])
+		// Length only, never the zone text: an address is caller-supplied and
+		// must not travel into a log through a validation error.
+		return fmt.Errorf("mpesa: %s must not contain an IPv6 zone identifier (got %d bytes)", field, len(host[i:]))
 	}
 	// Port bounds (Python/TypeScript parity): an out-of-range port is a
 	// malformed URL, and Go's url.Parse happily accepts one — shipping it
@@ -581,7 +654,9 @@ func requireURL(field, v string) error {
 		if !ok {
 			// Numeric-looking host that is not a valid IPv4 literal: reject
 			// (fail closed) instead of letting the resolver interpret it.
-			return fmt.Errorf("mpesa: %s host %q is not a valid IP address", field, host)
+			// Report the LENGTH only — never echo the address into an error
+			// a caller may log. "bytes" matches the URL length-cap wording.
+			return fmt.Errorf("mpesa: %s host is not a valid IP address (got %d bytes)", field, len(host))
 		}
 		ip = normalized
 	}

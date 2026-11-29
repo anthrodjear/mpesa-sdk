@@ -57,10 +57,12 @@ func main() {
 		SecurityCredential: cred,
 		CommandID:          mpesa.CommandBusinessPayment,
 		Amount:             100, // B2C minimum is 10 KES
-		PartyB:             "254712345678",
-		Remarks:            "payout",
-		QueueTimeOutURL:    "https://example.com/b2c/timeout",
-		ResultURL:          "https://example.com/b2c/result",
+		// Dummy PII: a SANDBOX test number comes from the environment, never
+		// a real-looking MSISDN literal in an example.
+		PartyB:          os.Getenv("MPESA_TEST_MSISDN"),
+		Remarks:         "payout",
+		QueueTimeOutURL: "https://example.com/b2c/timeout",
+		ResultURL:       "https://example.com/b2c/result",
 	}
 	// %+v is SAFE here: the request's Format hook redacts the credential and
 	// both callback URLs. Use req.LogSafe() for structured logging.

@@ -32,8 +32,146 @@ import {
   coerceWireString,
 } from "./coercion.js";
 import { ResultClass, classifyResultCode } from "./classification.js";
-import { MpesaDecodeError, decodeJsonObject } from "./errors.js";
+import { MpesaDecodeError, decodeJsonObject, scrubPiiFromMessage } from "./errors.js";
 import { bodyTooLargeError } from "./_bounded-read.js";
+
+// ─── Section 1b: opt-in security event sink ──────────────────────────────────
+//
+// Dependency-free, process-wide observer for a CLOSED set of non-secret
+// operational facts. Mirrors python/mpesa/config.py (`SecurityEvent`,
+// `_SecurityEventEmitter`, `configure_security_event_sink`) and go/config.go
+// (`SecurityEvent`, `SecurityEventSink`). Registration is process-wide so the
+// pure helpers in this module (and the shared process-wide TokenManager in
+// client.ts) can emit from their real detection sites without threading a
+// callback through every function signature. The SDK never writes to disk,
+// logs or the network; the application owns delivery and retention.
+
+/** The complete, fixed vocabulary of emitted event names. */
+export type SecurityEventName =
+  | "callback_parse_rejected"
+  | "callback_token_mismatch"
+  | "refresh_forced"
+  | "refresh_rate_limited"
+  | "unauthorized_retry"
+  | "daily_limit_rejected"
+  | "transaction_limit_rejected"
+  | "oversize_rejected"
+  | "url_rejected"
+  | "tls_pin_failed";
+
+/**
+ * A strictly non-secret telemetry record. The field set is CLOSED: no request
+ * body, raw URL, bearer/OAuth token, consumer key/secret, passkey, MSISDN,
+ * receipt or exact amount can be represented here. `amountBucket` is a power
+ * of ten exponent (e.g. `5` means 100000..999999 KES), never a value.
+ */
+export interface SecurityEvent {
+  readonly event: SecurityEventName;
+  readonly sdk: "typescript";
+  readonly sdkVersion: string;
+  readonly timestampUTC: string;
+  readonly sequence: number;
+  readonly service: string;
+  readonly outcome: string;
+  readonly statusCode: number;
+  readonly gatewayErrorCode: string | null;
+  readonly generation: number | null;
+  readonly amountBucket: number | null;
+}
+
+/** Receives a non-secret security event. Exceptions are swallowed by the SDK. */
+export type SecurityEventSink = (event: SecurityEvent) => void;
+
+/** Caller-supplied facts; the SDK fills clock/sdk/sequence fields itself. */
+export interface SecurityEventFields {
+  readonly service: string;
+  readonly outcome: string;
+  readonly statusCode?: number | undefined;
+  readonly gatewayErrorCode?: string | null | undefined;
+  readonly generation?: number | null | undefined;
+  readonly amountBucket?: number | null | undefined;
+}
+
+// Compile-time guard: adding/removing/renaming a field is a reviewable API
+// change. `SecurityEventKeys` is the agreed cross-engine schema; if it ever
+// drifts from `keyof SecurityEvent`, assigning `true` below fails typecheck.
+type SecurityEventKeys =
+  | "event" | "sdk" | "sdkVersion" | "timestampUTC" | "sequence"
+  | "service" | "outcome" | "statusCode" | "gatewayErrorCode"
+  | "generation" | "amountBucket";
+type IsExactly<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2)
+    ? (<T>() => T extends B ? 1 : 2) extends (<T>() => T extends A ? 1 : 2)
+      ? true
+      : false
+    : false;
+export type SecurityEventShapeIsClosed = IsExactly<keyof SecurityEvent, SecurityEventKeys>;
+const _securityEventShapeIsClosed: SecurityEventShapeIsClosed = true;
+void _securityEventShapeIsClosed;
+
+/** Reported on every event; keep in sync with package.json and src/index.ts VERSION. */
+const SECURITY_EVENT_SDK_VERSION = "0.9.0";
+
+let securityEventSequence = 0;
+let securityEventSink: SecurityEventSink | null = null;
+
+/**
+ * Register the process-wide observer, or pass `null` to unregister.
+ *
+ * Constructing a client WITHOUT `securityEventSink` does not clear another
+ * client's registration (same rule as Python). `null` is the default state:
+ * {@link emitSecurityEvent} returns before building a timestamp or advancing
+ * the counter, so an SDK with no sink pays no telemetry cost.
+ */
+export function configureSecurityEventSink(sink: SecurityEventSink | null): void {
+  securityEventSink = sink;
+}
+
+/**
+ * Coarse power-of-ten exponent for an amount — `Math.floor(log10(amount))`.
+ * Non-positive, non-finite or non-numeric input yields `null`. The exact
+ * value is never returned, so two amounts in the same band are
+ * indistinguishable to a sink.
+ */
+export function securityAmountBucket(amount: unknown): number | null {
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) return null;
+  return Math.floor(Math.log10(amount));
+}
+
+/**
+ * Emit one fixed-shape event. The sink is invoked in a microtask (never on
+ * the caller's stack) and both scheduling and invocation are wrapped in
+ * try/catch, so a broken observer can neither block nor fail a payment path.
+ * The counter increments synchronously, preserving emission order.
+ */
+export function emitSecurityEvent(event: SecurityEventName, fields: SecurityEventFields): void {
+  const sink = securityEventSink;
+  if (sink === null) return; // opt-in fast path: zero work when off
+  const record: SecurityEvent = {
+    event,
+    sdk: "typescript",
+    sdkVersion: SECURITY_EVENT_SDK_VERSION,
+    timestampUTC: new Date().toISOString(),
+    sequence: ++securityEventSequence,
+    service: fields.service,
+    outcome: fields.outcome,
+    statusCode: fields.statusCode ?? 0,
+    gatewayErrorCode: fields.gatewayErrorCode ?? null,
+    generation: fields.generation ?? null,
+    amountBucket: fields.amountBucket ?? null,
+  };
+  try {
+    queueMicrotask(() => {
+      try {
+        sink(record);
+      } catch {
+        // Telemetry must never change the caller's control flow.
+      }
+    });
+  } catch {
+    // Even a broken queueMicrotask implementation cannot fail the request.
+  }
+}
 
 // ─── Section 2: Request interfaces ───────────────────────────────────────────
 
@@ -569,7 +707,39 @@ export class MetadataMap {
   get size(): number {
     return this.index.size;
   }
+
+  // ── PII-safe rendering ──────────────────────────────────────────────────
+  // Values may be MSISDNs, receipts or account references (see the `set()`
+  // warning above). A raw walk (`console.log(map)` / `JSON.stringify(map)`)
+  // would print all of them, so every renderer is a KEY-ONLY whitelist.
+  // Typed `get()`/`entries()` remain the deliberate route to values.
+
+  /** Log-safe, value-free object: names, item count, duplicate count. */
+  toJSON(): { keys: string[]; count: number; duplicates: number } {
+    return {
+      keys: [...this.index.keys()],
+      count: this.index.size,
+      duplicates: this.duplicates,
+    };
+  }
+
+  /** Alias for {@link MetadataMap.toJSON}. */
+  logSafe(): ReturnType<MetadataMap["toJSON"]> {
+    return this.toJSON();
+  }
+
+  /** Value-free single-line rendering. */
+  toString(): string {
+    return `MetadataMap(count=${this.index.size}, duplicates=${this.duplicates})`;
+  }
 }
+
+// `util.inspect` does not consult toJSON/toString — route it through the
+// value-free form so `console.log(map)` cannot leak a metadata value.
+Object.defineProperty(MetadataMap.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+  value(this: MetadataMap): string { return this.toString(); },
+  enumerable: false, configurable: true, writable: false,
+});
 
 // ─── Section 5: Async result types ───────────────────────────────────────────
 
@@ -793,27 +963,38 @@ export interface AsyncResultEnvelope {
 /**
  * Parse and validate the raw async result callback body.
  *
- * Accepts either:
- * - **Flat**: `{ ResultCode, ResultDesc, ... }`
- * - **Wrapped** (Daraja wire shape): `{ "Result": { ResultCode, ResultDesc, ... } }`
+ * Requires the Daraja wire wrapper:
+ * `{ "Result": { ResultCode, ResultDesc, ... } }`.
+ *
+ * A **flat** two-field body (`{ ResultCode, ResultDesc }`) is REJECTED.
+ * Callbacks are unsigned, so a forged two-field JSON must never survive
+ * structural validation and reach a settlement decision. For the full
+ * envelope (parameters, receipt, bind ID), use {@link ParsedAsyncResult.parse}
+ * / {@link parseAsyncResultBody} — it enforces the same wrapper.
  *
  * `ResultCode`/`ResultDesc` accept `string` OR `number` and are
  * coerced via `String()` — the gateway emits both shapes depending on
  * endpoint/version. `ResultCode` is always `string` after coercion for
  * cross-language parity (Go `FlexString`, Python normalizes to `str`).
  *
- * @throws {TypeError} If the body is not an object or is missing required
- *   fields (`ResultCode`, `ResultDesc` as string or number).
+ * @throws {TypeError} If the body is not an object, the `Result` wrapper is
+ *   missing/malformed, or `ResultCode`/`ResultDesc` are absent or not
+ *   string/number.
  */
 export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
   if (typeof body !== "object" || body === null) {
     throw new TypeError("mpesa: invalid async result envelope");
   }
   const outer = body as Record<string, unknown>;
-  const inner: Record<string, unknown> =
-    typeof outer.Result === "object" && outer.Result !== null
-      ? (outer.Result as Record<string, unknown>)
-      : outer;
+  const innerRaw = outer["Result"];
+  // SECURITY: the wrapper is mandatory. Without it any attacker who learns
+  // the callback URL could POST two fields and pass validation (ADR-010).
+  if (!isPlainObject(innerRaw)) {
+    throw new TypeError(
+      "mpesa: invalid async result envelope: missing Result wrapper",
+    );
+  }
+  const inner: Record<string, unknown> = innerRaw;
   const rawCode = inner.ResultCode;
   const rawDesc = inner.ResultDesc;
   if (
@@ -822,11 +1003,20 @@ export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
   ) {
     throw new TypeError("mpesa: invalid async result envelope");
   }
+  // Callback scalars are caller-supplied text from an UNSIGNED body. Route
+  // them through the shared 4096-char cap (Go `FlexString` / Python
+  // `coerce_str` parity) so a multi-megabyte ResultDesc cannot reach a log
+  // line or a settlement decision. Wire shape is unchanged: ResultCode and
+  // ResultDesc are still strings, and the optional IDs still require strings.
   return {
-    ResultCode: String(rawCode),
-    ResultDesc: String(rawDesc),
-    ...(typeof inner.MerchantRequestID === "string" && { MerchantRequestID: inner.MerchantRequestID }),
-    ...(typeof inner.CheckoutRequestID === "string" && { CheckoutRequestID: inner.CheckoutRequestID }),
+    ResultCode: coerceWireString(rawCode) ?? "",
+    ResultDesc: coerceWireString(rawDesc) ?? "",
+    ...(typeof inner.MerchantRequestID === "string" && {
+      MerchantRequestID: coerceWireString(inner.MerchantRequestID)!,
+    }),
+    ...(typeof inner.CheckoutRequestID === "string" && {
+      CheckoutRequestID: coerceWireString(inner.CheckoutRequestID)!,
+    }),
   };
 }
 
@@ -861,16 +1051,18 @@ export const MAX_ASYNC_RESULT_BYTES = 1 << 20;
  *   (Content-Length: <byteLen>)`).
  * @throws {MpesaDecodeError} When the body is not valid JSON or not a JSON
  *   object (via {@link decodeJsonObject} — never a raw `SyntaxError`).
- * @throws {TypeError} When the parsed JSON is not a valid envelope
- *   (from {@link parseAsyncResult}).
+ * @throws {TypeError} When the parsed JSON is not a valid envelope — including
+ *   a flat, unwrapped body (from {@link parseAsyncResult}). Never treat a
+ *   parsed envelope alone as proof of payment: see the pull-verification
+ *   hierarchy in SECURITY.md.
  *
  * @example
  * ```ts
  * import { parseAsyncResultJson } from "@mpesa-sdk/core";
  *
- * // In an HTTP handler (Express-style):
- * const envelope = parseAsyncResultJson(reqBodyText);
- * if (envelope.ResultCode === "0") markSettled(order);
+ * // In an HTTP handler (Express-style). The `Result` wrapper is mandatory:
+ * const envelope = parseAsyncResultJson(reqBodyText); // {"Result":{"ResultCode":...}}
+ * console.log(`Advisory code: ${envelope.ResultCode}`); // NEVER settle from this
  * ```
  */
 export function parseAsyncResultJson(raw: string | Uint8Array): AsyncResultEnvelope {
@@ -884,13 +1076,23 @@ export function parseAsyncResultJson(raw: string | Uint8Array): AsyncResultEnvel
     // failure mode — the same taxonomy as the auth/client transport caps.
     // Label "async result body" preserves the historic message text; the
     // measured byteLen rides along as the `actual` size.
+    emitSecurityEvent("oversize_rejected", {
+      service: "callback", outcome: "rejected", statusCode: 413,
+    });
     throw bodyTooLargeError("async result body", MAX_ASYNC_RESULT_BYTES, byteLen);
   }
   const text =
     typeof raw === "string"
       ? raw
       : new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw);
-  return parseAsyncResult(decodeJsonObject<Record<string, unknown>>(text, "async result"));
+  try {
+    return parseAsyncResult(decodeJsonObject<Record<string, unknown>>(text, "async result"));
+  } catch (err) {
+    emitSecurityEvent("callback_parse_rejected", {
+      service: "callback", outcome: "rejected",
+    });
+    throw err;
+  }
 }
 
 // ─── Section 6b: full async-result envelope (ParsedAsyncResult) ──────────────
@@ -923,11 +1125,23 @@ const ASYNC_RESULT_REQUIRED_KEYS = ["ResultCode", "ResultDesc"] as const;
  * @example
  * ```ts
  * const result = parseAsyncResultBody(reqBodyText);
- * if (result.classify() === ResultClass.SUCCESS) {
- *   const receipt = result.transactionReceipt();          // typed accessor
- *   const params = result.parameters();                   // first-wins map
- *   const receipt2 = params.get("TransactionReceipt");
- * }
+ *
+ * // UNSIGNED callback — every field is advisory. Bind on the
+ * // OriginatorConversationID persisted when WE sent the request:
+ * const order = repo.byOriginator(result.OriginatorConversationID);
+ * if (!order) return;                               // unknown id ⇒ stop
+ * if (!result.amountMatches(order.amount)) return;  // stored-amount gate
+ *
+ * // `result.classify()` is advisory and NEVER a settlement decision. The
+ * // authoritative verdict is the Result of a transactionStatus query WE
+ * // initiated (its ACK only QUEUES the query). Settle only from THAT Result,
+ * // through a CAS-gated helper that re-runs the bind + amount gate:
+ * settleFromAuthoritativeStatus(parseAsyncResultBody(statusResultBodyText), order);
+ *
+ * // Display-grade accessors on `result` (never settlement inputs):
+ * const receipt = result.transactionReceipt();          // typed accessor
+ * const params = result.parameters();                   // first-wins map
+ * const receipt2 = params.get("TransactionReceipt");
  * ```
  */
 export class ParsedAsyncResult {
@@ -977,10 +1191,10 @@ export class ParsedAsyncResult {
   }
 
   /**
-   * Parse an already-decoded async-result JSON body. Accepts the wire
-   * shape `{"Result": {...}}` (a bare inner object is tolerated); the
+   * Parse an already-decoded async-result JSON body. Requires the wire
+   * shape `{"Result": {...}}` — a bare inner object is REJECTED; the
    * `Result` wrapper and the `ResultCode`/`ResultDesc` scalars are
-   * required, every other field is coerced leniently.
+   * mandatory, every other field is coerced leniently.
    *
    * @param body - Decoded JSON value (object expected).
    * @returns The parsed envelope.
@@ -1141,7 +1355,60 @@ export class ParsedAsyncResult {
     const actual = this.amount();
     return actual !== null && actual === expected;
   }
+
+  // ── PII-safe rendering (whitelist, never a blacklist) ──────────────────
+  //
+  // `ResultParameters` may carry a receipt (`TransactionReceipt`) and MSISDN;
+  // `ReferenceData` values are echoed caller data. Both live behind the
+  // typed accessors above and are deliberately absent from every rendering,
+  // so `console.log(result)` / `JSON.stringify(result)` cannot leak them.
+  // `TransactionID` is omitted as well: on result callbacks it is often the
+  // receipt itself.
+
+  /**
+   * Log-safe, PII-free object for structured logging. An UNSIGNED result can
+   * echo payer data in free text (or in an ID field), so every whitelisted
+   * string goes through {@link scrubPiiFromMessage} — the field whitelist
+   * alone cannot stop value-level leakage. Ordinary conversation IDs survive
+   * unchanged, keeping them usable as join keys.
+   */
+  toJSON(): {
+    ResultType: number; ResultCode: string; ResultDesc: string;
+    OriginatorConversationID: string; ConversationID: string;
+    MerchantRequestID: string | undefined; CheckoutRequestID: string | undefined;
+    duplicateKeys: number;
+  } {
+    return {
+      ResultType: this.ResultType,
+      ResultCode: scrubPiiFromMessage(this.ResultCode),
+      ResultDesc: scrubPiiFromMessage(this.ResultDesc),
+      OriginatorConversationID: scrubPiiFromMessage(this.OriginatorConversationID),
+      ConversationID: scrubPiiFromMessage(this.ConversationID),
+      MerchantRequestID: this.MerchantRequestID === undefined
+        ? undefined : scrubPiiFromMessage(this.MerchantRequestID),
+      CheckoutRequestID: this.CheckoutRequestID === undefined
+        ? undefined : scrubPiiFromMessage(this.CheckoutRequestID),
+      duplicateKeys: this.duplicateKeys(),
+    };
+  }
+
+  /** Alias for {@link ParsedAsyncResult.toJSON}. */
+  logSafe(): ReturnType<ParsedAsyncResult["toJSON"]> {
+    return this.toJSON();
+  }
+
+  /** PII-free single-line rendering. */
+  toString(): string {
+    return `ParsedAsyncResult(code=${scrubPiiFromMessage(this.ResultCode)}, duplicates=${this.duplicateKeys()})`;
+  }
 }
+
+// `util.inspect` does not consult toJSON/toString — route it through the
+// whitelisted form so a raw console.log cannot reach `_parameters` PII.
+Object.defineProperty(ParsedAsyncResult.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+  value(this: ParsedAsyncResult): string { return this.toString(); },
+  enumerable: false, configurable: true, writable: false,
+});
 
 /**
  * Parse a RAW async-result callback body (string or UTF-8 bytes) into the
@@ -1168,8 +1435,19 @@ export class ParsedAsyncResult {
  *
  * @example
  * ```ts
- * const result = parseAsyncResultBody(reqBodyText);
- * if (result.classify() === ResultClass.SUCCESS) settle(order, result.transactionReceipt());
+ * const result = parseAsyncResultBody(reqBodyText); // 1 MiB-capped, typed failure
+ *
+ * // Settlement chain for an UNSIGNED async Result:
+ * // 1. BIND its OriginatorConversationID to the order stored on our side.
+ * if (result.OriginatorConversationID !== order.originatorConversationID) return;
+ * // 2. REQUIRE a strict, duplicate-free match against OUR stored amount.
+ * if (!result.amountMatches(order.amount)) return;
+ * // 3. SETTLE only from the authoritative transactionStatus Result (a separate
+ * //    callback from the query WE initiated — its ACK merely queues it). The
+ * //    CAS-gated helper re-checks 1+2, then does a conditional UPDATE that
+ * //    settles only if exactly one row changes; never settle from `result`
+ * //    or from its advisory classify() code.
+ * settleFromAuthoritativeStatus(parseAsyncResultBody(statusResultBodyText), order);
  * ```
  */
 export function parseAsyncResultBody(raw: string | Uint8Array): ParsedAsyncResult {
@@ -1183,11 +1461,21 @@ export function parseAsyncResultBody(raw: string | Uint8Array): ParsedAsyncResul
     // failure mode — the same taxonomy as the auth/client transport caps.
     // Label "async result body" preserves the historic message text; the
     // measured byteLen rides along as the `actual` size.
+    emitSecurityEvent("oversize_rejected", {
+      service: "callback", outcome: "rejected", statusCode: 413,
+    });
     throw bodyTooLargeError("async result body", MAX_ASYNC_RESULT_BYTES, byteLen);
   }
   const text =
     typeof raw === "string"
       ? raw
       : new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw);
-  return ParsedAsyncResult.parse(decodeJsonObject<Record<string, unknown>>(text, "async result"));
+  try {
+    return ParsedAsyncResult.parse(decodeJsonObject<Record<string, unknown>>(text, "async result"));
+  } catch (err) {
+    emitSecurityEvent("callback_parse_rejected", {
+      service: "callback", outcome: "rejected",
+    });
+    throw err;
+  }
 }

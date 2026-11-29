@@ -41,7 +41,7 @@
 import { MetadataMap } from "./types.js";
 import { coerceAmount, coerceWireInt, coerceWireString } from "./coercion.js";
 import { ResultClass, classifyResultCode } from "./classification.js";
-import { MpesaDecodeError } from "./errors.js";
+import { MpesaDecodeError, scrubPiiFromMessage } from "./errors.js";
 import { bodyTooLargeError } from "./_bounded-read.js";
 import type { MetadataItem } from "./types.js";
 
@@ -311,7 +311,58 @@ export class StkCallback {
   phoneNumber(): string | null {
     return phoneNumberFrom(this.metadata().get("PhoneNumber"));
   }
+
+  // ── PII-safe rendering (whitelist, never a blacklist) ──────────────────
+  //
+  // Callback metadata carries the payer MSISDN (`PhoneNumber`) and the
+  // M-Pesa receipt (`MpesaReceiptNumber`). `console.log(result)` /
+  // `JSON.stringify(result)` would otherwise walk `_items` / `_metadata`
+  // and print both into a log sink. Only non-PII wire scalars are exposed.
+  // The typed accessors above remain the only route to advisory PII.
+
+  /**
+   * Log-safe, PII-free object for structured logging. Every whitelisted
+   * string passes through {@link scrubPiiFromMessage}: an UNSIGNED callback
+   * can put a payer MSISDN or a receipt token in free text such as
+   * `ResultDesc`, so field-name whitelisting alone is not enough. Join keys
+   * (`MerchantRequestID` / `CheckoutRequestID`) stay verbatim unless they
+   * themselves contain a PII-shaped value, so correlation still works.
+   */
+  toJSON(): {
+    MerchantRequestID: string; CheckoutRequestID: string;
+    ResultCode: string; ResultDesc: string; duplicateKeys: number;
+  } {
+    return {
+      MerchantRequestID: scrubPiiFromMessage(this.MerchantRequestID),
+      CheckoutRequestID: scrubPiiFromMessage(this.CheckoutRequestID),
+      ResultCode: scrubPiiFromMessage(this.ResultCode),
+      ResultDesc: scrubPiiFromMessage(this.ResultDesc),
+      duplicateKeys: this.duplicateKeys(),
+    };
+  }
+
+  /** Alias for {@link StkCallback.toJSON}. */
+  logSafe(): ReturnType<StkCallback["toJSON"]> {
+    return this.toJSON();
+  }
+
+  /** Credential/PII-safe single-line rendering. */
+  toString(): string {
+    return `StkCallback(code=${scrubPiiFromMessage(this.ResultCode)}, duplicates=${this.duplicateKeys()})`;
+  }
 }
+
+// `util.inspect` does NOT consult `toString()`/`toJSON()`: without this hook
+// `console.log(result)` would print the raw instance (including `_items` with
+// the payer MSISDN and receipt). Route every inspect verb through the
+// whitelisted form. `Symbol.for` keeps this module free of a Node-only import.
+// The hook is non-writable but CONFIGURABLE: a test harness can replace it, so
+// treat it as a convenience guard, not an unbreakable security boundary. The
+// authoritative protections are toJSON()/logSafe() and the typed accessors.
+Object.defineProperty(StkCallback.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+  value(this: StkCallback): string { return this.toString(); },
+  enumerable: false, configurable: true, writable: false,
+});
 
 /**
  * Parse a RAW STK callback POST body (string or UTF-8 bytes) into a

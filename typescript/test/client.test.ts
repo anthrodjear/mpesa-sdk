@@ -135,12 +135,21 @@ describe("MpesaClient construction", () => {
     expect(client).toBeInstanceOf(MpesaClient);
   });
 
-  it("throws ConfigError on unknown MPESA_ENVIRONMENT (typo 'prod')", () => {
+  it("accepts 'prod' for MPESA_ENVIRONMENT", () => {
     vi.stubEnv("MPESA_CONSUMER_KEY", "env-key");
     vi.stubEnv("MPESA_CONSUMER_SECRET", "env-secret");
     vi.stubEnv("MPESA_SHORTCODE", "12345");
     vi.stubEnv("MPESA_PASSKEY", "env-passkey");
     vi.stubEnv("MPESA_ENVIRONMENT", "prod");
+    expect(createClientFromEnv().toString()).toContain("production");
+  });
+
+  it("throws ConfigError on an unknown MPESA_ENVIRONMENT spelling", () => {
+    vi.stubEnv("MPESA_CONSUMER_KEY", "env-key");
+    vi.stubEnv("MPESA_CONSUMER_SECRET", "env-secret");
+    vi.stubEnv("MPESA_SHORTCODE", "12345");
+    vi.stubEnv("MPESA_PASSKEY", "env-passkey");
+    vi.stubEnv("MPESA_ENVIRONMENT", "prduction");
     let caught: unknown;
     try {
       createClientFromEnv();
@@ -149,7 +158,7 @@ describe("MpesaClient construction", () => {
     }
     expect(caught).toBeInstanceOf(ConfigError);
     expect((caught as Error).message).toBe(
-      'mpesa: MPESA_ENVIRONMENT must be "sandbox" or "production", got "prod"',
+      'mpesa: MPESA_ENVIRONMENT must be "sandbox", "production" or "prod", got "prduction"',
     );
   });
 
@@ -277,6 +286,13 @@ describe("MpesaClient construction", () => {
 // ---------------------------------------------------------------------------
 
 describe("MpesaClient.fromEnv", () => {
+  function stubCredentials(): void {
+    vi.stubEnv("MPESA_CONSUMER_KEY", "env-key");
+    vi.stubEnv("MPESA_CONSUMER_SECRET", "env-secret");
+    vi.stubEnv("MPESA_SHORTCODE", "12345");
+    vi.stubEnv("MPESA_PASSKEY", "env-passkey");
+  }
+
   it("defaults to sandbox", () => {
     vi.stubEnv("MPESA_CONSUMER_KEY", "env-key");
     vi.stubEnv("MPESA_CONSUMER_SECRET", "env-secret");
@@ -297,6 +313,82 @@ describe("MpesaClient.fromEnv", () => {
     const client = MpesaClient.fromEnv("prod");
     expect(client).toBeInstanceOf(MpesaClient);
     expect(client.toString()).toContain("production");
+  });
+
+  it("'production' argument selects production, never sandbox", () => {
+    stubCredentials();
+    vi.stubEnv("MPESA_ENVIRONMENT", "sandbox");
+    const client = MpesaClient.fromEnv("production");
+    expect(client.toString()).toContain("production");
+    expect(client.toString()).not.toContain("sandbox");
+  });
+
+  it("'prod' variable selects production", () => {
+    stubCredentials();
+    vi.stubEnv("MPESA_ENVIRONMENT", "prod");
+    expect(MpesaClient.fromEnv().toString()).toContain("production");
+  });
+
+  it("normalizes case and surrounding whitespace of the variable", () => {
+    stubCredentials();
+    vi.stubEnv("MPESA_ENVIRONMENT", "  PRODUCTION\n");
+    expect(MpesaClient.fromEnv().toString()).toContain("production");
+    vi.stubEnv("MPESA_ENVIRONMENT", " sandbox ");
+    expect(MpesaClient.fromEnv().toString()).toContain("sandbox");
+  });
+
+  it("an unset, empty or whitespace-only variable defaults to sandbox", () => {
+    stubCredentials();
+    delete process.env.MPESA_ENVIRONMENT;
+    expect(MpesaClient.fromEnv().toString()).toContain("sandbox");
+    for (const blank of ["", " ", "\t", "\n"]) {
+      vi.stubEnv("MPESA_ENVIRONMENT", blank);
+      expect(MpesaClient.fromEnv().toString()).toContain("sandbox");
+    }
+  });
+
+  it("throws ConfigError naming an invalid environment variable value", () => {
+    stubCredentials();
+    vi.stubEnv("MPESA_ENVIRONMENT", "live");
+    let caught: unknown;
+    try {
+      MpesaClient.fromEnv();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ConfigError);
+    expect((caught as Error).message).toContain("live");
+  });
+
+  it("never falls through to sandbox for an invalid explicit argument", () => {
+    stubCredentials();
+    vi.stubEnv("MPESA_ENVIRONMENT", "sandbox");
+    let caught: unknown;
+    try {
+      MpesaClient.fromEnv("live" as "sandbox");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(ConfigError);
+    expect((caught as Error).message).toContain("live");
+  });
+
+  it("rejects whitespace-only hard-required credentials and names the variable", () => {
+    // Task 3.3: ONLY MPESA_CONSUMER_KEY + MPESA_CONSUMER_SECRET are hard
+    // requirements. A blank/whitespace-only OPTIONAL MPESA_SHORTCODE /
+    // MPESA_PASSKEY is OMITTED (not an error) — tested separately below.
+    // (Updated from the old behavior that also required shortcode+passkey.)
+    for (const blank of [" ", "\t", "\n"]) {
+      for (const name of [
+        "MPESA_CONSUMER_KEY",
+        "MPESA_CONSUMER_SECRET",
+      ]) {
+        stubCredentials();
+        delete process.env.MPESA_ENVIRONMENT;
+        vi.stubEnv(name, blank);
+        expect(() => MpesaClient.fromEnv()).toThrow(new RegExp(name));
+      }
+    }
   });
 
   it("accepts 'sandbox' explicitly", () => {
@@ -320,7 +412,11 @@ describe("MpesaClient.fromEnv", () => {
     expect(client.toString()).toContain("production");
   });
 
-  it("names every missing MPESA_* variable", () => {
+  it("names every missing hard-required MPESA_* variable; shortcode/passkey optional", () => {
+    // Task 3.3: only MPESA_CONSUMER_KEY + MPESA_CONSUMER_SECRET are hard
+    // requirements. Missing/blank MPESA_SHORTCODE / MPESA_PASSKEY no
+    // longer throw here; passkey is lazily required by STK endpoints and
+    // shortcode is optional. (Updated from old requires-all-four behavior.)
     vi.stubEnv("MPESA_CONSUMER_KEY", "key");
     vi.stubEnv("MPESA_CONSUMER_SECRET", "");
     vi.stubEnv("MPESA_SHORTCODE", "");
@@ -330,10 +426,9 @@ describe("MpesaClient.fromEnv", () => {
     expect(() => MpesaClient.fromEnv()).toThrow(
       /MPESA_CONSUMER_SECRET/,
     );
-    expect(() => MpesaClient.fromEnv()).toThrow(
-      /MPESA_SHORTCODE/,
-    );
-    expect(() => MpesaClient.fromEnv()).toThrow(/MPESA_PASSKEY/);
+    // shortcode + passkey are NOT hard requirements:
+    vi.stubEnv("MPESA_CONSUMER_SECRET", "secret");
+    expect(() => MpesaClient.fromEnv()).not.toThrow();
   });
 });
 

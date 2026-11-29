@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -198,6 +199,24 @@ func SPKIVerifier(hostname string, pins [][]byte) func(rawCerts [][]byte, verifi
 	}
 }
 
+// SPKIVerifierWithEvents is the Client-scoped form of SPKIVerifier. The
+// package-level verifier is a pure function with no Client and therefore no
+// sink; this wrapper emits tls_pin_failed at the SAME mismatch decision the
+// package verifier already makes. It is for callers who install a verifier on
+// their own *http.Transport (the only supported path for custom transports)
+// and still want the refusal to be observable. The decision and error are the
+// verifier's own — observability never turns a rejection into an allow.
+func (c *Client) SPKIVerifierWithEvents(hostname string, pins [][]byte) func([][]byte, [][]*x509.Certificate) error {
+	verify := SPKIVerifier(hostname, pins)
+	return func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+		err := verify(rawCerts, verifiedChains)
+		if err != nil {
+			c.events.emit("tls_pin_failed", "TLS", "spki_mismatch", 0, "", 0, 0)
+		}
+		return err
+	}
+}
+
 // hostnameFromURL extracts the hostname from a URL string.
 func hostnameFromURL(rawURL string) string {
 	u, err := url.Parse(rawURL)
@@ -231,8 +250,12 @@ type Client struct {
 	tokenExpiry time.Time // now + eager refresh cadence (see refreshCadence); zero until first fetch
 	gen         uint64    // bumped on every successful refresh
 
-	lastRefreshAttempt time.Time // wall-clock of last refresh attempt (for rate limiting)
-	refreshFailures    int       // consecutive refresh failures; reset on success
+	// lastRefreshFailureMono is a time.Now() reading — with its MONOTONIC
+	// component — stamped at the instant a refresh FAILS. It drives ONLY the
+	// 3-failures/5s gate: an NTP step must not re-arm or extend that gate.
+	// Token expiry deliberately stays on the wall clock (cfg.Now, below).
+	lastRefreshFailureMono time.Time
+	refreshFailures        int // consecutive refresh failures; reset on success
 
 	// refreshing is true while a refresh leader is performing its OAuth
 	// round-trip WITHOUT holding mu; refreshDone is closed when that leader
@@ -252,6 +275,76 @@ type Client struct {
 	daily dailyLedger
 	// closed is set by Close(). When true, all operations return ErrClientClosed.
 	closed bool
+
+	// events is the opt-in security event sink plus its sequence counter.
+	// A nil sink makes emit a single branch — no clock read, no atomic bump,
+	// no goroutine — so an unconfigured client pays nothing for this feature.
+	events securityEventEmitter
+}
+
+// securityEventEmitter owns the sink and the atomic, per-client sequence. It
+// is deliberately tiny: the whole object is two words, copied never (Client
+// is always used through a pointer).
+type securityEventEmitter struct {
+	sink SecurityEventSink
+	seq  uint64
+}
+
+// emit publishes one fixed-field event. The sink is invoked on a separate
+// goroutine so even a blocking sink cannot delay the request that detected
+// the condition. The panic is recovered INSIDE that goroutine — an unrecovered
+// panic in any goroutine kills the process — and the panic value is discarded
+// without formatting or logging: it is arbitrary caller data and must never
+// reach a log stream. Only the value-typed SecurityEvent crosses the boundary.
+func (e *securityEventEmitter) emit(event, service, outcome string, statusCode int, gatewayErrorCode string, generation uint64, amount int64) {
+	sink := e.sink
+	if sink == nil {
+		return
+	}
+	ev := SecurityEvent{
+		Event:            event,
+		SDK:              "go",
+		SDKVersion:       Version,
+		TimestampUTC:     time.Now().UTC().Format(time.RFC3339),
+		Sequence:         atomic.AddUint64(&e.seq, 1),
+		Service:          service,
+		Outcome:          outcome,
+		StatusCode:       statusCode,
+		GatewayErrorCode: gatewayErrorCode,
+		Generation:       generation,
+		AmountBucket:     amountBucket(amount),
+	}
+	go func() {
+		defer func() { _ = recover() }()
+		sink(ev)
+	}()
+}
+
+// serviceForPath maps a documented endpoint path to a coarse service name.
+// The path itself is never stored in an event: endpoint paths are public, but
+// "no URL in an event" is a simpler invariant to audit than "no URL with a
+// query string in an event".
+func serviceForPath(path string) string {
+	switch path {
+	case stkPushPath, stkQueryPath:
+		return string(ServiceSTK)
+	case b2cPath:
+		return string(ServiceB2C)
+	case c2bRegisterPath, c2bSimulatePath:
+		return string(ServiceC2B)
+	case reversalPath:
+		return string(ServiceReversal)
+	case qrCodePath:
+		return string(ServiceQR)
+	case b2bPaymentPath:
+		return string(ServiceB2B)
+	case taxRemittancePath:
+		return string(ServiceTax)
+	case billRegisterPath, billQueryPath, billUpdatePath, billDeletePath:
+		return string(ServiceBill)
+	default:
+		return string(ServiceDefault)
+	}
 }
 
 // GoString renders a credential-free summary of the client.
@@ -405,20 +498,16 @@ func transportWalk(v reflect.Value, depth int, visited map[transportVisit]bool, 
 		return skip.IsValid() && skip.Bool()
 	}
 
-	// Standard Unwrap() chain. Call it only where we hold a usable interface
-	// value; a panic is treated as "unknown" → refuse. Values reached through
-	// unexported fields cannot be interfaced, but their fields are still
-	// inspected below, so no transport is missed.
-	if v.CanInterface() {
-		if rt, ok := v.Interface().(http.RoundTripper); ok && rt != nil {
-			unwrapped, called, panicked := callUnwrap(rt)
-			if panicked {
-				return true
-			}
-			if called && transportWalk(reflect.ValueOf(unwrapped), depth+1, visited, budget) {
-				return true
-			}
-		}
+	// Standard Unwrap() chain, including through unexported fields where Go
+	// reflection permits the call. A panicking Unwrap is UNKNOWN → refuse.
+	// A reflection-BLOCKED Unwrap cannot be seen by either traversal, so the
+	// inspectability check in NewClient marks that shape opaque (opt-in).
+	unwrapped, called, panicked, _ := unwrapViaReflect(v)
+	if panicked {
+		return true
+	}
+	if called && transportWalk(reflect.ValueOf(unwrapped), depth+1, visited, budget) {
+		return true
 	}
 
 	// Reflection descent over fields that can hold a RoundTripper, including
@@ -460,6 +549,180 @@ func callUnwrap(rt http.RoundTripper) (unwrapped http.RoundTripper, called, pani
 	return u.Unwrap(), true, false
 }
 
+// unwrapViaReflect follows an Unwrap() http.RoundTripper chain from v. It is
+// shared by transportWalk and valueVerificationInspectable so the two
+// traversals see exactly the same keys. Four outcomes are distinguished:
+//
+//	called   — Unwrap was invoked; unwrapped holds its result (possibly nil).
+//	panicked — the Unwrap BODY panicked: UNKNOWN, so both traversals fail
+//	           closed without any opt-in.
+//	blocked  — Unwrap exists (exported method), but Go reflection refuses to
+//	           CALL it on a read-only value obtained from an unexported field.
+//	           Neither traversal can see the inner transport, so inspection
+//	           treats this exact shape as opaque and requires the opt-in.
+//
+// When v is interfaceable the ordinary type assertion is used; otherwise the
+// exported method is located by index on the concrete value. MethodByName on
+// an interface-typed field does not expose the dynamic type's methods, so the
+// interface/pointer layers are stripped first. Structural checks alone are
+// not enough: we ATTEMPT the call, then classify a reflection refusal
+// separately from a panic raised inside Unwrap.
+func unwrapViaReflect(v reflect.Value) (unwrapped http.RoundTripper, called, panicked, blocked bool) {
+	if !v.IsValid() {
+		return nil, false, false, false
+	}
+	if v.CanInterface() {
+		if rt, ok := v.Interface().(http.RoundTripper); ok && rt != nil {
+			u, c, p := callUnwrap(rt)
+			return u, c, p, false
+		}
+		return nil, false, false, false
+	}
+
+	concrete := v
+	for concrete.Kind() == reflect.Interface || concrete.Kind() == reflect.Pointer {
+		if concrete.IsNil() {
+			return nil, false, false, false
+		}
+		concrete = concrete.Elem()
+	}
+	if !concrete.IsValid() {
+		return nil, false, false, false
+	}
+	m, ok := concrete.Type().MethodByName("Unwrap")
+	// Type.MethodByName reports the receiver as the first input (NumIn==1)
+	// and Unwrap() http.RoundTripper as the single output.
+	if !ok || m.Type.NumIn() != 1 || m.Type.NumOut() != 1 || m.Type.Out(0) != roundTripperType {
+		return nil, false, false, false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			unwrapped, called = nil, false
+			// reflect rejects calls on values obtained from unexported
+			// fields; that is an inspection LIMIT, not a hostile Unwrap.
+			if s, ok := r.(string); ok && strings.Contains(s, "unexported field") {
+				blocked = true
+			} else {
+				panicked = true
+			}
+		}
+	}()
+	res := concrete.Method(m.Index).Call(nil)
+	if len(res) == 0 || res[0].IsNil() {
+		return nil, true, false, false
+	}
+	rt, _ := res[0].Interface().(http.RoundTripper)
+	return rt, true, false, false
+}
+
+// transportVerificationInspectable reports whether transportWalk can actually
+// SEE every RoundTripper held by a custom transport. "Inspectable" must mean
+// exactly "the verification walk traverses it", not merely "reflection could
+// reach it": the walk descends only through Unwrap() http.RoundTripper and
+// struct fields whose DECLARED type is an interface or implements
+// http.RoundTripper (fieldMayHoldRoundTripper). A transport that stores an
+// inner RoundTripper through any OTHER shape — a nested non-RoundTripper
+// struct, a slice/array/map, a func/chan/unsafe.Pointer — puts it where the
+// walk never looks, so an insecure *http.Transport there would walk as "safe".
+// Such a transport is opaque and needs Config.AllowOpaqueHTTPTransport.
+//
+// Nil means http.DefaultTransport (the SDK substitutes a checked transport)
+// and a concrete *http.Transport is the terminal the walk reads directly;
+// both are trivially inspectable. Depth and cycle bounds match the walk's and
+// fail closed when a chain cannot be fully accounted for.
+func transportVerificationInspectable(rt http.RoundTripper) bool {
+	if rt == nil {
+		return true
+	}
+	return valueVerificationInspectable(reflect.ValueOf(rt), 0, make(map[transportVisit]bool))
+}
+
+// valueVerificationInspectable is the recursive half of
+// transportVerificationInspectable. It mirrors transportWalk's traversal
+// exactly, including never calling Interface() on a value obtained through an
+// unexported field (which would panic). Only scalar fields — which provably
+// cannot hold a RoundTripper — are safe to ignore; every other field the walk
+// does not descend into makes the whole transport opaque.
+func valueVerificationInspectable(v reflect.Value, depth int, visited map[transportVisit]bool) bool {
+	if depth > maxTransportWalkDepth {
+		return false // fail closed: an unbounded chain cannot be fully inspected
+	}
+	if !v.IsValid() {
+		return true
+	}
+	// Cycle guard on pointer identity before dereferencing, as in transportWalk.
+	if v.Kind() == reflect.Pointer && !v.IsNil() {
+		key := transportVisit{typ: v.Type(), ptr: v.Pointer()}
+		if visited[key] {
+			return true
+		}
+		visited[key] = true
+	}
+	// Reach the concrete value through interface/pointer layers, as the walk does.
+	current := v
+	for current.Kind() == reflect.Interface || current.Kind() == reflect.Pointer {
+		if current.IsNil() {
+			return true
+		}
+		current = current.Elem()
+	}
+	if !current.IsValid() {
+		return true
+	}
+	// The walk reads TLS verification directly off a concrete *http.Transport.
+	if current.Type() == httpTransportType {
+		return true
+	}
+
+	// The same Unwrap() chain the walk follows must also be fully inspectable.
+	// A reflection-blocked Unwrap (unexported read-only field) hides its inner
+	// transport from BOTH traversals, so that exact shape is opaque: the flag
+	// is required even though ordinary unexported-field wrappers stay valid.
+	unwrapped, called, panicked, blocked := unwrapViaReflect(v)
+	if panicked || blocked {
+		return false
+	}
+	if called && !valueVerificationInspectable(reflect.ValueOf(unwrapped), depth+1, visited) {
+		return false
+	}
+
+	// Only struct fields whose declared type the walk descends into are
+	// supported paths. Any other non-scalar shape can hide a transport from
+	// the walk and therefore makes this custom transport opaque.
+	if current.Kind() != reflect.Struct {
+		return false
+	}
+	for i := 0; i < current.NumField(); i++ {
+		ft := current.Type().Field(i).Type
+		if fieldMayHoldRoundTripper(ft) {
+			if !valueVerificationInspectable(current.Field(i), depth+1, visited) {
+				return false
+			}
+			continue
+		}
+		if !fieldTypeCannotHoldRoundTripper(ft) {
+			return false
+		}
+	}
+	return true
+}
+
+// fieldTypeCannotHoldRoundTripper reports whether a declared field type is a
+// scalar that provably cannot store an http.RoundTripper. Everything else —
+// nested structs, slices, arrays, maps, funcs, channels, unsafe pointers and
+// pointers to non-RoundTripper structs — is treated as opaque because
+// transportWalk never descends into it.
+func fieldTypeCannotHoldRoundTripper(ft reflect.Type) bool {
+	switch ft.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String:
+		return true
+	default:
+		return false
+	}
+}
+
 // tunedTransport returns the transport the SDK owns: a clone of the
 // process default transport (so the system proxy, the dialer and the
 // root-CA configuration survive) carrying a real idle-connection budget.
@@ -475,27 +738,39 @@ func callUnwrap(rt http.RoundTripper) (unwrapped http.RoundTripper, called, pani
 // http.DefaultTransport with something that is not an *http.Transport:
 // rather than inherit an unknown connection budget, the SDK builds an
 // equivalent explicit transport.
-func tunedTransport() *http.Transport {
+//
+// FAIL CLOSED: cloning preserves http.DefaultTransport's TLSClientConfig,
+// including InsecureSkipVerify. A process-wide override that disables
+// verification must not silently become the SDK's transport (it would
+// MITM the OAuth Basic credential, bearer tokens and PII), so the built
+// transport is checked and an insecure config is refused. Every caller
+// must handle the returned error.
+func tunedTransport() (*http.Transport, error) {
+	var tr *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr := dt.Clone()
+		tr = dt.Clone()
 		tr.MaxIdleConns = idleConnsTotal
 		tr.MaxIdleConnsPerHost = idleConnsPerHost
 		tr.IdleConnTimeout = idleConnTimeout
-		return tr
+	} else {
+		tr = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          idleConnsTotal,
+			MaxIdleConnsPerHost:   idleConnsPerHost,
+			IdleConnTimeout:       idleConnTimeout,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
 	}
-	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          idleConnsTotal,
-		MaxIdleConnsPerHost:   idleConnsPerHost,
-		IdleConnTimeout:       idleConnTimeout,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+	if transportDisablesVerification(tr) {
+		return nil, fmt.Errorf("mpesa: refusing to clone http.DefaultTransport with InsecureSkipVerify (would disable TLS verification)")
 	}
+	return tr, nil
 }
 
 // drainOversize consumes the leftover bytes of an oversize response so
@@ -585,7 +860,16 @@ func readCapped(r io.Reader, limit int) ([]byte, error) {
 // otherwise MITM the OAuth Basic credential, bearer tokens,
 // SecurityCredential and PII. Custom RoundTrippers must preserve TLS
 // verification — never set InsecureSkipVerify, even on an inner
-// *http.Transport.
+// *http.Transport. An injected *http.Transport is deep-cloned (TLS config
+// included) so a caller mutating InsecureSkipVerify after NewClient cannot
+// change the SDK's live transport; and a custom RoundTripper whose inner
+// state cannot be inspected — e.g. a func/closure field hiding an inner
+// transport from the walk — is refused by default rather than trusted. The
+// power-user Config.AllowOpaqueHTTPTransport opt-in accepts such a transport
+// (the caller then guarantees TLS verification), but never excuses an
+// inspectable transport with verification disabled or an insecure process-
+// wide http.DefaultTransport. A nil Transport never inherits a possibly-
+// insecure http.DefaultTransport: the SDK's checked transport is substituted.
 //
 // TLS pinning (cfg.TLSPinningEnabled) is enforced, never simulated: the pin
 // set for the configured host is snapshotted once here, and NewClient fails
@@ -598,7 +882,15 @@ func readCapped(r io.Reader, limit int) ([]byte, error) {
 // silently disable pinning — so NewClient returns an actionable error and
 // tells the caller to install the verifier themselves (see SPKIVerifier).
 func NewClient(cfg Config) (*Client, error) {
+	// Build the emitter BEFORE validation: the trusted-base-URL and pinning
+	// gates below reject the config, so no Client survives to carry the sink.
+	// Emission stays per-attempt (atomic sequence starts at 1), which is the
+	// only meaningful scope for a client that was never returned.
+	c := &Client{events: securityEventEmitter{sink: cfg.SecurityEventSink}}
 	if err := cfg.Validate(); err != nil {
+		if untrustedBaseURL(cfg) {
+			c.events.emit("url_rejected", "", "rejected", 0, "", 0, 0)
+		}
 		return nil, err
 	}
 	if cfg.Timeout <= 0 {
@@ -620,9 +912,54 @@ func NewClient(cfg Config) (*Client, error) {
 		if cloned.Timeout <= 0 {
 			cloned.Timeout = cfg.Timeout
 		}
+		switch tr := cloned.Transport.(type) {
+		case nil:
+			// A nil Transport on an injected http.Client means "inherit
+			// http.DefaultTransport" — which may have been overridden with
+			// an insecure config. Use the SDK's CHECKED transport instead so
+			// that fail-open path is closed (and the client gets the same
+			// idle-connection budget as the non-injected path).
+			checked, err := tunedTransport()
+			if err != nil {
+				return nil, err
+			}
+			cloned.Transport = checked
+		case *http.Transport:
+			// The shallow http.Client copy would otherwise ALIAS the
+			// caller's transport (and its TLSClientConfig): the caller could
+			// flip InsecureSkipVerify after NewClient and silently turn the
+			// live SDK client into a fail-open one. Deep-clone both and run
+			// the check on the snapshot the SDK will actually use.
+			safe := tr.Clone()
+			if safe.TLSClientConfig != nil {
+				safe.TLSClientConfig = safe.TLSClientConfig.Clone()
+			}
+			if transportDisablesVerification(safe) {
+				return nil, fmt.Errorf("mpesa: refusing HTTPClient with InsecureSkipVerify (would disable TLS verification)")
+			}
+			cloned.Transport = safe
+		default:
+			// A custom RoundTripper may hide an insecure *http.Transport in
+			// a func/closure that the verification walk cannot reach. Fail
+			// CLOSED by default; the caller may explicitly take responsibility
+			// for TLS verification via Config.AllowOpaqueHTTPTransport. That
+			// opt-in does NOT excuse an INSPECTABLE transport with verification
+			// disabled (already refused above), and does not excuse an
+			// insecure process-wide http.DefaultTransport (tunedTransport
+			// still fails closed below). Legitimate wrappers that expose
+			// their inner *http.Transport via Unwrap()/a field stay accepted;
+			// SPKI pinning still refuses custom transports further down.
+			if !cfg.AllowOpaqueHTTPTransport && !transportVerificationInspectable(tr) {
+				return nil, fmt.Errorf("mpesa: refusing custom HTTPClient transport whose TLS verification cannot be inspected (%T); set Config.AllowOpaqueHTTPTransport only if your RoundTripper guarantees TLS verification itself (it does not permit disabling verification on an inspectable transport); with pinning enabled, install mpesa.SPKIVerifier(hostname, pins) on your own *http.Transport instead", tr)
+			}
+		}
 		hc = &cloned
 	} else {
-		hc = &http.Client{Timeout: cfg.Timeout, Transport: tunedTransport()}
+		tr, err := tunedTransport()
+		if err != nil {
+			return nil, err
+		}
+		hc = &http.Client{Timeout: cfg.Timeout, Transport: tr}
 	}
 	if cfg.TLSPinningEnabled {
 		hostname := hostnameFromURL(cfg.Environment.BaseURL())
@@ -632,6 +969,7 @@ func NewClient(cfg Config) (*Client, error) {
 		// error rather than "allow everything".
 		pins := pinnedPinsSnapshot(hostname)
 		if len(pins) == 0 {
+			c.events.emit("tls_pin_failed", "TLS", "no_pins_registered", 0, "", 0, 0)
 			return nil, fmt.Errorf("mpesa: TLSPinningEnabled for %s but PinSPKI registered no pin; refusing to build an unpinned client (fail closed): register the SPKI SHA-256 before NewClient", hostname)
 		}
 		verify := SPKIVerifier(hostname, pins)
@@ -657,12 +995,18 @@ func NewClient(cfg Config) (*Client, error) {
 		}
 		switch concrete, _ := hc.Transport.(*http.Transport); {
 		case hc.Transport == nil:
-			// No transport injected: pin the SDK's OWN tuned transport so
-			// the pinned client inherits the same idle-connection budget
-			// (a clone of http.DefaultTransport would re-introduce the
-			// 2-per-host cap on the pinned client) while keeping the
-			// system Proxy/DialContext/RootCAs tuning.
-			hc.Transport = applyPinning(tunedTransport())
+			// No transport injected: pin the SDK's OWN checked, tuned
+			// transport so the pinned client inherits the same
+			// idle-connection budget (a clone of http.DefaultTransport would
+			// re-introduce the 2-per-host cap on the pinned client) while
+			// keeping the system Proxy/DialContext/RootCAs tuning. The
+			// checked tuned transport also refuses an insecure global
+			// default, so pinning cannot silently become a fail-open path.
+			tr, err := tunedTransport()
+			if err != nil {
+				return nil, err
+			}
+			hc.Transport = applyPinning(tr)
 		case concrete != nil:
 			// Exactly an *http.Transport: pin its clone, keeping every tuned
 			// field (Proxy, DialContext, MaxIdleConns, RootCAs...).
@@ -673,18 +1017,18 @@ func NewClient(cfg Config) (*Client, error) {
 			// discarding the caller's middleware or silently skipping the
 			// check — both are security failures, so refuse and point at
 			// SPKIVerifier, which lets callers pin their own transport.
+			c.events.emit("tls_pin_failed", "TLS", "custom_transport", 0, "", 0, 0)
 			return nil, fmt.Errorf("mpesa: TLSPinningEnabled cannot be enforced on a custom/wrapped RoundTripper (%T): set VerifyPeerCertificate via mpesa.SPKIVerifier(hostname, pins) on your own *http.Transport instead of letting the SDK silently skip pinning", hc.Transport)
 		}
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	return &Client{
-		cfg:     cfg,
-		baseURL: cfg.Environment.BaseURL(),
-		http:    hc,
-		limits:  cfg.resolvedLimits(),
-	}, nil
+	c.cfg = cfg
+	c.baseURL = cfg.Environment.BaseURL()
+	c.http = hc
+	c.limits = cfg.resolvedLimits()
+	return c, nil
 }
 
 // checkDaily records amount against service's daily ceiling and reports
@@ -699,7 +1043,68 @@ func (c *Client) checkDaily(service Service, amount int64) (string, error) {
 	if !c.cfg.TrackDaily {
 		return "", nil
 	}
-	return c.daily.consume(service, amount, c.limits, nairobiDay(c.cfg.Now()))
+	day, err := c.daily.consume(service, amount, c.limits, nairobiDay(c.cfg.Now()))
+	if err != nil {
+		// The ledger already identified the exact ceiling; emit only its KIND,
+		// never the amount or the cumulative total. A nil sink skips the
+		// errors.As entirely on the failure path.
+		kind := ""
+		if c.events.sink != nil {
+			var le *LimitError
+			if errors.As(err, &le) {
+				kind = le.Kind
+			}
+		}
+		c.events.emit("daily_limit_rejected", string(service), "rejected", 0, kind, 0, amount)
+	}
+	return day, err
+}
+
+// checkRequestLimits emits transaction_limit_rejected when a request's
+// client-side per-transaction ceiling refused it. The error is returned
+// unchanged — observability never alters the decision or the caller's error.
+func (c *Client) checkRequestLimits(service Service, amount int64, err error) error {
+	if err != nil && c.events.sink != nil {
+		var le *LimitError
+		if errors.As(err, &le) && le.Kind == "MaxPerTransaction" {
+			c.events.emit("transaction_limit_rejected", string(service), "rejected", 0, le.Kind, 0, amount)
+		}
+	}
+	return err
+}
+
+// ValidateCallbackURL is the Client-scoped form of the package's requireURL
+// gate (requests.go). It emits url_rejected on the exact condition the gate
+// already refuses — SSRF shapes, embedded credentials, bad schemes/ports —
+// without carrying the URL text into the event. Automatic request validation
+// still calls requireURL directly; this wrapper is the opt-in observable
+// entry point for callers constructing callback URLs themselves.
+func (c *Client) ValidateCallbackURL(field, value string) error {
+	err := requireURLPolicy(field, value, c.cfg.Environment == Production)
+	if err != nil && c.events.sink != nil {
+		c.events.emit("url_rejected", "", "rejected", 0, "", 0, 0)
+	}
+	return err
+}
+
+// enforceProductionHTTPS applies the Production HTTPS callback policy at the
+// dispatch path, not just in the opt-in public gate above. A blank value is
+// skipped: optional callback fields are validated (or omitted) by the
+// request's own Validate method, and there is nothing to check when absent.
+// It runs BEFORE any network use, so a rejected URL never reaches a resolver.
+func (c *Client) enforceProductionHTTPS(fields ...[2]string) error {
+	if c.cfg.Environment != Production {
+		return nil
+	}
+	for _, f := range fields {
+		if f[1] == "" {
+			continue
+		}
+		if err := requireURLPolicy(f[0], f[1], true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // rollbackDaily returns amount to the daily accumulator after a transport-
@@ -1001,18 +1406,27 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 	// 401-triggered refreshes (force=true) bypass the rate limit entirely —
 	// they are expected behavior when tokens are invalidated.
 	//
-	// lastRefreshAttempt is advanced ONLY by recordRefreshFailure, so the
-	// window is measured from the last attempt's FAILURE instant, not its
+	// The gate reads MONOTONIC time (time.Since of a time.Now() reading),
+	// never cfg.Now(): an NTP step backwards must not make an old failure
+	// look recent again and spuriously throttle callers. Token expiry below
+	// deliberately stays on the wall clock (cfg.Now).
+	//
+	// lastRefreshFailureMono is advanced ONLY by recordRefreshFailure, so the
+	// window is measured from the last FAILURE instant, not an attempt's
 	// start: a slow in-flight refresh no longer extends the gate past the
 	// 5s window (a caller checking while it hangs sees the previous failure
 	// timestamp, not the hung attempt's start). Forced failures still
 	// count through recordRefreshFailure, so a burst of consecutive forced
 	// failures gates the next non-forced refresh as before.
-	now := c.cfg.Now()
 	c.mu.Lock()
 	closed := c.closed
-	limited := !force && c.refreshFailures >= 3 && !c.lastRefreshAttempt.IsZero() && now.Sub(c.lastRefreshAttempt) < refreshRateLimit
-	failures, since := c.refreshFailures, now.Sub(c.lastRefreshAttempt)
+	failures := c.refreshFailures
+	var since time.Duration
+	limited := !force && failures >= 3 && !c.lastRefreshFailureMono.IsZero()
+	if limited {
+		since = time.Since(c.lastRefreshFailureMono)
+		limited = since < refreshRateLimit
+	}
 	c.mu.Unlock()
 	// A closed client must not reach the OAuth endpoint. This is a PRE-FLIGHT
 	// snapshot, not an atomic "last gate": the network leg below is
@@ -1024,6 +1438,7 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 		return "", ErrClientClosed
 	}
 	if limited {
+		c.events.emit("refresh_rate_limited", "OAuth", "limited", 0, "", 0, 0)
 		return "", fmt.Errorf("mpesa: refresh rate limited after %d consecutive failures (last attempt %v ago, need %v)",
 			failures, since.Round(time.Millisecond), refreshRateLimit)
 	}
@@ -1078,6 +1493,7 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 		// idle pool instead of being dropped (#13). The size cap and the
 		// error the caller sees are unchanged.
 		drainOversize(resp.Body)
+		c.events.emit("oversize_rejected", "OAuth", "rejected", resp.StatusCode, "", 0, 0)
 		err := &OversizeError{Path: oauthPath}
 		c.recordRefreshFailure()
 		return fail(err)
@@ -1114,7 +1530,7 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 		c.tokenExpiry = time.Time{}
 		return "", ErrClientClosed
 	}
-	now = c.cfg.Now()
+	now := c.cfg.Now() // wall clock: token expiry, NOT the rate-limit gate
 	c.setTokenLocked(tok.AccessToken)
 	c.tokenExpiry = now.Add(refreshCadence(tok.ExpiresIn))
 	c.gen++
@@ -1123,16 +1539,20 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 }
 
 // recordRefreshFailure counts a failed refresh attempt (drives the rate
-// limiter) under the lock. It also advances lastRefreshAttempt to the failure
-// instant, so consecutive forced (401-triggered) failures — which bypass the
-// gate check but still fail — keep the clock fresh; otherwise a following
-// non-forced refresh would escape the "3 failures within 5s" gate on a stale
-// timestamp. Denied (rate-limited) attempts return before any failure is
-// recorded, so they never extend the window.
+// limiter) under the lock. It also advances lastRefreshFailureMono to the
+// monotonic failure instant, so consecutive forced (401-triggered) failures —
+// which bypass the gate check but still fail — keep the clock fresh; otherwise
+// a following non-forced refresh would escape the "3 failures within 5s" gate
+// on a stale timestamp. Denied (rate-limited) attempts return before any
+// failure is recorded, so they never extend the window.
+//
+// This MUST be a time.Now() reading, not cfg.Now(): the latter is the
+// injectable wall clock used for token expiry, and a backward step of it
+// (NTP correction) would spuriously re-arm the gate.
 func (c *Client) recordRefreshFailure() {
 	c.mu.Lock()
 	c.refreshFailures++
-	c.lastRefreshAttempt = c.cfg.Now()
+	c.lastRefreshFailureMono = time.Now() // monotonic reading; never cfg.Now()
 	c.mu.Unlock()
 }
 
@@ -1159,6 +1579,11 @@ func (c *Client) forceRefresh(ctx context.Context) (string, error) {
 // lock in leadForcedRefreshAfterGen, so a peer commit that lands between our
 // 401 and the leadership claim cannot cause a redundant third OAuth fetch.
 func (c *Client) refreshAfterInvalidToken(ctx context.Context, myGen uint64) (string, error) {
+	// The 401.003.01 detection happened in post(). Emit at the decision to
+	// force-refresh; the GENERATION is the rejected token's generation, never
+	// a token value. The gateway error code is the fixed constant, not wire
+	// text, so a hostile gateway cannot inject data into the event.
+	c.events.emit("refresh_forced", "OAuth", "invalid_token", http.StatusUnauthorized, errCodeInvalidToken, myGen, 0)
 	return c.leadForcedRefreshAfterGen(ctx, myGen)
 }
 
@@ -1191,6 +1616,7 @@ func (c *Client) attempt(ctx context.Context, token, path string, payload any) (
 		// idle pool instead of being dropped (#13). The size cap and the
 		// error the caller sees are unchanged.
 		drainOversize(resp.Body)
+		c.events.emit("oversize_rejected", serviceForPath(path), "rejected", resp.StatusCode, "", 0, 0)
 		return 0, ct, nil, &OversizeError{Path: path}
 	}
 	return resp.StatusCode, ct, body, nil
@@ -1213,6 +1639,7 @@ func (c *Client) post(ctx context.Context, path string, payload any, out any) er
 	if status == http.StatusUnauthorized {
 		var probe errorEnvelope
 		if json.Unmarshal(body, &probe) == nil && probe.ErrorCode == errCodeInvalidToken && !c.cfg.DisableRetryOnUnauthorized {
+			c.events.emit("unauthorized_retry", serviceForPath(path), "retry", status, errCodeInvalidToken, gen, 0)
 			freshTok, ferr := c.refreshAfterInvalidToken(ctx, gen)
 			if ferr != nil {
 				return ferr
@@ -1233,6 +1660,10 @@ func (c *Client) post(ctx context.Context, path string, payload any, out any) er
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("mpesa: decode %s response: %w", path, err)
 	}
+	// Cap every decoded scalar at 4096 bytes before the value reaches a
+	// caller, a log line or an error. Python caps the same fields through
+	// coerce_str; Go previously returned them verbatim.
+	capWireStrings(out)
 	return nil
 }
 
@@ -1257,7 +1688,10 @@ func (c *Client) STKPush(ctx context.Context, r STKPushRequest) (*STKPushRespons
 	if r.PartyB == "" {
 		r.PartyB = r.BusinessShortCode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceSTK, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"CallBackURL", r.CallBackURL}); err != nil {
 		return nil, err
 	}
 	// Daily ceiling is checked LAST, immediately before dispatch: it must run
@@ -1273,11 +1707,11 @@ func (c *Client) STKPush(ctx context.Context, r STKPushRequest) (*STKPushRespons
 	if err != nil {
 		return nil, err
 	}
-	payload := struct {
-		STKPushRequest
-		Password  string `json:"Password"`
-		Timestamp string `json:"Timestamp"`
-	}{STKPushRequest: r, Password: password, Timestamp: timestamp}
+	payload := stkPushPayload{
+		STKPushRequest: r,
+		Password:       password,
+		Timestamp:      timestamp,
+	}
 
 	var out STKPushResponse
 	if err := c.post(ctx, stkPushPath, payload, &out); err != nil {
@@ -1330,6 +1764,30 @@ func (c *Client) STKQuery(ctx context.Context, r STKQueryRequest) (*STKQueryResp
 	return &out, nil
 }
 
+// stkPushPayload is the exact wire shape dispatched by STKPush: the
+// STKPushRequest fields plus the injected Password and Timestamp. It is a
+// NAMED type (rather than an inline anonymous struct) so it can carry the
+// redaction hooks below — Password is base64(shortcode+passkey+timestamp),
+// so rendering the payload in cleartext hands back Config.Passkey itself,
+// which authorizes every STK call until rotated. Without GoString/Format an
+// anonymous struct embeds STKPushRequest and promotes its own redacting
+// hooks, which render only the embedded fields and miss Password entirely;
+// every fmt verb on the value and the pointer must instead route through
+// redactCredentials(payload, "Password"), exactly like stkQueryPayload.
+type stkPushPayload struct {
+	STKPushRequest
+	Password  string `json:"Password"`
+	Timestamp string `json:"Timestamp"`
+}
+
+func (p stkPushPayload) GoString() string {
+	return redactCredentials(p, "Password")
+}
+
+func (p stkPushPayload) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, p.GoString())
+}
+
 // stkQueryPayload mirrors the documented STK Query wire shape; STKQueryRequest
 // cannot be embedded here because its BusinessShortCode participates in
 // password derivation alongside the injected fields.
@@ -1355,11 +1813,27 @@ func (p stkQueryPayload) Format(f fmt.State, verb rune) {
 	_, _ = fmt.Fprint(f, p.GoString())
 }
 
+// echoOriginatorID restores the effective async idempotency key into an ACK
+// when Daraja omits the field. The key is generated on a VALUE COPY of the
+// request (the caller's struct is never mutated), so without this echo a
+// timeout after dispatch leaves the caller with no key to persist: a retry
+// mints a NEW key and the gateway may pay twice. Caller-supplied keys are
+// echoed too -- always return the key that was actually sent. A non-empty
+// gateway echo is preserved as-is (it is the processor's own value).
+func echoOriginatorID(out *ConversationResponse, effective string) {
+	if effective == "" || out.OriginatorConversationID != "" {
+		return
+	}
+	out.OriginatorConversationID = effective
+}
+
 // B2CPayout pays a registered shortcode out to a customer MSISDN (async).
 // Injected defaults: OriginatorConversationID auto-generated (16 lowercase
 // hex chars, ≤20 per Daraja constraint, idempotency key for retries),
 // PartyA ← cfg.Shortcode when empty. SecurityCredential must come from
-// mpesa.SecurityCredential(). See docs/apis/b2c.md.
+// mpesa.SecurityCredential(). The ACK always carries the effective
+// OriginatorConversationID: persist it and reuse it on every retry.
+// See docs/apis/b2c.md.
 func (c *Client) B2CPayout(ctx context.Context, r B2CPayoutRequest) (*B2CResponse, error) {
 	if r.OriginatorConversationID == "" {
 		ocid, oerr := newOriginatorID()
@@ -1371,7 +1845,10 @@ func (c *Client) B2CPayout(ctx context.Context, r B2CPayoutRequest) (*B2CRespons
 	if r.PartyA == "" {
 		r.PartyA = c.cfg.Shortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceB2C, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceB2C, r.Amount)
@@ -1385,6 +1862,7 @@ func (c *Client) B2CPayout(ctx context.Context, r B2CPayoutRequest) (*B2CRespons
 		}
 		return nil, err
 	}
+	echoOriginatorID(&out, r.OriginatorConversationID)
 	return &out, nil
 }
 
@@ -1398,7 +1876,10 @@ func (c *Client) TransactionStatus(ctx context.Context, r TransactionStatusReque
 	if r.IdentifierType == "" {
 		r.IdentifierType = IdentifierOrgShortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceDefault, 0, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
 		return nil, err
 	}
 	var out ConversationResponse
@@ -1420,7 +1901,10 @@ func (c *Client) Reversal(ctx context.Context, r ReversalRequest) (*Conversation
 	if r.ReceiverIdentifierType == "" {
 		r.ReceiverIdentifierType = ReceiverIdentifierOrg
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceReversal, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceReversal, r.Amount)
@@ -1450,6 +1934,9 @@ func (c *Client) AccountBalance(ctx context.Context, r AccountBalanceRequest) (*
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
+		return nil, err
+	}
 	var out ConversationResponse
 	if err := c.post(ctx, accountBalancePath, r, &out); err != nil {
 		return nil, err
@@ -1467,6 +1954,9 @@ func (c *Client) C2BRegisterURL(ctx context.Context, r C2BRegisterRequest) (*C2B
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
+	if err := c.enforceProductionHTTPS([2]string{"ConfirmationURL", r.ConfirmationURL}, [2]string{"ValidationURL", r.ValidationURL}); err != nil {
+		return nil, err
+	}
 	var out C2BAckResponse
 	if err := c.post(ctx, c2bRegisterPath, r, &out); err != nil {
 		return nil, err
@@ -1480,7 +1970,7 @@ func (c *Client) C2BSimulate(ctx context.Context, r C2BSimulateRequest) (*C2BAck
 	if r.ShortCode == "" {
 		r.ShortCode = c.cfg.Shortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceC2B, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceC2B, r.Amount)
@@ -1500,7 +1990,7 @@ func (c *Client) C2BSimulate(ctx context.Context, r C2BSimulateRequest) (*C2BAck
 // GenerateQRCode creates a dynamic M-PESA QR image payload (fully
 // synchronous). See docs/apis/dynamic-qr.md.
 func (c *Client) GenerateQRCode(ctx context.Context, r QRCodeRequest) (*QRCodeResponse, error) {
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceQR, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceQR, r.Amount)
@@ -1543,7 +2033,10 @@ func (c *Client) B2BPayment(ctx context.Context, r B2BRequest) (*ConversationRes
 	if r.ReceiverIdentifierType == "" {
 		r.ReceiverIdentifierType = IdentifierOrgShortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceB2B, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceB2B, r.Amount)
@@ -1558,6 +2051,7 @@ func (c *Client) B2BPayment(ctx context.Context, r B2BRequest) (*ConversationRes
 		}
 		return nil, err
 	}
+	echoOriginatorID(&out, r.OriginatorConversationID)
 	return &out, nil
 }
 
@@ -1580,7 +2074,10 @@ func (c *Client) TaxRemittance(ctx context.Context, r TaxRemittanceRequest) (*Co
 	if r.ReceiverIdentifierType == "" {
 		r.ReceiverIdentifierType = IdentifierOrgShortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceTax, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceTax, r.Amount)
@@ -1594,6 +2091,7 @@ func (c *Client) TaxRemittance(ctx context.Context, r TaxRemittanceRequest) (*Co
 		}
 		return nil, err
 	}
+	echoOriginatorID(&out, r.OriginatorConversationID)
 	return &out, nil
 }
 
@@ -1606,7 +2104,10 @@ func (c *Client) BillRegister(ctx context.Context, r BillRegisterRequest) (*Bill
 	if r.ShortCode == "" {
 		r.ShortCode = c.cfg.Shortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceBill, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"CallBackURL", r.CallBackURL}); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceBill, r.Amount)
@@ -1649,7 +2150,10 @@ func (c *Client) BillUpdate(ctx context.Context, r BillUpdateRequest) (*BillAckR
 	if r.ShortCode == "" {
 		r.ShortCode = c.cfg.Shortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceBill, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"CallBackURL", r.CallBackURL}); err != nil {
 		return nil, err
 	}
 	var accrualDay string

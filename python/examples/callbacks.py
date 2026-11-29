@@ -32,14 +32,14 @@ STK_CALLBACK = """{"Body":{"stkCallback":{
   "ResultCode":0,"ResultDesc":"success",
   "CallbackMetadata":{"Item":[
     {"Name":"Amount","Value":100},
-    {"Name":"MpesaReceiptNumber","Value":"NLJ7RT61SV"}]}}}}"""
+    {"Name":"MpesaReceiptNumber","Value":"DEMO_RECEIPT_01"}]}}}}"""
 
 ASYNC_RESULT = """{"Result":{
   "ResultType":0,"ResultCode":0,"ResultDesc":"success",
   "OriginatorConversationID":"a1b2c3d4e5f6a7b8",
-  "ConversationID":"AG_20200101_00001abc","TransactionID":"NLJ7RT61SV",
+  "ConversationID":"AG_20200101_00001abc","TransactionID":"DEMO_RECEIPT_01",
   "ResultParameters":{"ResultParameter":[
-    {"Key":"TransactionReceipt","Value":"NLJ7RT61SV"}]}}}"""
+    {"Key":"TransactionReceipt","Value":"DEMO_RECEIPT_01"}]}}}"""
 
 #: The amount on YOUR stored order for this checkout_request_id (KES).
 #: In production this comes from your database, never from the callback.

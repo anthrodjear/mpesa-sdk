@@ -31,6 +31,7 @@ import requests
 
 from ._limits import MAX_BODY_BYTES as _MAX_BODY_BYTES
 from ._limits import read_capped
+from .config import emit_security_event as _emit_security_event
 from .exceptions import MpesaError, RefreshRateLimitedError
 from .responses import OAuthToken
 
@@ -45,7 +46,8 @@ _MAX_BODY_CHARS = _MAX_BODY_BYTES
 #: OAuth refresh rate-limit parity with the guard inside go/client.go
 #: ``refresh`` (``refreshRateLimit`` + ``refreshFailures``, re-stamped by
 #: ``recordRefreshFailure``): after this many consecutive failures, non-forced
-#: refreshes are throttled for ``_REFRESH_RATE_LIMIT_SECONDS``.
+#: refreshes are throttled for ``_REFRESH_RATE_LIMIT_SECONDS``. The window is
+#: measured on ``time.monotonic()``; an NTP wall-clock step must not throttle.
 _REFRESH_FAILURE_THRESHOLD = 3
 _REFRESH_RATE_LIMIT_SECONDS = 5.0
 #: Daraja hosts this manager is willing to mint tokens against. The
@@ -174,13 +176,18 @@ class TokenManager:
     def __init__(self, session: requests.Session, base_url: str,
                  consumer_key: str, consumer_secret: str,
                  now: Callable[[], datetime] | None = None,
-                 timeout: float = 30.0) -> None:
+                 timeout: float = 30.0,
+                 monotonic: Callable[[], float] | None = None) -> None:
         if ":" in consumer_key:
             raise ValueError("mpesa: consumer_key must not contain ':'")
         if not (consumer_key + consumer_secret).isascii():
             raise ValueError("mpesa: credentials must be ASCII")
         normalized = base_url.rstrip("/")
         if normalized not in _TRUSTED_BASE_URLS:
+            # The rejected URL is never copied into the event: it may carry
+            # a query string or a confused-deputy host.
+            _emit_security_event(
+                "url_rejected", service="oauth", outcome="rejected")
             raise ValueError(
                 f"mpesa: refusing untrusted OAuth base_url {base_url!r} "
                 "(want https://sandbox.safaricom.co.ke or "
@@ -213,10 +220,38 @@ class TokenManager:
         self._gen = 0
         self._failures = 0
         self._last_attempt: datetime | None = None
+        # MONOTONIC TWIN of ``_last_attempt``: the 3-in-5s gate reads THIS,
+        # never the wall clock. An NTP correction that moves the wall clock
+        # backwards must not make a healthy manager look like it is hammering
+        # the OAuth endpoint (a negative wall-clock delta is `< 5s`). Wall
+        # time still drives token EXPIRY and stays observable via
+        # ``_last_attempt`` for back-compat/introspection. The default
+        # resolves ``time.monotonic`` at CALL time so a test can patch it.
+        self._monotonic: Callable[[], float] = monotonic or (
+            lambda: time.monotonic())
+        self._last_attempt_mono: float | None = None
 
     def get_token(self) -> str:
         """Valid cached bearer, refreshing single-flight when stale."""
         return self.get_token_with_gen()[0]
+
+    def clear(self) -> None:
+        """Drop the cached bearer without changing refresh bookkeeping.
+
+        Go ``zeroTokenLocked``/``Close`` parity: once this returns the cache
+        holds no token and no expiry, so a subsequent :meth:`get_token`
+        MUST mint a fresh bearer rather than replaying a revoked one.
+        :meth:`mpesa.client.MpesaClient.close` calls this before closing its
+        session; the client's ``_closed`` flag then refuses every endpoint,
+        so no new token can be minted or cached through the public API.
+
+        The generation and failure counters are deliberately left alone:
+        clearing is not a refresh, so it must not invalidate a concurrent
+        401 generation guard or re-arm the rate-limit gate.
+        """
+        with self._lock:
+            self._token = None
+            self._expires_at = None
 
     def get_token_with_gen(self) -> "tuple[str, int]":
         """Return ``(token, gen)`` from ONE coherent snapshot.
@@ -328,6 +363,10 @@ class TokenManager:
         falls through and leads its OWN forced attempt (``force=True``
         skips the gate).
         """
+        # Telemetry state is captured under the lock but emitted AFTER it:
+        # a slow sink must never park another thread on this mutex.
+        emit_forced = False
+        gen_at_claim: int | None = None
         while True:
             with self._lock:
                 adopted = recheck()
@@ -361,8 +400,16 @@ class TokenManager:
                 self._refreshing = True
                 refresh_round = _RefreshRound(forced=forced)
                 self._round = refresh_round
+                emit_forced = forced
+                gen_at_claim = self._gen
             break
 
+        if emit_forced:
+            # A forced round is exactly the 401.003.01 recovery path; a peer
+            # token adopted in recheck() claims no round and emits nothing.
+            _emit_security_event(
+                "refresh_forced", service="oauth", outcome="forced",
+                generation=gen_at_claim)
         try:
             token = self._refresh(force=forced)
         except BaseException as exc:
@@ -425,7 +472,11 @@ class TokenManager:
         attempt start, but a long OAuth round-trip (timeout, DNS stall)
         means the stamp taken on entry can be seconds old by the time the
         exception arrives. Re-stamping in the ``except`` block keeps the
-        3-in-5s window honest against wall-clock drift.
+        3-in-5s window honest.
+
+        Only the RATE-LIMIT WINDOW is monotonic; token expiry below still
+        uses :attr:`_now` (the wall/injected clock). A backward wall-clock
+        jump therefore cannot manufacture a spurious throttle.
         """
         if not self._consumer_key or not self._consumer_secret:
             raise ValueError(_CREDENTIALS_MSG)
@@ -435,19 +486,40 @@ class TokenManager:
         # attempt and leaves the clock untouched. The gate check and the
         # stamp share one short critical section so the decision and the
         # stamp cannot be split by another thread.
+        #
+        # MONOTONIC GATE: ``now_gate`` comes from ``self._monotonic()``
+        # (``time.monotonic`` by default), NOT the wall clock. An NTP step
+        # backwards must not turn a healthy manager into a throttled one:
+        # the old wall-clock formula produced a NEGATIVE delta, which is
+        # always `< 5s` and refused a perfectly legitimate refresh. Token
+        # expiry below still uses the wall/injected clock -- only this
+        # rate-limit window is monotonic.
+        rate_limited_error: RefreshRateLimitedError | None = None
+        gen_at_gate: int | None = None
         with self._lock:
-            now_gate = self._now()
+            now_gate = self._monotonic()
             if not force:
                 if (self._failures >= _REFRESH_FAILURE_THRESHOLD
-                        and self._last_attempt is not None
-                        and (now_gate - self._last_attempt).total_seconds()
+                        and self._last_attempt_mono is not None
+                        and now_gate - self._last_attempt_mono
                         < _REFRESH_RATE_LIMIT_SECONDS):
-                    elapsed = (now_gate - self._last_attempt).total_seconds()
-                    raise RefreshRateLimitedError(
+                    elapsed = now_gate - self._last_attempt_mono
+                    gen_at_gate = self._gen
+                    rate_limited_error = RefreshRateLimitedError(
                         f"mpesa: refresh rate limited after {self._failures} "
                         f"consecutive failures (last attempt {elapsed:.3f}s "
                         f"ago, need {_REFRESH_RATE_LIMIT_SECONDS:.1f}s)")
-            self._last_attempt = now_gate
+            if rate_limited_error is None:
+                self._last_attempt_mono = now_gate
+                # Wall-clock mirror: preserved for token-expiry parity and
+                # for existing callers/tests that read ``_last_attempt``.
+                self._last_attempt = self._now()
+        if rate_limited_error is not None:
+            # Same gate, same exception; the emit happens OUTSIDE the lock.
+            _emit_security_event(
+                "refresh_rate_limited", service="oauth",
+                outcome="rate_limited", generation=gen_at_gate)
+            raise rate_limited_error
         try:
             auth = base64.b64encode(
                 f"{self._consumer_key}:{self._consumer_secret}".encode("latin-1"))
@@ -486,8 +558,15 @@ class TokenManager:
             # paths never leak it. The monotonic deadline above bounds the
             # TOTAL read: a trickling slowloris body under the byte cap still
             # raises TimeoutError before the budget expires.
-            body = read_capped(response, "oauth/v1/generate response",
-                               deadline=deadline)
+            try:
+                body = read_capped(response, "oauth/v1/generate response",
+                                   deadline=deadline)
+            except ValueError:
+                # read_capped's only ValueError is the byte-cap breach;
+                # TimeoutError is deliberately NOT reported as oversize.
+                _emit_security_event(
+                    "oversize_rejected", service="oauth", outcome="rejected")
+                raise
             if not 200 <= response.status_code <= 299:
                 content_type = response.headers.get("content-type", "")
                 raise MpesaError.from_response(
@@ -504,8 +583,11 @@ class TokenManager:
                 self._failures += 1
                 # Re-stamp on failure so the 3-in-5s gate measures from the
                 # moment the failed attempt LANDED, not from when it started.
-                # Mirrors Go recordRefreshFailure.
+                # Mirrors Go recordRefreshFailure. Both clocks are re-stamped:
+                # the monotonic one drives the gate, the wall one drives
+                # expiry and introspection.
                 self._last_attempt = self._now()
+                self._last_attempt_mono = self._monotonic()
             raise
         with self._lock:
             now = self._now()

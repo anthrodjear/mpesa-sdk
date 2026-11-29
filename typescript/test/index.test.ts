@@ -3,6 +3,7 @@
  * and the quick-start example compiles.
  */
 import { describe, it, expect } from "vitest";
+import { readFileSync } from "node:fs";
 
 // ── Runtime imports ─────────────────────────────────────────────────────
 import {
@@ -184,8 +185,11 @@ type _MpesaClientOptions       = MpesaClientOptions;
 type _TokenManagerOptions      = TokenManagerOptions;
 
 describe("barrel exports — VERSION", () => {
-  it('VERSION equals "0.9.0"', () => {
-    expect(VERSION).toBe("0.9.0");
+  it("VERSION matches package.json (coordinated bump parity)", () => {
+    const pkg = JSON.parse(
+      readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+    ) as { version: string };
+    expect(VERSION).toBe(pkg.version);
   });
 });
 

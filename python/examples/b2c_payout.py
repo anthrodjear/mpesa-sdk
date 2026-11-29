@@ -4,7 +4,8 @@ Run:
 
     export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=... \
            MPESA_INITIATOR_NAME=... MPESA_INITIATOR_PASSWORD=... \
-           MPESA_CERT_PATH=/path/to/mpesa_public_cert.cer
+           MPESA_CERT_PATH=/path/to/mpesa_public_cert.cer \
+           MPESA_TEST_MSISDN=<dummy sandbox recipient number>
     # optional: MPESA_ENVIRONMENT=sandbox|production
     python examples/b2c_payout.py
 """
@@ -54,7 +55,8 @@ def main() -> None:
             security_credential=cred,
             command_id=CommandID.BUSINESS_PAYMENT,
             amount=100,  # B2C minimum is 10 KES
-            party_b="254712345678",
+            # Recipient MSISDNs are PII -- supply a DUMMY sandbox number.
+            party_b=os.environ["MPESA_TEST_MSISDN"],
             remarks="payout",
             result_url="https://example.com/b2c/result",
             queue_time_out_url="https://example.com/b2c/timeout",

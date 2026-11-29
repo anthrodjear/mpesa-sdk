@@ -28,10 +28,15 @@
 //	    http.NotFound(w, r) // identical answer for wrong and unknown paths
 //	    return
 //	}
+//	cb, err := mpesa.ParseSTKCallback(rawBody)
+//	if err != nil || cb == nil {
+//	    http.NotFound(w, r) // malformed/oversize body: ACK or deny per your gateway policy
+//	    return
+//	}
 //	res, err := client.STKQuery(ctx, mpesa.STKQueryRequest{
-//	    CheckoutRequestID: checkoutRequestID,
+//	    CheckoutRequestID: cb.CheckoutRequestID,
 //	})
-//	if err == nil && res.Classify() == mpesa.ResultClassSuccess {
+//	if err == nil && res.Classify() == mpesa.ResultClassSuccess && cb.AmountMatches(storedOrderAmount) {
 //	    markPaid(orderID) // settled by query, never by the bare hit
 //	}
 
@@ -77,4 +82,18 @@ func CallbackTokenEqual(expected, provided string) bool {
 		return false
 	}
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
+}
+
+// VerifyCallbackToken is the Client-scoped form of CallbackTokenEqual: it
+// emits callback_token_mismatch when the URL capability on an inbound hit is
+// rejected. Neither the expected token nor the provided one is ever placed in
+// the event — they are bearer capabilities for the endpoint and would hand an
+// attacker a valid callback path if they reached a log or APM sink. The
+// constant-time comparison and the returned verdict are unchanged.
+func (c *Client) VerifyCallbackToken(expected, provided string) bool {
+	ok := CallbackTokenEqual(expected, provided)
+	if !ok {
+		c.events.emit("callback_token_mismatch", "Callback", "mismatch", 0, "", 0, 0)
+	}
+	return ok
 }

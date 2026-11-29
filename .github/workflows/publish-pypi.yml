@@ -3,52 +3,257 @@ name: Publish to PyPI
 # Trusted publishing: no PyPI API token is stored in this repository.
 # Register this workflow at pypi.org with owner=anthrodjear,
 # repository=mpesa-sdk, workflow=publish-pypi.yml, environment=pypi.
+# Only the `publish` job receives id-token: write; build steps never see OIDC.
 
 on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
+  # No workflow_dispatch: a manually dispatched release runs in the default
+  # branch's write-capable cache scope while checking out a caller-selected
+  # ref, which CodeQL correctly flags as a cache-poisoning path. Releases are
+  # tag-only; pushing vX.Y.Z is the explicit owner authorisation.
 
 permissions:
   contents: read
 
+# Serialize runs for the same version so a second run cannot race the first
+# into a duplicate (immutable) PyPI upload.
+concurrency:
+  group: pypi-publish-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  build:
+    name: Build and verify distributions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+    steps:
+      - name: Resolve and validate release version
+        id: validate
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+
+          case "$REF_NAME" in
+            v*) version="${REF_NAME#v}" ;;
+            *) echo "Only vX.Y.Z tag pushes trigger a publish" >&2; exit 1 ;;
+          esac
+
+          # Strict X.Y.Z only. Rejects v/0.9.0, v0.9, v1.0.0rc1, spaces, etc.
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '$version': expected X.Y.Z" >&2
+            exit 1
+          fi
+
+          tag="v${version}"
+          # The tag must exist in the remote before anything is built.
+          if ! remote_refs="$(git ls-remote --exit-code --refs \
+              "${SERVER_URL}/${REPOSITORY}.git" "refs/tags/${tag}")"; then
+            echo "Missing tag refs/tags/${tag}" >&2
+            exit 1
+          fi
+          if [ -z "$remote_refs" ] || \
+             [ "$(printf '%s\n' "$remote_refs" | awk 'NR == 1 { print $2 }')" != "refs/tags/${tag}" ]; then
+            echo "Tag refs/tags/${tag} could not be verified" >&2
+            exit 1
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the validated tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.validate.outputs.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Assert distribution version
+        shell: bash
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # `python/setup.py` is a shim: it delegates to `pyproject.toml`,
+          # whose PEP 639 `license` table cannot be parsed by setuptools < 77
+          # (proven locally: 65.5.0 raises "Invalid statement" at line 1).
+          # The runner's ambient setuptools may be older or absent, so install
+          # the exact pin `[build-system].requires` builds with, here too.
+          # Keep this pin in sync with `python/pyproject.toml`.
+          python -m pip install --upgrade pip --quiet
+          python -m pip install --quiet "setuptools==84.2.1"
+          actual="$(cd python && python setup.py --version)"
+          if [ "$actual" != "$VERSION" ]; then
+            echo "setup.py version '$actual' does not match release '$VERSION'" >&2
+            exit 1
+          fi
+
+      - name: Install pinned build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "build==1.6.1" "twine==7.0.0"
+
+      - name: Build sdist and wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd python
+          # Deterministic metadata timestamps: use the tagged commit's time
+          # so rebuilding the same ref yields byte-identical artifacts.
+          # Deriving it from the tag (not `date +%s`) is what makes a rerun
+          # rebuild the same wheel byte-for-byte, which the publish job's
+          # "skip only when PyPI artifacts are byte-identical" check relies on.
+          # `set -euo pipefail` plus an empty/unparseable value would silently
+          # fall back to wall clock, so fail the build instead.
+          # Measured: with this set, the wheel rebuilds byte-for-byte (every
+          # zip entry is stamped at the epoch). The sdist still carries the
+          # wall clock in its gzip header and in generated PKG-INFO/egg-info
+          # mtimes -- setuptools does not clamp those (upstream behaviour), so
+          # a sdist rebuilt from the same tag can differ in bytes even though
+          # its contents match. Do not "fix" that by post-processing here.
+          epoch="$(git log -1 --format=%ct)"
+          if [ -z "$epoch" ] || ! [[ "$epoch" =~ ^[0-9]+$ ]]; then
+            echo "Could not read a numeric commit timestamp for the release tag" >&2
+            exit 1
+          fi
+          export SOURCE_DATE_EPOCH="$epoch"
+          echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH (from $(git log -1 --format=%cI))"
+          python -m build
+
+      - name: Verify license, changelog and README ship in both artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          # LICENSE and CHANGES.md were listed in MANIFEST.in long before they
+          # existed anywhere under python/, so setuptools warned and shipped
+          # neither. Both are now mirrored into python/ and declared in
+          # pyproject.toml's `license-files`, which puts them in
+          # <package>.dist-info/licenses/ in the wheel and at the sdist root.
+          # README.md is checked in the sdist only: `readme = "README.md"`
+          # embeds it as the wheel METADATA's long description instead of
+          # shipping the file, which is the PEP 639-era behaviour.
+          # pyproject.toml cannot promise any of this -- only the archives can.
+          cd python
+          sdist="$(ls -1 dist/*.tar.gz)"
+          wheel="$(ls -1 dist/*.whl)"
+          for f in LICENSE CHANGES.md; do
+            tar -tzf "$sdist" | grep -q "/${f}$" \
+              || { echo "::error file=${f}::${f} is missing from ${sdist}"; exit 1; }
+            unzip -l "$wheel" | awk '{print $4}' | grep -q "/${f}$" \
+              || { echo "::error file=${f}::${f} is missing from ${wheel}"; exit 1; }
+          done
+          tar -tzf "$sdist" | grep -q "/README.md$" \
+            || { echo "::error file=README.md::README.md is missing from ${sdist}"; exit 1; }
+          unzip -p "$wheel" "*/METADATA" \
+            | grep -q "^Description-Content-Type: text/markdown$" \
+            || { echo "::error::the wheel METADATA carries no markdown long description"; exit 1; }
+          echo "LICENSE and CHANGES.md in ${sdist} and ${wheel}; README.md in ${sdist}; long description in the wheel METADATA"
+
+      - name: Validate distributions with twine
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m twine check python/dist/*
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-dist
+          path: python/dist/
+          if-no-files-found: error
+
   publish:
-    name: Build and publish mpesa-daraja-core
+    name: Publish to PyPI
+    needs: build
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       contents: read
       id-token: write
     steps:
-      - name: Check out the tagged revision
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Download verified distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          python-version: "3.11"
+          name: python-dist
+          path: python/dist
 
-      - name: Verify tag matches the distribution version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Skip upload only when PyPI artifacts are byte-identical
+        id: pypi_check
         shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          version="$(cd python && python setup.py --version)"
-          tag="${GITHUB_REF_NAME#v}"
-          if [ "$version" != "$tag" ]; then
-            echo "Tag $tag does not match setup.py version $version" >&2
+          set -euo pipefail
+          metadata="$(mktemp)"
+          status="$(curl -sS -o "$metadata" -w '%{http_code}' \
+            "https://pypi.org/pypi/mpesa-daraja-core/${VERSION}/json")"
+
+          if [ "$status" = "404" ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Version ${VERSION} is not on PyPI yet."
+            exit 0
+          fi
+          if [ "$status" != "200" ]; then
+            echo "PyPI metadata lookup returned HTTP ${status}" >&2
             exit 1
           fi
 
-      - name: Build sdist and wheel
-        shell: bash
-        run: |
-          python -m pip install --upgrade build
-          cd python
-          python -m build
+          python3 - "$metadata" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
+
+          metadata = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          remote = {
+              item["filename"]: item["digests"]["sha256"]
+              for item in metadata["urls"]
+          }
+          dist = pathlib.Path("python/dist")
+          local = {
+              path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in sorted(dist.iterdir())
+              if path.is_file()
+          }
+          if not local:
+              sys.exit("No distributions found in python/dist; refusing to skip.")
+
+          problems = []
+          for filename in sorted(local):
+              if filename not in remote:
+                  problems.append(f"{filename}: absent from this PyPI release")
+              elif remote[filename] != local[filename]:
+                  problems.append(
+                      f"{filename}: local sha256 {local[filename]} != PyPI sha256 {remote[filename]}"
+                  )
+          for filename in sorted(set(remote) - set(local)):
+              problems.append(f"{filename}: on PyPI but missing locally")
+
+          if problems:
+              sys.exit(
+                  "Artifacts differ from the immutable PyPI release; refusing to skip:\n  "
+                  + "\n  ".join(problems)
+              )
+          print("All distributions match PyPI byte-for-byte; skipping upload.")
+          PY
+
+          echo "exists=true" >> "$GITHUB_OUTPUT"
 
       - name: Publish with trusted publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
+        if: steps.pypi_check.outputs.exists != 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: python/dist/

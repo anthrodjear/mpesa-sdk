@@ -30,10 +30,12 @@ import dataclasses
 import enum
 import ipaddress
 import re
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 from typing import Any
 
+from ._redaction import safe_repr
 from .enums import CommandID, QRTrxCode, ResponseType, TransactionType
 from .helpers import normalize_phone
 from .limits import (
@@ -49,6 +51,26 @@ __all__ = ["STKPushRequest", "STKQueryRequest", "C2BRegisterRequest",
 # Case-insensitive scheme per RFC 3986 (scheme is case-insensitive):
 # "HTTP://…" is a valid http URL, not a shape rejection.
 _URL_RE = re.compile(r"https?://[^\s\x00-\x1f]+", re.IGNORECASE)
+
+
+def _strip_format_chars(text: str) -> str:
+    """Drop Unicode ``Cf`` (format) characters -- invisible, not whitespace.
+
+    ``str.strip()`` leaves U+200B/ZERO WIDTH SPACE, U+2060/WORD JOINER,
+    U+FEFF/BOM and U+00AD/SOFT HYPHEN in place, and ``\\s`` does not match
+    them either, so they sailed through the shape gate. A trailing one then
+    made ``ipaddress.ip_address`` fail, a numeric host fell back to the DNS
+    branch, and ``getaddrinfo`` resolved a BLOCKED literal. Callers reject any
+    URL where this helper changes the text (before the shape gate), and
+    :func:`_ip_literals` normalizes defensively for its direct callers too.
+    """
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
+#: DNS labels after IDNA encoding are LDH (letters, digits, hyphen) only;
+#: a leading/trailing hyphen is rejected separately by _is_valid_dns_name.
+_DNS_LABEL_RE = re.compile(r"[A-Za-z0-9-]+", re.ASCII)
+
 #: Absolute URL length ceiling, counted in UTF-8 BYTES (parity with Go's
 #: len([]byte) and TypeScript's Buffer.byteLength). A multi-megabyte URL
 #: must be refused BEFORE the regex/urlsplit work, and the error reports the
@@ -60,18 +82,26 @@ _MAX_URL_BYTES = 8192
 # Blocked host literals, spelled out range-by-range to stay in step with
 # go/requests.go requireURL and typescript/src/client.ts isBlockedIPv4 /
 # isBlockedIP. Enumerated deliberately instead of leaning on
-# ``ipaddress.is_private``: that predicate also covers CGNAT 100.64/10,
-# 198.18/15 and 240/4, which Go and TypeScript both ACCEPT -- reusing it
-# would close the gap by opening a reverse cross-language mismatch.
+# ``ipaddress.is_private``: the predicate bundles ranges (198.18/15) that
+# are still allowed in siblings, and an opaque predicate would make the
+# cross-language blocklist impossible to audit range by range.
+# Phase 6.4 widened the shared set with NAT64 (64:ff9b::/96 and
+# 64:ff9b:1::/48), legacy site-local (fec0::/10), CGNAT (100.64/10) and
+# the class-E/reserved block (240/4, including the broadcast address).
 # (network, reason) -- reason is descriptive, not wire-visible.
 _BLOCKED_NETWORKS: tuple[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, str], ...] = (
     (ipaddress.ip_network("0.0.0.0/8"), "reserved"),
-    (ipaddress.ip_network("127.0.0.0/8"), "loopback"),
     (ipaddress.ip_network("10.0.0.0/8"), "private"),
+    (ipaddress.ip_network("100.64.0.0/10"), "cgnat"),
+    (ipaddress.ip_network("127.0.0.0/8"), "loopback"),
+    (ipaddress.ip_network("169.254.0.0/16"), "link-local"),  # cloud metadata
     (ipaddress.ip_network("172.16.0.0/12"), "private"),
     (ipaddress.ip_network("192.168.0.0/16"), "private"),
-    (ipaddress.ip_network("169.254.0.0/16"), "link-local"),  # cloud metadata
     (ipaddress.ip_network("224.0.0.0/4"), "multicast"),
+    (ipaddress.ip_network("240.0.0.0/4"), "reserved"),
+    (ipaddress.ip_network("64:ff9b::/96"), "nat64"),
+    (ipaddress.ip_network("64:ff9b:1::/48"), "nat64"),
+    (ipaddress.ip_network("fec0::/10"), "site-local"),
     (ipaddress.ip_network("fe80::/10"), "link-local"),
     (ipaddress.ip_network("fc00::/7"), "unique-local"),
     (ipaddress.ip_network("ff00::/8"), "multicast"),
@@ -131,13 +161,16 @@ def _inet_aton_part(part: str) -> int:
     if part[:2] in ("0x", "0X"):
         digits = part[2:]
         if not digits or not _HEX_PART_RE.fullmatch(digits):
-            raise _BadNumericHost(f"malformed hex octet {part!r}")
+            # Never echo the octet: these internal messages used to be
+            # interpolated into the caller-facing error verbatim, and a
+            # hostile host is caller-supplied (Phase 6.4: host LENGTH only).
+            raise _BadNumericHost("malformed hex octet")
         return int(digits, 16)
     if part[0] == "0" and len(part) > 1:
         # inet_aton rule: a leading zero means octal, so "09" is INVALID
         # (C inet_aton rejects it) rather than decimal 9.
         if any(ch not in "01234567" for ch in part[1:]):
-            raise _BadNumericHost(f"malformed octal octet {part!r}")
+            raise _BadNumericHost("malformed octal octet")
         return int(part, 8)
     if part.isascii() and part.isdigit():
         return int(part)
@@ -166,8 +199,9 @@ def _normalize_numeric_host(host: str) -> ipaddress.IPv4Address:
         # whole host a name.
         values.append(_inet_aton_part(part))
     if not 1 <= len(values) <= 4:
-        raise _BadNumericHost(
-            f"expected 1-4 octets, got {len(values)}")
+        # Counts of octets describe the SHAPE, not the caller's value; the
+        # caller-facing error uses the host's character length instead.
+        raise _BadNumericHost("expected 1-4 octets")
     if any(value > 0xFF for value in values[:-1]):
         raise _BadNumericHost("leading octet above 255")
     low_bits = 32 - 8 * (len(values) - 1)  # last part: 32/24/16/8 bits
@@ -192,19 +226,21 @@ def _check_length(field_name: str, value: str, limit: int,
                   unit: str) -> None:
     """Reject *value* whose measured length exceeds *limit*.
 
-    ``unit`` selects both the measurement and the wording: ``"characters"``
-    counts Unicode code points (``len(value)``, for free text), while
-    ``"bytes"`` counts UTF-8 bytes (``len(value.encode("utf-8"))``, for
-    URLs -- cross-language parity with Go's ``len([]byte)`` and TypeScript's
-    ``Buffer.byteLength``). The error reports only the measured length and
-    the unit, never *value*: it may carry a signed callback token or other
-    caller-supplied data.
+    ``unit`` selects the MEASUREMENT: ``"characters"`` counts Unicode code
+    points (``len(value)``, for free text), while ``"bytes"`` counts UTF-8
+    bytes (``len(value.encode("utf-8"))``, for URLs -- cross-language parity
+    with Go's ``len([]byte)`` and TypeScript's ``Buffer.byteLength``).
+    Caller-facing wording uses ONE unit -- "characters" -- for every field
+    cap (Phase 6.4), even where the guard measures bytes; for ASCII inputs
+    the two counts coincide, and the stricter byte measurement is kept as
+    the actual gate. The error reports only the measured length, never
+    *value*: it may carry a signed callback token or other caller data.
     """
     measured = (len(value.encode("utf-8")) if unit == "bytes"
                 else len(value))
     if measured > limit:
         raise ValueError(
-            f"mpesa: {field_name} exceeds {limit} {unit} (got {measured})")
+            f"mpesa: {field_name} exceeds {limit} characters (got {measured})")
 
 
 def _printable(field_name: str, value: str, cap: int) -> None:
@@ -272,8 +308,12 @@ def _ip_literals(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Addres
     any verdict, because ``ipaddress`` rejects every short spelling and the
     old code then treated them as DNS names. A numeric-shaped host that
     cannot be normalized raises -- fail closed, never silently accepted.
+    Unicode ``Cf`` runes are removed first (:func:`_strip_format_chars`):
+    they are invisible to ``strip()``/``\\s`` but make ``ipaddress`` reject
+    an otherwise-blocked literal, which would otherwise fall through as a
+    DNS name.
     """
-    text = host.strip()
+    text = _strip_format_chars(host).strip()
     # Zone-id strip is IPv6-only (hosts containing ':'): an IPv4-looking
     # host such as "8.8.8.8%09" must NOT be silently normalized to
     # "8.8.8.8" -- the "%" form is not an IPv6 scoped literal.
@@ -316,21 +356,71 @@ def _non_routable_reason(host: str) -> str | None:
     return None
 
 
-def _url(field_name: str, value: str) -> None:
+def _is_valid_dns_name(host: str) -> bool:
+    """Fail-closed check for the DNS-name branch of :func:`_url`.
+
+    A host that is neither a valid IP literal nor a valid IDNA DNS name must
+    never reach a resolver. Previously anything ``ipaddress`` declined was
+    assumed to be a name -- so a decorated/invalid spelling of a blocked
+    literal (e.g. ``169.254.169.254`` with a trailing invisible ``Cf`` rune)
+    was accepted as "DNS" and handed to ``getaddrinfo``. IDNA-encode each
+    label, then require strict LDH shape; no value is echoed by the caller.
+    """
+    name = host.rstrip(".")
+    if not name or len(name) > 253:
+        return False
+    for label in name.split("."):
+        if not label:
+            return False
+        try:
+            ascii_label = label.encode("idna").decode("ascii")
+        except UnicodeError:  # malformed punycode / unmappable Unicode
+            return False
+        if (not ascii_label or len(ascii_label) > 63
+                or not _DNS_LABEL_RE.fullmatch(ascii_label)
+                or ascii_label.startswith("-") or ascii_label.endswith("-")):
+            return False
+    return True
+
+
+def _url(field_name: str, value: str, *, require_https: bool = False) -> None:
     """Absolute, publicly routable http(s) URL.
 
     Closes the SSRF gap where this validator accepted only a shape check:
     an embedded ``user:pass@`` authority, a bare ``localhost`` and any
-    loopback/private/link-local/multicast IP literal now fail -- including
-    the numeric-IP bypass (``2852039166``, ``0x7f000001``, ``017700000001``,
-    ``127.1``), which inet_aton normalization resolves to its dotted quad
-    before the blocklist runs. The shape gate runs first so a non-http(s)
-    scheme keeps its existing message; ``.port`` is touched inside the try
-    so a malformed port is reported as an invalid URL rather than exploding
-    at send time. Overlong values are rejected first, by length only, so
-    neither the regex nor the error message ever sees the raw URL.
+    loopback/private/link-local/multicast/other reserved IP literal now fail
+    -- including the numeric-IP bypass (``2852039166``, ``0x7f000001``,
+    ``017700000001``, ``127.1``), which inet_aton normalization resolves to
+    its dotted quad before the blocklist runs. The shape gate runs first so
+    a non-http(s) scheme keeps its existing message; ``.port`` is touched
+    inside the try so a malformed port is reported as an invalid URL rather
+    than exploding at send time. Overlong values are rejected first, by
+    length only, so neither the regex nor the error message ever sees the
+    raw URL.
+
+    ``require_https`` is the PRODUCTION callback policy: plain HTTP is
+    still accepted in sandbox (the historical default), but a client bound
+    to :attr:`~mpesa.enums.Environment.PRODUCTION` passes ``True`` through
+    every model's ``validate()``. This is a policy on CALLBACK fields only;
+    the platform base-URL allowlist is untouched.
+
+    Leading/trailing whitespace is refused explicitly (the regex already
+    rejects it, but the dedicated gate gives a precise diagnostic and pins
+    the contract for callers who used to rely on implicit trimming). Unicode
+    ``Cf`` format characters are refused BEFORE the shape gate: they are
+    neither stripped by ``strip()`` nor matched by ``\\s``, and a trailing one
+    made a blocked literal look like a DNS name. Finally, a host that is
+    neither an IP literal nor a valid IDNA DNS name fails closed here instead
+    of reaching a resolver.
     """
     _check_length(field_name, value, _MAX_URL_BYTES, "bytes")
+    if _strip_format_chars(value) != value:
+        # Value-free diagnostic: a callback URL can carry a signed token.
+        raise ValueError(f"mpesa: {field_name} must not contain Unicode "
+                         "format characters")
+    if value != value.strip():
+        raise ValueError(f"mpesa: {field_name} must not have leading or "
+                         "trailing whitespace")
     if not _URL_RE.fullmatch(value):
         raise ValueError(f"mpesa: {field_name} must be an absolute http(s) URL "
                          "without whitespace/control characters")
@@ -342,6 +432,10 @@ def _url(field_name: str, value: str) -> None:
     if parsed.scheme.lower() not in ("http", "https"):
         raise ValueError(f"mpesa: {field_name} must use the http or https "
                          f"scheme, got {parsed.scheme!r}")
+    if require_https and parsed.scheme.lower() != "https":
+        # Length-free and value-free: the scheme is already known to be
+        # http, so naming it is not a disclosure and gives an actionable fix.
+        raise ValueError(f"mpesa: {field_name} must use https in production")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(
             f"mpesa: {field_name} must not contain embedded credentials")
@@ -354,14 +448,49 @@ def _url(field_name: str, value: str) -> None:
         raise ValueError(f"mpesa: {field_name} must not point to localhost")
     try:
         reason = _non_routable_reason(host)
-    except ValueError as exc:  # numeric-shaped, unparseable: fail closed
+    except ValueError:  # numeric-shaped, unparseable: fail closed
+        # Phase 6.4: report the HOST LENGTH only, never its value. A numeric
+        # host is an attack payload or a misconfiguration, and either way
+        # echoing it into an exception ships it into the caller's logs.
+        # "characters" is the single caller-facing cap unit.
         raise ValueError(
-            f"mpesa: {field_name} host {host!r} is numeric but not a valid "
-            f"IP literal ({exc})") from None
+            f"mpesa: {field_name} host is numeric but not a valid IP literal "
+            f"(got {len(host)} characters)") from None
     if reason is not None:
         raise ValueError(
             f"mpesa: {field_name} must not point to an internal or private "
             f"IP address ({reason})")
+    # Fail closed on the DNS branch: every host must be EITHER an IP literal
+    # (judged above, and public here) OR a valid IDNA DNS name. A decorated
+    # or malformed host that ipaddress declined used to fall through to the
+    # resolver as a "name"; this closes that last path.
+    # A '%' suffix is a legacy spelling (IPv6 zone ids are stripped inside
+    # _ip_literals). Keep "8.8.8.8%09" accepted as a name, but judge the part
+    # BEFORE '%' too so a blocked literal cannot hide behind the same trick.
+    probe = host.split("%", 1)[0] if ":" not in host else host
+    probe_is_ip = False
+    if probe != host:
+        try:
+            probe_reason = _non_routable_reason(probe)
+        except ValueError:  # numeric-shaped, unparseable: fail closed
+            probe_reason = "invalid numeric host"
+        if probe_reason is not None:
+            raise ValueError(
+                f"mpesa: {field_name} must not point to an internal or private "
+                f"IP address ({probe_reason})")
+        try:
+            probe_is_ip = bool(_ip_literals(probe))
+        except ValueError:  # defensive: the blocklist call above judged it
+            probe_is_ip = False
+    try:
+        is_ip_literal = bool(_ip_literals(host))
+    except ValueError:  # already rejected above; defensive only
+        is_ip_literal = False
+    if not is_ip_literal:
+        # Only the legacy public-IP spelling may carry a '%' suffix; any
+        # other decorated host must be a valid IDNA name to reach a resolver.
+        if not probe_is_ip and not _is_valid_dns_name(host):
+            raise ValueError(f"mpesa: {field_name} must have a valid host")
 
 
 def _phone(field_name: str, raw: str) -> str:
@@ -491,8 +620,12 @@ def _safe(model: Any, *shown: str) -> str:
     Mirrors ``mpesa.requests_async._safe``: shows only the whitelisted
     fields and marks everything else REDACTED, so a repr never leaks
     callback URLs (which can embed signed tokens) into logs or tracebacks.
+    Each shown value is additionally scrubbed for PII-shaped tokens: a
+    whitelisted field can still carry a hostile MSISDN/receipt, and the
+    renderer is the last boundary before a log sink.
     """
-    body = ", ".join(f"{name}={getattr(model, name)!r}" for name in shown)
+    body = ", ".join(f"{name}={safe_repr(getattr(model, name))}"
+                     for name in shown)
     return f"<{type(model).__name__}({body}, credentials=REDACTED)>"
 
 
@@ -530,7 +663,8 @@ class STKPushRequest:
         return _safe(self, "business_short_code", "amount",
                      "account_reference")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         """Every documented constraint; TransactionType has NO default.
 
         ``limits`` is the per-merchant tier (``None`` keeps
@@ -556,7 +690,7 @@ class STKPushRequest:
         _check_transaction_limit("Amount", "stk", self.amount, limits)
         self.party_a = _phone("PartyA", self.party_a)
         self.phone_number = _phone("PhoneNumber", self.phone_number)
-        _url("CallBackURL", self.call_back_url)
+        _url("CallBackURL", self.call_back_url, require_https=require_https)
         if not self.account_reference.strip():
             raise ValueError("mpesa: AccountReference is required")
         self.account_reference = _free_text(
@@ -596,7 +730,12 @@ class STKQueryRequest:
     checkout_request_id: str = ""
     _validated: bool = _sentinel()
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def __repr__(self) -> str:
+        # CheckoutRequestID can carry a hostile identifier -- never show it.
+        return _safe(self, "business_short_code")
+
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         # No amount to bound: the parameter exists so the client can call
         # validate(limits=...) uniformly across every model (see the
         # PARITY CONTRACT in requests_async.py).
@@ -634,7 +773,8 @@ class C2BRegisterRequest:
     def __repr__(self) -> str:
         return _safe(self, "short_code")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         # URL registration carries no amount; ``limits`` is accepted for a
         # uniform client-side call only (see requests_async PARITY CONTRACT).
         rt = _enum_value(self.response_type)
@@ -642,8 +782,10 @@ class C2BRegisterRequest:
             raise ValueError(
                 f"mpesa: ResponseType {rt!r} must be Completed or Cancelled")
         self.short_code = _shortcode("ShortCode", self.short_code)
-        _url("ConfirmationURL", self.confirmation_url)
-        _url("ValidationURL", self.validation_url)
+        _url("ConfirmationURL", self.confirmation_url,
+             require_https=require_https)
+        _url("ValidationURL", self.validation_url,
+             require_https=require_https)
         self._validated = True
 
     def to_payload(self) -> dict[str, Any]:
@@ -675,7 +817,13 @@ class C2BSimulateRequest:
     bill_ref_number: str = ""
     _validated: bool = _sentinel()
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def __repr__(self) -> str:
+        # Msisdn is caller PII and BillRefNumber may carry a receipt-like
+        # token: the whitelist shows neither.
+        return _safe(self, "short_code", "amount")
+
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         cmd = _enum_value(self.command_id)
         allowed = (TransactionType.CUSTOMER_PAY_BILL_ONLINE.value,
                    TransactionType.CUSTOMER_BUY_GOODS_ONLINE.value)
@@ -725,7 +873,12 @@ class QRCodeRequest:
     size: str = ""
     _validated: bool = _sentinel()
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def __repr__(self) -> str:
+        # MerchantName/RefNo are free text and can echo payer identifiers.
+        return _safe(self, "amount")
+
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         _require("MerchantName", self.merchant_name)
         _require("RefNo", self.ref_no)
         _amount_int("QR Amount", self.amount)
@@ -836,7 +989,8 @@ class BillRegisterRequest:
         # BillRefNumber is a join key and stays visible.
         return _safe(self, "short_code", "bill_ref_number", "amount")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         self.short_code = _shortcode("ShortCode", self.short_code)
         self.bill_ref_number = _bill_ref_number("BillRefNumber", self.bill_ref_number)
         _require("BillName", self.bill_name)
@@ -847,7 +1001,7 @@ class BillRegisterRequest:
         # Shape only (printable, length-capped): a strict YYYY-MM-DD
         # parse is deliberately NOT here -- see docs follow-up.
         _printable("ExpiryDate", self.expiry_date, 10)
-        _url("CallBackURL", self.call_back_url)
+        _url("CallBackURL", self.call_back_url, require_https=require_https)
         self.payer_number = _payer_number_if_set("PayerNumber", self.payer_number)
         self.payer_name = _optional_free_text("PayerName", self.payer_name, 64)
         self._validated = True
@@ -881,7 +1035,8 @@ class BillQueryRequest:
     def __repr__(self) -> str:
         return _safe(self, "short_code", "bill_ref_number")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         # No amount (a query reports one, it never sends one): ``limits``
         # is accepted only for the uniform client-side call.
         self.short_code = _shortcode("ShortCode", self.short_code)
@@ -928,7 +1083,8 @@ class BillUpdateRequest:
     def __repr__(self) -> str:
         return _safe(self, "short_code", "bill_ref_number", "amount")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         self.short_code = _shortcode("ShortCode", self.short_code)
         self.bill_ref_number = _bill_ref_number("BillRefNumber", self.bill_ref_number)
         if self.amount:
@@ -944,7 +1100,7 @@ class BillUpdateRequest:
         self.expiry_date = _optional_free_text(
             "ExpiryDate", self.expiry_date, 10)
         if (self.call_back_url or "").strip():
-            _url("CallBackURL", self.call_back_url)
+            _url("CallBackURL", self.call_back_url, require_https=require_https)
         else:
             self.call_back_url = ""
         self.payer_number = _payer_number_if_set("PayerNumber", self.payer_number)
@@ -979,7 +1135,8 @@ class BillDeleteRequest:
     def __repr__(self) -> str:
         return _safe(self, "short_code", "bill_ref_number")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         self.short_code = _shortcode("ShortCode", self.short_code)
         self.bill_ref_number = _bill_ref_number("BillRefNumber", self.bill_ref_number)
         self._validated = True

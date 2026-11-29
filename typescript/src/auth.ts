@@ -34,6 +34,7 @@
 import { MpesaDecodeError, MpesaError, decodeJsonObject } from "./errors.js";
 import { ConfigError, TRUSTED_BASE_URLS, normalizeBaseUrl } from "./config.js";
 import { readBodyBounded, bodyTooLargeError } from "./_bounded-read.js";
+import { emitSecurityEvent } from "./types.js";
 import type { OAuthToken } from "./types.js";
 
 /**
@@ -69,6 +70,18 @@ const REFRESH_FAILURE_THRESHOLD = 3;
 const REFRESH_RATE_LIMIT_MS = 5_000;
 
 /**
+ * A bearer token paired with the generation it was minted under. The pair
+ * is captured inside the mint's critical section (immediately after
+ * `_generation++`) and carried through the whole refresh chain, so every
+ * waiter receives a coherent snapshot even if another forced refresh
+ * commits before that waiter resumes from its `await`.
+ *
+ * Go/Python capture the generation together with the token at the same
+ * point; TypeScript must NOT re-read `_generation` after an `await`.
+ */
+type TokenSnapshot = [token: string, generation: number];
+
+/**
  * Bounded response-body reader lives in `./_bounded-read.js` (shared with
  * client.ts — single implementation, tree-shake friendly).
  */
@@ -86,13 +99,27 @@ const REFRESH_RATE_LIMIT_MS = 5_000;
  * now carries the meaning the client's cold-start refund decision needs.
  */
 export class NotDispatchedError extends Error {
-  constructor(message: string) {
-    super(message);
+  constructor(message: string, options?: { cause?: unknown }) {
+    // `{ cause }` is forwarded to `Error`, preserving the underlying
+    // transport error on `err.cause` while `message` stays stable.
+    // `undefined` options and an absent `cause` key are both fine.
+    super(message, options);
     this.name = "NotDispatchedError";
     // Restore the prototype chain when downlevelled to ES5 targets so
     // `err instanceof NotDispatchedError` stays reliable.
     Object.setPrototypeOf(this, NotDispatchedError.prototype);
   }
+}
+
+/**
+ * Type guard for {@link NotDispatchedError}. The transport-failure marker
+ * used by `MpesaClient`'s daily-quota refund classification. Returns
+ * `true` ONLY for a `NotDispatchedError` instance — a plain `Error`
+ * carrying the same message, or any typed `MpesaError`, is NOT
+ * not-dispatched.
+ */
+export function isNotDispatchedError(err: unknown): boolean {
+  return err instanceof NotDispatchedError;
 }
 
 // ─── Refresh cadence ──────────────────────────────────────────────────────────
@@ -218,8 +245,8 @@ export class TokenManager {
   private _expiresAt: number = 0;
   /** Generation counter — bumped on every successful refresh. */
   private _generation: number = 0;
-  /** In-flight refresh promise for single-flight dedup. */
-  private _refreshPromise: Promise<string> | null = null;
+  /** In-flight refresh promise for single-flight dedup. Carries the coherent (token, gen) pair. */
+  private _refreshPromise: Promise<TokenSnapshot> | null = null;
   /** Consecutive refresh failures; reset on success (Go `refreshFailures` parity). */
   private _failures: number = 0;
   /** Wall-clock ms of last non-forced refresh attempt (Go `lastRefreshAttempt` parity; 0 = never). */
@@ -247,6 +274,11 @@ export class TokenManager {
 
     const normalizedBaseUrl = normalizeBaseUrl(opts.baseUrl);
     if (!TRUSTED_BASE_URLS.has(normalizedBaseUrl)) {
+      // The rejected URL is NEVER copied into the event: it may carry a
+      // query string, a callback capability token or a confused-deputy host.
+      emitSecurityEvent("url_rejected", {
+        service: "oauth", outcome: "rejected",
+      });
       throw new ConfigError(
         `mpesa: refusing untrusted base_url ${JSON.stringify(normalizedBaseUrl)} ` +
         `(want https://sandbox.safaricom.co.ke or https://api.safaricom.co.ke)`,
@@ -291,6 +323,9 @@ export class TokenManager {
    * returned with NO state mutation and NO await. Stale callers funnel
    * into {@link TokenManager._doRefresh}, where a shared in-flight Promise
    * keeps concurrent refetches at exactly one (single-flight, no lock).
+   * Both paths return the pair captured at mint time — never a generation
+   * re-read after the await (that would pair a stale token with a newer
+   * generation and turn the next 401 into a needless re-mint cascade).
    *
    * @example
    * ```ts
@@ -300,13 +335,18 @@ export class TokenManager {
    * ```
    */
   async getTokenWithGen(): Promise<[string, number]> {
-    // Fast path: fresh token — no mutation needed
-    if (this._token !== null && this._now() < this._expiresAt) {
-      return [this._token, this._generation];
+    // Fast path: fresh token — no mutation needed. token + generation are
+    // read with no await between them, so they are one coherent snapshot.
+    const [cached, gen] = this._cachedSnapshot();
+    if (cached !== null && this._now() < this._expiresAt) {
+      return [cached, gen];
     }
-    // Stale: single-flight refresh
-    const token = await this._doRefresh();
-    return [token, this._generation];
+    // Stale: the refresh chain resolves the (token, generation) pair that
+    // was captured atomically at mint time. Do NOT `await` here and then
+    // re-read `this._generation`: a forced refresh can commit in that
+    // window, and the mismatched pair makes 401 recovery force yet
+    // another mint (the cascade this guard exists to prevent).
+    return this._doRefresh();
   }
 
   /**
@@ -334,14 +374,20 @@ export class TokenManager {
     if (this._generation === myGen) {
       // Our token was current — force refresh (bypasses rate limit, Go force=true parity)
       this._token = null;
-      return this._doRefresh(true);
+      const [token] = await this._doRefresh(true);
+      return token;
     }
-    // Peer already refreshed — adopt if still fresh
-    if (this._token !== null && this._now() < this._expiresAt) {
-      return this._token;
+    // Peer already refreshed — adopt its cached snapshot only while that
+    // snapshot is still wall-clock fresh. Reading token + generation
+    // together (no await) keeps the adopted bearer coherent with the
+    // generation that minted it.
+    const [peerToken] = this._cachedSnapshot();
+    if (peerToken !== null && this._now() < this._expiresAt) {
+      return peerToken;
     }
     // Peer token expired too — force refresh (bypasses rate limit)
-    return this._doRefresh(true);
+    const [fresh] = await this._doRefresh(true);
+    return fresh;
   }
 
   /**
@@ -382,7 +428,43 @@ export class TokenManager {
     return { generation: this._generation, cached: this._token !== null };
   }
 
+  /**
+   * Drop the cached bearer WITHOUT touching refresh bookkeeping.
+   *
+   * Sets `_token` to `null` and resets `_expiresAt` to `0`, so a
+   * subsequent {@link getToken}/{@link getTokenWithGen} MUST mint a fresh
+   * bearer rather than replaying a cached (possibly revoked) one. The
+   * generation counter `_generation` and the rate-limit failure counters
+   * (`_failures`, `_lastAttemptMs`) are deliberately left UNTOUCHED:
+   * clearing is not a refresh, so it neither invalidates a concurrent
+   * 401-generation guard nor re-arms the refresh rate-limit gate.
+   *
+   * Called by `MpesaClient.close()` ONLY for a PRIVATELY-OWNED manager;
+   * the process-wide shared manager is never cleared.
+   *
+   * **Concurrency residual:** an in-flight `_doRefresh` promise is NOT
+   * cancelled. If a refresh is already in progress when `clear()` runs,
+   * its `_fetchToken` critical section may still COMMIT — re-caching a
+   * token and bumping `_generation` — after this returns. Clearing does
+   * not race-guard against that; a closed `MpesaClient` simply dispatches
+   * nothing further (its `_closed` flag refuses every endpoint, so no
+   * re-cached token can be USED through the closed client).
+   */
+  clear(): void {
+    this._token = null;
+    this._expiresAt = 0;
+  }
+
   // ── Private ───────────────────────────────────────────────────────────────
+
+  /**
+   * Cached `[token, generation]` read as ONE synchronous snapshot. There is
+   * no `await` between the two reads, so a concurrent mint cannot split
+   * them (JS runs this to completion before any other continuation).
+   */
+  private _cachedSnapshot(): [string | null, number] {
+    return [this._token, this._generation];
+  }
 
   /**
    * Single-flight refresh. Concurrent stale callers share the same
@@ -400,15 +482,19 @@ export class TokenManager {
    * own attempt (bypassing the rate-limit gate) — so a forced refresh
    * never inherits a rate-limited non-forced 429.
    *
+   * The resolved value is the (token, generation) pair captured at mint
+   * time — including on the adopt path, where the forced caller receives
+   * the in-flight refresh's own coherent pair, not a later re-read.
+   *
    * @param force - When true, bypasses the refresh rate limit (401-triggered
    *   refreshes, Go `force=true` parity).
    */
-  private _doRefresh(force = false): Promise<string> {
+  private _doRefresh(force = false): Promise<TokenSnapshot> {
     const inFlight = this._refreshPromise;
     if (inFlight !== null) {
       if (!force) return inFlight;
       return inFlight.then(
-        (token) => token,
+        (snapshot) => snapshot,
         () => this._doRefresh(true),
       );
     }
@@ -433,7 +519,7 @@ export class TokenManager {
    * 401-triggered refreshes (`force=true`) bypass the guard entirely
    * but still advance its clock.
    */
-  private async _refresh(force = false): Promise<string> {
+  private async _refresh(force = false): Promise<TokenSnapshot> {
     const now = this._now();
     // Rate limit: only apply to non-forced refreshes after consecutive failures.
     if (!force) {
@@ -443,6 +529,12 @@ export class TokenManager {
         now - this._lastAttemptMs < REFRESH_RATE_LIMIT_MS
       ) {
         const agoMs = now - this._lastAttemptMs;
+        emitSecurityEvent("refresh_rate_limited", {
+          service: "oauth",
+          outcome: "rate_limited",
+          statusCode: 429,
+          generation: this._generation,
+        });
         // Typed (MpesaError, HTTP 429) instead of a bare Error so callers
         // catching the SDK taxonomy see rate limiting like any other
         // failure mode. renderMessage prepends the canonical "mpesa: ".
@@ -450,6 +542,16 @@ export class TokenManager {
           `refresh rate limited after ${this._failures} consecutive failures ` +
           `(last attempt ${agoMs}ms ago, need ${REFRESH_RATE_LIMIT_MS}ms)`);
       }
+    } else {
+      // A forced round is exactly the 401.003.01 recovery path. It is emitted
+      // only when THIS caller claims the round: `_doRefresh(true)` adopts an
+      // in-flight peer's mint instead of calling `_refresh(true)`, and an
+      // adopted token emits nothing (matches Python's refresh_forced rule).
+      emitSecurityEvent("refresh_forced", {
+        service: "oauth",
+        outcome: "forced",
+        generation: this._generation,
+      });
     }
     // The clock advances on EVERY attempt — forced (401-triggered)
     // refreshes bypass the guard above but must still move the window,
@@ -460,9 +562,9 @@ export class TokenManager {
     this._lastAttemptMs = now;
 
     try {
-      const token = await this._fetchToken();
+      const snapshot = await this._fetchToken();
       this._failures = 0;
-      return token;
+      return snapshot;
     } catch (err) {
       this._failures++;
       // Re-stamp the window at the FAILURE instant (Go
@@ -480,8 +582,12 @@ export class TokenManager {
    * Raw OAuth fetch + parse. Split from {@link TokenManager._refresh} so the
    * rate-limit guard stays verbatim-portable from Go while the network logic
    * is untouched.
+   *
+   * Returns the `[token, generation]` pair captured immediately after
+   * `this._generation++` — the same critical section that commits the
+   * token, its expiry and the generation, with no `await` in between.
    */
-  private async _fetchToken(): Promise<string> {
+  private async _fetchToken(): Promise<TokenSnapshot> {
     const url = `${this._baseUrl}${OAUTH_PATH}`;
     const auth = Buffer.from(
       `${this._consumerKey}:${this._consumerSecret}`,
@@ -507,10 +613,14 @@ export class TokenManager {
           signal: controller.signal,
         });
       } catch (err) {
+        // A `NotDispatchedError` from the (possibly injected) transport is
+        // rethrown AS-IS; any other transport rejection is wrapped in a
+        // typed `NotDispatchedError` with `{ cause }`, so the client can
+        // refund by `instanceof` instead of matching a message prefix.
+        // `message` text stays `mpesa: oauth request: <cause>`.
+        if (err instanceof NotDispatchedError) throw err;
         const msg = err instanceof Error ? err.message : String(err);
-        // Typed, so the client can refund a cold-start reservation by
-        // `instanceof` instead of matching this message across files.
-        throw new NotDispatchedError(`mpesa: oauth request: ${msg}`);
+        throw new NotDispatchedError(`mpesa: oauth request: ${msg}`, { cause: err });
       }
 
       // First guard: honest Content-Length over the cap → cancel without
@@ -520,6 +630,9 @@ export class TokenManager {
         const claimed = parseInt(contentLength, 10);
         if (Number.isFinite(claimed) && claimed > MAX_BODY_BYTES) {
           resp.body?.cancel();
+          emitSecurityEvent("oversize_rejected", {
+            service: "oauth", outcome: "rejected", statusCode: 413,
+          });
           throw bodyTooLargeError(OAUTH_PATH, MAX_BODY_BYTES, claimed);
         }
       }
@@ -529,7 +642,26 @@ export class TokenManager {
       // Second guard: bounded stream read — aborts once the accumulated chunk
       // total passes the cap even when Content-Length is absent or dishonest.
       // Abort-aware: a mid-body stall rejects with the typed timeout error.
-      const text = await readBodyBounded(resp.body, OAUTH_PATH, MAX_BODY_BYTES, controller.signal);
+      // TYPED failures (413 oversize / 408 abort-timeout `MpesaError`) pass
+      // through unchanged; a raw stream/transport rejection on the OAuth
+      // leg is wrapped in `NotDispatchedError` with `{ cause }`.
+      let text: string;
+      try {
+        text = await readBodyBounded(resp.body, OAUTH_PATH, MAX_BODY_BYTES, controller.signal);
+      } catch (err) {
+        if (err instanceof MpesaError) {
+          // The bounded reader reports a body over the cap as HTTP 413.
+          if (err.statusCode === 413) {
+            emitSecurityEvent("oversize_rejected", {
+              service: "oauth", outcome: "rejected", statusCode: 413,
+            });
+          }
+          throw err;
+        }
+        if (err instanceof NotDispatchedError) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new NotDispatchedError(`mpesa: oauth request: ${msg}`, { cause: err });
+      }
 
       if (resp.status < 200 || resp.status > 299) {
         throw MpesaError.fromResponse(resp.status, text, contentType);
@@ -561,8 +693,12 @@ export class TokenManager {
       this._token = accessToken;
       this._expiresAt = now + refreshCadence(expiresInSec);
       this._generation++;
-
-      return this._token;
+      // CAPTURE POINT: token + generation are committed together here, with
+      // no await in the critical section. Return the pair from this mint so
+      // every waiter gets the generation that actually issued its token,
+      // even when a forced refresh commits before the waiter resumes from
+      // its await (Go/Python capture the two together at the same point).
+      return [this._token, this._generation];
     } finally {
       clearTimeout(timer);
     }

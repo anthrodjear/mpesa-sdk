@@ -120,7 +120,11 @@ type ErrorLogger interface {
 
 // parseError converts a non-2xx response into the typed surface. Envelope
 // fields are sanitized (control runes stripped, byte-capped) so hostile or
-// corrupted gateway output can never inject newlines/escapes into logs.
+// corrupted gateway output can never inject newlines/escapes into logs, then
+// scrubbed for MSISDNs and receipt-like tokens so a gateway echo cannot write
+// customer PII into an error a caller logs. ErrorCode and StatusCode are
+// deliberately NOT scrubbed: the 401 retry probe keys on the exact wire code
+// and callers branch on the status, so both must survive byte-for-byte.
 //
 // Two distinct failure modes are handled separately:
 //
@@ -137,9 +141,9 @@ func parseError(status int, contentType string, body []byte, logger ErrorLogger)
 	notJSON := json.Unmarshal(body, &env) != nil
 	e := &MpesaError{
 		StatusCode:   status,
-		RequestID:    sanitizeWireString(string(env.RequestID), maxWireFieldBytes),
+		RequestID:    scrubPII(sanitizeWireString(string(env.RequestID), maxWireFieldBytes)),
 		ErrorCode:    sanitizeWireString(string(env.ErrorCode), maxWireFieldBytes),
-		ErrorMessage: sanitizeWireString(string(env.ErrorMessage), maxWireFieldBytes),
+		ErrorMessage: scrubPII(sanitizeWireString(string(env.ErrorMessage), maxWireFieldBytes)),
 	}
 	if notJSON || (env.ErrorCode == "" && env.ErrorMessage == "" && env.RequestID == "") {
 		e.ErrorMessage = "unexpected error response from gateway"
