@@ -746,7 +746,11 @@ jobs:
           EXPECTED='["go","python","typescript","security"]'
           READY=0
           DETAIL="no check runs were read"
-          for attempt in 1 2 3; do
+          # A push to main and its CI run start together: on the first poll
+          # there may be NO check runs for the merge SHA yet. Wait up to
+          # ~7 minutes (the `security` job takes ~4) instead of failing this
+          # one-shot and never retrying. The job timeout is 10 minutes.
+          for attempt in $(seq 1 14); do
             if PAGES=$(api_read "repos/$GH_REPO/commits/$PUSH_SHA/check-runs?per_page=100" --paginate 2>/dev/null); then
               if VERDICT=$(printf '%s\n' "$PAGES" | jq -s -c --argjson want "$EXPECTED" '
                   (map(.check_runs // []) | add // []) as $runs
@@ -769,8 +773,8 @@ jobs:
                 fi
               fi
             fi
-            if [ "$attempt" -lt 3 ]; then
-              sleep 10
+            if [ "$attempt" -lt 14 ]; then
+              sleep 30
             fi
           done
 
