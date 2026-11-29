@@ -862,7 +862,7 @@ export class MpesaClient {
    *
    * @throws {ConfigError} When `MPESA_ENVIRONMENT` is set to an unrecognised
    *   value and `env` is not provided.
-   * @throws {Error} When required environment variables are missing or invalid.
+   * @throws {ConfigError} When a required MPESA_* variable is missing or MPESA_ENVIRONMENT is invalid.
    *
    * @example
    * ```ts
@@ -871,10 +871,22 @@ export class MpesaClient {
    * ```
    */
   static fromEnv(env?: "sandbox" | "prod"): MpesaClient {
-    const key = process.env.MPESA_CONSUMER_KEY ?? "";
-    const secret = process.env.MPESA_CONSUMER_SECRET ?? "";
-    const shortcode = process.env.MPESA_SHORTCODE ?? "";
-    const passkey = process.env.MPESA_PASSKEY ?? "";
+    const names = [
+      "MPESA_CONSUMER_KEY",
+      "MPESA_CONSUMER_SECRET",
+      "MPESA_SHORTCODE",
+      "MPESA_PASSKEY",
+    ] as const;
+    const values = names.map((name) => process.env[name] ?? "");
+    const missing = names.filter((_, index) => values[index] === "");
+    if (missing.length > 0) {
+      throw new ConfigError(
+        `mpesa: missing required env var(s): ${missing.join(", ")}`,
+      );
+    }
+    const [key, secret, shortcode, passkey] = values as [
+      string, string, string, string,
+    ];
 
     let environment: Environment;
     if (env === "prod") {

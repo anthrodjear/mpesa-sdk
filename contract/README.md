@@ -2,7 +2,7 @@
 
 The shared wire contract for the M-Pesa Daraja SDK, in one place.
 
-The repository README promises "identical wire behaviour, identical test
+The repository README promises "one wire contract, shared test
 vectors" across Go, Python and TypeScript. This directory is where that
 promise is ENFORCED: every file below is read by all three test suites
 (`go/contract_test.go`, `python/tests/test_contract.py`,
@@ -115,11 +115,11 @@ engines:
 |---|---|---|---|
 | `success` | `ResultClassSuccess` (a `ResultClass`, itself a `string` type) | `ResultClass.SUCCESS.value` | `ResultClass.SUCCESS` |
 | `failure` | `ResultClassFailure` | `ResultClass.FAILURE.value` | `ResultClass.FAILURE` |
-| `indeterminate` | `ResultClassIndeterminate` | `ResultClass.INDETERMINATE.value` | `ResultClass.INCONCLUSIVE` |
+| `indeterminate` | `ResultClassIndeterminate` | `ResultClass.INDETERMINATE.value` | `ResultClass.INDETERMINATE` |
 
-TypeScript's MEMBER name is `INCONCLUSIVE` but its VALUE is
-`"indeterminate"`, matching Go and Python: the three engines serialise the
-same wire string even though the TypeScript spelling differs.
+TypeScript's canonical MEMBER name is `INDETERMINATE`, with `INCONCLUSIVE`
+kept as a deprecated alias; its VALUE is `"indeterminate"`, matching Go and
+Python: the three engines serialise the same wire string.
 
 ## Comparing metadata
 

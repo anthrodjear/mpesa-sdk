@@ -319,6 +319,22 @@ describe("MpesaClient.fromEnv", () => {
     const client = MpesaClient.fromEnv("prod");
     expect(client.toString()).toContain("production");
   });
+
+  it("names every missing MPESA_* variable", () => {
+    vi.stubEnv("MPESA_CONSUMER_KEY", "key");
+    vi.stubEnv("MPESA_CONSUMER_SECRET", "");
+    vi.stubEnv("MPESA_SHORTCODE", "");
+    vi.stubEnv("MPESA_PASSKEY", "");
+    delete process.env.MPESA_ENVIRONMENT;
+
+    expect(() => MpesaClient.fromEnv()).toThrow(
+      /MPESA_CONSUMER_SECRET/,
+    );
+    expect(() => MpesaClient.fromEnv()).toThrow(
+      /MPESA_SHORTCODE/,
+    );
+    expect(() => MpesaClient.fromEnv()).toThrow(/MPESA_PASSKEY/);
+  });
 });
 
 // ---------------------------------------------------------------------------

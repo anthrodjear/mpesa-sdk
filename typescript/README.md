@@ -17,26 +17,18 @@ npm install @mpesa-sdk/core
 ## Quick start
 
 ```ts
-import { Config, MpesaClient, TransactionType } from "@mpesa-sdk/core";
+import { MpesaClient, TransactionType } from "@mpesa-sdk/core";
 
-const client = new MpesaClient({
-  config: new Config({
-    consumerKey:    process.env.MPESA_CONSUMER_KEY!,
-    consumerSecret: process.env.MPESA_CONSUMER_SECRET!,
-    shortcode:      process.env.MPESA_SHORTCODE!,
-    passkey:        process.env.MPESA_PASSKEY!,
-    // environment: Environment.PRODUCTION, // sandbox is the default
-  }),
-});
+const client = MpesaClient.fromEnv(); // MPESA_* vars; sandbox by default
 
 const resp = await client.stkPush({
-  transactionType: TransactionType.PayBillOnline, // wire: "CustomerPayBillOnline"
+  transactionType: TransactionType.PayBillOnline, // wire "CustomerPayBillOnline"
   amount: 100,
   partyA: "254712345678",
   phoneNumber: "254712345678",
   callBackURL: "https://example.com/stk/callback",
-  accountReference: "Order42", // max 12 chars
-  transactionDesc: "test",     // max 13 chars
+  accountReference: "Order42",
+  transactionDesc: "test",
 });
 console.log(resp.ResponseCode, resp.CheckoutRequestID, resp.CustomerMessage);
 ```
@@ -47,6 +39,45 @@ the `CheckoutRequestID` you stored when you fired the push, and require
 `callback.amountMatches(order.amount)` as well (STK Query does not echo an
 amount). `amount()` is display-grade; `amountMatches()` fails closed on
 missing, duplicated-key, non-positive, fractional, whitespace-padded, above-10^12 and mismatched amounts.
+
+## Receiving callbacks
+
+`tokenOnFile`, `repo`, `client`, `settle` and `markPendingReconcile` are application code; `newCallbackToken()` generates the token and `callbackTokenEqual()` compares it in constant time.
+
+A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. Malformed bodies are ACKed 200 rather than returning 5xx. Framework-level body limits (Flask MAX_CONTENT_LENGTH, express.raw() default) can still return 413 before the handler — configure them to match your policy.
+
+```ts
+import express from "express";
+import { callbackTokenEqual, newCallbackToken, parseSTKCallback, ResultClass } from "@mpesa-sdk/core";
+
+// token = newCallbackToken(); embed it in the registered CallBackURL path.
+app.post("/mpesa/callback/:token", express.raw({ type: "application/json" }), async (req, res) => {
+  // 404 for every bad path — wrong and unknown tokens get the identical answer.
+  if (!callbackTokenEqual(tokenOnFile, req.params.token)) return res.status(404).end();
+  let result: ReturnType<typeof parseSTKCallback>;
+  try {
+    result = parseSTKCallback(req.body);
+  } catch {
+    return res.status(200).end(); // malformed: always ACK
+  }
+  const order = repo.byCheckout(result.CheckoutRequestID);
+  if (!order) return res.status(200).end();
+  let paid = false;
+  if (result.classify() === ResultClass.SUCCESS) {
+    const q = await client.stkQuery({ checkoutRequestID: result.CheckoutRequestID });
+    if (q.ResultCode === "0" && result.amountMatches(order.amount)) {
+      settle(order);
+      paid = true;
+    }
+  }
+  if (!paid) markPendingReconcile(order);
+  return res.status(200).end();
+});
+```
+
+> **One hardened core, three languages.** Go, Python and TypeScript share one executable wire contract, pinned by a fixture corpus across all three engines. TypeScript has no runtime dependencies (native `fetch` + `node:crypto`).
+
+> **Money is whole KES.** Amounts are integers, never floats; inbound callback amounts are validated against a canonical grammar with no rounding or fractional KES. A callback amount is advisory until checked against your stored order.
 
 ## Endpoints
 
@@ -62,7 +93,6 @@ redacted logging, and configurable transaction limits.
 
 Per-endpoint wire contracts, security model and the cross-engine contract
 tables: [the repository docs](https://github.com/anthrodjear/mpesa-sdk/blob/main/README.md).
-Each new session also carries `MpesaClient.fromEnv()` for env-var wiring.
 
 ## License
 

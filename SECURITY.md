@@ -2,13 +2,13 @@
 
 ## Supported Versions
 
-All three SDK engines are currently released as `0.8.1`. Security fixes are applied to the **latest release only** — older patch lines do not receive backports.
+All three SDK engines are currently released as `0.9.0`. Security fixes are applied to the **latest release only** — older patch lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|
-| Go         | `go/`        | 0.8.1   | :white_check_mark: latest only     |
-| Python     | `python/`    | 0.8.1   | :white_check_mark: latest only     |
-| TypeScript | `typescript/`| 0.8.1   | :white_check_mark: latest only     |
+| Go         | `go/`        | 0.9.0   | :white_check_mark: latest only     |
+| Python     | `python/`    | 0.9.0   | :white_check_mark: latest only     |
+| TypeScript | `typescript/`| 0.9.0   | :white_check_mark: latest only     |
 
 ## Reporting a Vulnerability
 
@@ -126,13 +126,13 @@ Brief guidance when integrating this SDK:
 > capability counts in the table below are reproduced from the
 > [historical v0.5.1 Capslock report](docs/security-audit.md). They were
 > measured against `go/` at `v0.5.1` and have **not** been re-measured for
-> `0.8.1`. In particular, the **B2B Express Checkout, Tax Remittance and
+> `0.9.0`. In particular, the **B2B Express Checkout, Tax Remittance and
 > Bill Manager** code paths that shipped in `0.7.0` are **not included** in
 > these numbers. Treat the table as a historical baseline only — it is not a
 > statement about the current release's capability footprint, and no new
 > audit result is asserted here.
 
-The 0.8.0 capability run and CodeQL triage in [docs/security-audit-0.8.0.md](docs/security-audit-0.8.0.md) cover the fixes shipped in 0.8.1; [docs/security-audit.md](docs/security-audit.md) is the historical v0.5.1 measurement, preserved for the record.
+The 0.8.0 capability run and CodeQL triage in [docs/security-audit-0.8.0.md](docs/security-audit-0.8.0.md) cover the fixes shipped in 0.9.0; [docs/security-audit.md](docs/security-audit.md) is the historical v0.5.1 measurement, preserved for the record.
 
 **Summary (v0.5.1 report):** All capabilities are expected and justified for a payment SDK. No capabilities indicate vulnerabilities or over-privilege.
 
