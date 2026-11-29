@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import math
 import os
 import threading
@@ -49,6 +50,7 @@ from requests.adapters import DEFAULT_POOLSIZE, HTTPAdapter
 from ._limits import MAX_BODY_BYTES as _MAX_RESPONSE_BYTES  # noqa: F401
 from ._limits import read_capped
 from .auth import TokenManager, _mark_not_dispatched, _not_dispatched
+from .coercion import safe_json_int
 from .config import Config
 from .enums import CommandID, Environment
 from .exceptions import MpesaError
@@ -86,6 +88,7 @@ from .responses import (
     QRCodeResponse,
     STKPushResponse,
     STKQueryResponse,
+    _reject_json_constant,
 )
 
 __all__ = ["MpesaClient"]
@@ -109,6 +112,32 @@ BILL_DELETE_PATH = "/mpesa/billmanager/v1/delete"
 _ERR_INVALID_TOKEN = "401.003.01"  # nosec B105  # M-Pesa error code, not a token
 
 _ModelT = TypeVar("_ModelT")
+
+
+def _ack_body_with_originator(body: bytes, originator: str) -> Any:
+    """Return a decodable ACK body carrying the EFFECTIVE request key.
+
+    Daraja may accept a request and omit ``OriginatorConversationID`` from
+    the instant ACK. The key was generated on a ``dataclasses.replace`` copy
+    of the request, so without restoring it the caller has nothing to
+    persist and a timeout retry mints a NEW key for money that may already
+    have moved. Python's response decoder rejects missing wire keys, so the
+    key is restored into the body BEFORE decoding: response shapes and the
+    wire payload sent to Daraja stay exactly as they were. A gateway value
+    that is already present is never overwritten.
+    """
+    if not originator:
+        return body
+    try:
+        raw = (body.decode("utf-8", errors="replace")
+               if isinstance(body, (bytes, bytearray)) else body)
+        data = json.loads(raw, parse_int=safe_json_int,
+                          parse_constant=_reject_json_constant)
+    except (TypeError, ValueError, RecursionError):
+        return body  # let the model decoder report the malformed body
+    if isinstance(data, dict) and not data.get("OriginatorConversationID"):
+        return {**data, "OriginatorConversationID": originator}
+    return body
 
 
 def _utc_now() -> datetime:
@@ -567,7 +596,7 @@ class MpesaClient:
         return response.status_code, content_type, body
 
     def _post_model(self, path: str, payload: dict[str, Any],
-                    model: type[_ModelT]) -> _ModelT:
+                    model: type[_ModelT], *, originator: str = "") -> _ModelT:
         """Authenticated POST -> parsed sync-response model, consuming the
         ``(status_code, content_type, body)`` tuple from :meth:`_send`,
         with the documented retry-once on 401.003.01 (see
@@ -593,6 +622,10 @@ class MpesaClient:
         tagged by :func:`mpesa.auth._mark_not_dispatched` are refunded, by
         the endpoint-level ``except`` branch calling
         :meth:`_rollback_daily`.
+
+        ``originator`` is the effective async idempotency key actually sent
+        on the request. Pass it only for endpoints whose ACK model has that
+        field so an omitted gateway echo still comes back to the caller.
         """
         token, gen = self._tokens.get_token_with_gen()
         status_code, content_type, body = self._send(
@@ -605,7 +638,7 @@ class MpesaClient:
                     fresh, "POST", path, payload, None)
         if not 200 <= status_code <= 299:
             raise MpesaError.from_response(status_code, body, content_type)
-        return model.from_json(body)
+        return model.from_json(_ack_body_with_originator(body, originator))
 
     # ---- endpoints --------------------------------------------------------
 
@@ -671,6 +704,8 @@ class MpesaClient:
     def b2c_payout(self, req: B2CPayoutRequest) -> B2CResponse:
         """Async payout (docs/apis/b2c.md); OriginatorConversationID <-
         new_originator_id() and PartyA <- cfg.shortcode when empty.
+        The ACK always carries the effective OriginatorConversationID:
+        persist it and reuse it on every retry.
 
         Example::
 
@@ -684,7 +719,8 @@ class MpesaClient:
         req.validate(self._limits)
         accrual_day = self._accrue_daily("b2c", req.amount)
         try:
-            return self._post_model(B2C_PATH, req.to_payload(), B2CResponse)
+            return self._post_model(B2C_PATH, req.to_payload(), B2CResponse,
+                                    originator=req.originator_conversation_id)
         except requests.exceptions.RequestException as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("b2c", req.amount, accrual_day)
@@ -819,7 +855,8 @@ class MpesaClient:
     def b2b_payment(self, req: B2BRequest) -> ConversationResponse:
         """B2B Express Checkout business payment (docs/apis/b2b.md);
         OriginatorConversationID <- new_originator_id() and both
-        identifier types <- "4" when unset.
+        identifier types <- "4" when unset. The ACK always carries the
+        effective key: persist it and reuse it on every retry.
 
         Daily quota accrues against the dedicated ``"b2b"`` bucket
         (see :meth:`_accrue_daily`), consumed-on-attempt with
@@ -840,7 +877,8 @@ class MpesaClient:
         accrual_day = self._accrue_daily("b2b", req.amount)
         try:
             return self._post_model(B2B_PAYMENT_PATH, req.to_payload(),
-                                    ConversationResponse)
+                                    ConversationResponse,
+                                    originator=req.originator_conversation_id)
         except requests.exceptions.RequestException as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("b2b", req.amount, accrual_day)
@@ -849,7 +887,8 @@ class MpesaClient:
     def tax_remittance(self, req: TaxRemittanceRequest) -> ConversationResponse:
         """Tax remittance to the KRA (docs/apis/tax-remittance.md);
         OriginatorConversationID <- new_originator_id() and both identifier
-        types <- "4" when unset.
+        types <- "4" when unset. The ACK always carries the effective key:
+        persist it and reuse it on every retry.
 
         CommandID is NOT defaulted: ``TaxRemittanceRequest.validate``
         rejects anything but ``TAX_REMITTANCE``, so silently rewriting the
@@ -876,7 +915,8 @@ class MpesaClient:
         accrual_day = self._accrue_daily("tax", req.amount)
         try:
             return self._post_model(TAX_REMITTANCE_PATH, req.to_payload(),
-                                    ConversationResponse)
+                                    ConversationResponse,
+                                    originator=req.originator_conversation_id)
         except requests.exceptions.RequestException as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("tax", req.amount, accrual_day)

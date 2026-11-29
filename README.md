@@ -374,6 +374,9 @@ ack = client.b2c_payout(B2CPayoutRequest(
     result_url="https://example.com/payments/result",
 ))
 # ack is the queue ticket only — the verdict lands on result_url.
+# Persist ack.originator_conversation_id with the pending payout NOW and
+# pass it back as originator_conversation_id on EVERY retry: a timeout can
+# mean Daraja already dispatched the money even though the reply was lost.
 ```
 
 Same flow in Go:
@@ -391,7 +394,19 @@ ack, err := client.B2CPayout(ctx, mpesa.B2CPayoutRequest{
 	QueueTimeOutURL: "https://example.com/payments/timeout",
 	ResultURL:       "https://example.com/payments/result",
 }) // PartyA ← cfg.Shortcode; OriginatorConversationID auto-generated when empty
+// Persist ack.OriginatorConversationID and reuse it on every retry: the ACK
+// now echoes the EFFECTIVE key even when Daraja omits it from the reply.
 ```
+
+> ⚠️ **Idempotency key — persist the ACK key on every async money call.** The
+> instant ACK now always carries the effective `OriginatorConversationID`,
+> whether you supplied it or the SDK generated it (B2C, B2B Express Checkout and
+> Tax Remittance). Historically the SDK's auto-generated key was minted on an
+> internal copy and **not returned**, so a timeout with no reply left the caller
+> with no key to persist: the retry minted a NEW key and could pay twice. Store
+> `ack.OriginatorConversationID` (Go/TS) / `ack.originator_conversation_id`
+> (Python) alongside the pending operation and send that same value on every
+> retry, including after a lost ACK. A non-empty gateway echo is preserved.
 
 ### C2B: register URLs, then simulate a payment
 

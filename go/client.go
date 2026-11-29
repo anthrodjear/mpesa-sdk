@@ -1621,11 +1621,27 @@ func (p stkQueryPayload) Format(f fmt.State, verb rune) {
 	_, _ = fmt.Fprint(f, p.GoString())
 }
 
+// echoOriginatorID restores the effective async idempotency key into an ACK
+// when Daraja omits the field. The key is generated on a VALUE COPY of the
+// request (the caller's struct is never mutated), so without this echo a
+// timeout after dispatch leaves the caller with no key to persist: a retry
+// mints a NEW key and the gateway may pay twice. Caller-supplied keys are
+// echoed too -- always return the key that was actually sent. A non-empty
+// gateway echo is preserved as-is (it is the processor's own value).
+func echoOriginatorID(out *ConversationResponse, effective string) {
+	if effective == "" || out.OriginatorConversationID != "" {
+		return
+	}
+	out.OriginatorConversationID = effective
+}
+
 // B2CPayout pays a registered shortcode out to a customer MSISDN (async).
 // Injected defaults: OriginatorConversationID auto-generated (16 lowercase
 // hex chars, ≤20 per Daraja constraint, idempotency key for retries),
 // PartyA ← cfg.Shortcode when empty. SecurityCredential must come from
-// mpesa.SecurityCredential(). See docs/apis/b2c.md.
+// mpesa.SecurityCredential(). The ACK always carries the effective
+// OriginatorConversationID: persist it and reuse it on every retry.
+// See docs/apis/b2c.md.
 func (c *Client) B2CPayout(ctx context.Context, r B2CPayoutRequest) (*B2CResponse, error) {
 	if r.OriginatorConversationID == "" {
 		ocid, oerr := newOriginatorID()
@@ -1651,6 +1667,7 @@ func (c *Client) B2CPayout(ctx context.Context, r B2CPayoutRequest) (*B2CRespons
 		}
 		return nil, err
 	}
+	echoOriginatorID(&out, r.OriginatorConversationID)
 	return &out, nil
 }
 
@@ -1824,6 +1841,7 @@ func (c *Client) B2BPayment(ctx context.Context, r B2BRequest) (*ConversationRes
 		}
 		return nil, err
 	}
+	echoOriginatorID(&out, r.OriginatorConversationID)
 	return &out, nil
 }
 
@@ -1860,6 +1878,7 @@ func (c *Client) TaxRemittance(ctx context.Context, r TaxRemittanceRequest) (*Co
 		}
 		return nil, err
 	}
+	echoOriginatorID(&out, r.OriginatorConversationID)
 	return &out, nil
 }
 

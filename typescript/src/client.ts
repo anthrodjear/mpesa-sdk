@@ -169,6 +169,25 @@ function isOAuthTransportFailure(err: unknown): boolean {
   return err instanceof NotDispatchedError;
 }
 
+/**
+ * Restore the effective async idempotency key into an ACK that omitted it.
+ *
+ * The key is minted on an internal value copy of the request, so a timeout
+ * after Daraja dispatched the money used to leave the caller with no key to
+ * persist; a retry then minted a NEW key and could pay twice. Return the key
+ * actually sent (SDK-minted OR caller-supplied) on every ACK. A non-empty
+ * gateway echo is authoritative and is never overwritten.
+ */
+function ackWithOriginator(
+  ack: ConversationResponse,
+  effective: string | undefined,
+): ConversationResponse {
+  if (effective && !ack.OriginatorConversationID) {
+    return { ...ack, OriginatorConversationID: effective };
+  }
+  return ack;
+}
+
 // ─── B2C command whitelist ────────────────────────────────────────────────────
 
 /** Commands accepted by the B2C endpoint (docs/apis/b2c.md). */
@@ -1430,7 +1449,8 @@ export class MpesaClient {
    * Pay a registered shortcode out to a customer MSISDN (async).
    * Injected defaults: `originatorConversationID` ← auto-generated
    * (16 lowercase hex chars, ≤20 per Daraja constraint), `partyA` ←
-   * config shortcode when empty.
+   * config shortcode when empty. The ACK always carries the effective
+   * OriginatorConversationID: persist it and reuse it on every retry.
    *
    * SecurityCredential must come from {@link securityCredential}.
    *
@@ -1509,7 +1529,11 @@ export class MpesaClient {
     return this._post(
       B2C_PATH,
       payload,
-      (body) => decodeJsonObject<ConversationResponse>(body, B2C_PATH),
+      (body) =>
+        ackWithOriginator(
+          decodeJsonObject<ConversationResponse>(body, B2C_PATH),
+          r.originatorConversationID,
+        ),
       { onTransportError: rollbackDaily },
     );
   }
@@ -1518,7 +1542,8 @@ export class MpesaClient {
    * Pay another business (B2B Express Checkout) — async. Injected
    * defaults: `originatorConversationID` ← auto-generated (16 lowercase
    * hex chars, ≤20 per Daraja constraint), `senderIdentifierType` /
-   * `receiverIdentifierType` ← `"4"` (organization shortcode).
+   * `receiverIdentifierType` ← `"4"` (organization shortcode). The ACK
+   * always carries the effective key: persist it and reuse it on retry.
    *
    * Wire-key trap: the initiator field is `Initiator` here, NOT B2C's
    * `InitiatorName` (docs/apis/b2b.md).
@@ -1603,7 +1628,11 @@ export class MpesaClient {
     return this._post(
       B2B_PATH,
       payload,
-      (body) => decodeJsonObject<ConversationResponse>(body, B2B_PATH),
+      (body) =>
+        ackWithOriginator(
+          decodeJsonObject<ConversationResponse>(body, B2B_PATH),
+          r.originatorConversationID,
+        ),
       { onTransportError: rollbackDaily },
     );
   }
@@ -1611,7 +1640,9 @@ export class MpesaClient {
   /**
    * Remit tax (KRA and other obligations) to a revenue authority
    * shortcode — async. The B2B core plus `TaxPeriod` / `TaxObligation` /
-   * `TaxPayerPIN`, with `CommandID` pinned to `TaxRemittance`.
+   * `TaxPayerPIN`, with `CommandID` pinned to `TaxRemittance`. The ACK
+   * always carries the effective OriginatorConversationID: persist it and
+   * reuse it on every retry.
    *
    * @throws {Error} On validation failure (before any network I/O).
    *
@@ -1699,7 +1730,11 @@ export class MpesaClient {
     return this._post(
       TAX_REMITTANCE_PATH,
       payload,
-      (body) => decodeJsonObject<ConversationResponse>(body, TAX_REMITTANCE_PATH),
+      (body) =>
+        ackWithOriginator(
+          decodeJsonObject<ConversationResponse>(body, TAX_REMITTANCE_PATH),
+          r.originatorConversationID,
+        ),
       { onTransportError: rollbackDaily },
     );
   }
