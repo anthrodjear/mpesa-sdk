@@ -2,7 +2,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python)](https://pypi.org/project/mpesa-daraja-core/)
 
-Python SDK for the Safaricom M-Pesa Daraja API. Zero-config first call: four environment variables and one client.
+Python SDK for the Safaricom M-Pesa Daraja API. Zero-config first call: two environment variables and one client.
 
 ## Install
 
@@ -29,7 +29,7 @@ resp = client.stk_push(STKPushRequest(
 print(resp.response_code, resp.checkout_request_id)
 ```
 
-`from_env()` reads `MPESA_CONSUMER_KEY`, `MPESA_CONSUMER_SECRET`, `MPESA_SHORTCODE` and `MPESA_PASSKEY`. A missing variable raises `ValueError` naming it. `MPESA_ENVIRONMENT` accepts `sandbox` (default), `production` or `prod`; `MpesaClient.from_env("prod")` overrides the variable.
+`from_env()` requires only `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET`; a missing or whitespace-only value raises `ValueError` naming the variable. `MPESA_SHORTCODE` and `MPESA_PASSKEY` are optional — values are trimmed, and a value that is empty after trimming leaves the field unset until the endpoints that need it raise a field-specific error (the passkey for STK Push/Query, the shortcode for `BusinessShortCode`/`ShortCode`/`PartyA`). `MPESA_ENVIRONMENT` accepts `sandbox` (default), `production` or `prod`; `MpesaClient.from_env("prod")` overrides the variable.
 
 > Accepted ≠ paid. `response_code == "0"` means the prompt was queued. Settle only after an `stk_query` bound to your stored `checkout_request_id`, and require `result.verify_amount(order_amount)`.
 

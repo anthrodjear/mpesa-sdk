@@ -270,26 +270,40 @@ class MpesaClient:
 
     @classmethod
     def from_env(cls, env: object = None) -> "MpesaClient":
-        """Build a client from the four required ``MPESA_*`` variables.
+        """Build a client from the environment.
 
-        A missing variable raises ``ValueError`` naming it, so a typo fails
-        at construction instead of at the first API call. ``env`` overrides
-        ``MPESA_ENVIRONMENT`` and accepts the same spellings as
-        :meth:`Environment.from_config` (sandbox / production / prod).
+        Only ``MPESA_CONSUMER_KEY`` and ``MPESA_CONSUMER_SECRET`` are hard
+        requirements; a missing or whitespace-only value raises ``ValueError``
+        naming the variable, so a typo fails at construction instead of at
+        the first API call. ``MPESA_SHORTCODE`` and ``MPESA_PASSKEY`` are
+        optional: values are trimmed, and empty-after-trim leaves the field
+        at its empty default. The shortcode is then lazily required -- with
+        a field-specific error -- only by endpoints that need one; the
+        passkey is lazily required only by STK Push / STK Query. ``env``
+        overrides ``MPESA_ENVIRONMENT`` and accepts the same spellings as
+        :meth:`Environment.from_config` (sandbox / production / prod); an
+        empty ``MPESA_ENVIRONMENT`` is treated as unset.
         """
-        names = (
+        required = (
             ("MPESA_CONSUMER_KEY", "consumer_key"),
             ("MPESA_CONSUMER_SECRET", "consumer_secret"),
+        )
+        optional = (
             ("MPESA_SHORTCODE", "shortcode"),
             ("MPESA_PASSKEY", "passkey"),
         )
         values: dict[str, str] = {}
         missing: list[str] = []
-        for variable, field in names:
+        for variable, field in required:
             value = (os.environ.get(variable) or "").strip()
             if not value:
                 missing.append(variable)
             values[field] = value
+        for variable, field in optional:
+            # Optional: trim like the required vars, but an empty-after-trim
+            # value simply leaves the field empty (lazily required later by
+            # the endpoints that need it) instead of failing construction.
+            values[field] = (os.environ.get(variable) or "").strip()
         if missing:
             raise ValueError(
                 "mpesa: missing required env var(s): " + ", ".join(missing))
