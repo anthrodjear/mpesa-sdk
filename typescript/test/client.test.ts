@@ -2879,7 +2879,7 @@ describe("Callback URL host blocklist (SSRF table)", () => {
     }
   });
 
-  it("rejects a long trailing-dot run at the host guard (no backtracking)", async () => {
+  it("rejects a long trailing-dot run at the host guard", async () => {
     const client = ssrfClient();
     // ~8,027-byte URL: stays under the 8192-byte cap so validation reaches
     // the trailing-dot trim instead of failing on length.

@@ -73,14 +73,13 @@ describe("classifyResultCode", () => {
       expect(classifyResultCode('""2001""')).toBe(ResultClass.FAILURE);
     });
 
-    it("classifies triple-quoted success/failure codes via linear trim", () => {
+    it("classifies triple-quoted success/failure codes", () => {
       expect(classifyResultCode('"""0"""')).toBe(ResultClass.SUCCESS);
       expect(classifyResultCode('""1032""')).toBe(ResultClass.FAILURE);
     });
 
-    it("handles a long run of leading quotes without backtracking", () => {
-      // Pin behaviour: all quotes are stripped, leaving a non-numeric "x".
-      // The old ^"+|"+$ regex backtracked quadratically on this shape.
+    it("classifies a long run of leading quotes", () => {
+      // Behaviour pin: all quotes are stripped, leaving a non-numeric "x".
       expect(classifyResultCode('"'.repeat(10000) + "x")).toBe(
         ResultClass.INDETERMINATE,
       );

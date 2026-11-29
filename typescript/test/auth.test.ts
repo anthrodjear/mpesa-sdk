@@ -130,7 +130,7 @@ describe("TokenManager construction", () => {
     );
   });
 
-  it("strips a long run of trailing slashes in linear time", () => {
+  it("strips a long run of trailing slashes", () => {
     const tm = makeManager({
       baseUrl: "https://sandbox.safaricom.co.ke" + "/".repeat(10000),
     });
