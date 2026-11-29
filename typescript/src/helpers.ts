@@ -56,7 +56,8 @@ const EAT_OFFSET_MS = 3 * 60 * 60 * 1000;
  * @param timestamp - The instant to derive the EAT timestamp from.
  *                    Defaults to `new Date()` (single-clock safe).
  * @returns Object with `password` (base64) and `timestamp` (EAT string).
- * @throws {Error} If the timestamp is invalid (NaN epoch).
+ * @throws {Error} If the timestamp is invalid (NaN epoch) or the passkey is
+ *   not a non-blank string.
  *
  * @example Golden vector (2021-06-28T09:24:08Z → EAT "20210628122408"):
  * ```ts
@@ -75,6 +76,12 @@ export function generatePassword(
   passkey: string,
   timestamp?: Date,
 ): { password: string; timestamp: string } {
+  // Fail before ANY derivation: a blank passkey would otherwise mint a
+  // predictable, well-formed-looking password that the gateway rejects with
+  // an opaque 500.001.1001 (Go/Python parity).
+  if (typeof passkey !== "string" || passkey.trim() === "") {
+    throw new Error("mpesa: passkey must not be empty");
+  }
   const at = timestamp ?? new Date();
   if (Number.isNaN(at.getTime())) {
     throw new Error("mpesa: invalid Date cannot produce an EAT timestamp");

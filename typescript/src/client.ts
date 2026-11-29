@@ -846,8 +846,15 @@ export class MpesaClient {
   /**
    * Create a MpesaClient from environment variables. Reads
    * `MPESA_CONSUMER_KEY`, `MPESA_CONSUMER_SECRET`, `MPESA_SHORTCODE`,
-   * `MPESA_PASSKEY`, and optionally `MPESA_ENVIRONMENT` (accepted values:
-   * exactly `"sandbox"` or `"production"`; unset defaults to sandbox).
+   * `MPESA_PASSKEY`, and optionally `MPESA_ENVIRONMENT`. Credentials are
+   * trimmed: a blank/whitespace-only value counts as missing and is NAMED
+   * in the error.
+   *
+   * The environment is normalized ONCE (trimmed and lowercased) from either
+   * the explicit `env` argument or `MPESA_ENVIRONMENT`. Accepted spellings:
+   * `"sandbox"`, `"production"` and `"prod"`. An unset or blank variable
+   * defaults to sandbox; an explicit argument is never silently defaulted —
+   * an unrecognised value throws a {@link ConfigError} naming the value.
    *
    * **Token cache is process-wide**: default-constructed clients (this
    * factory included) share one {@link TokenManager} per credential set.
@@ -857,27 +864,27 @@ export class MpesaClient {
    * round-trip per process is the correct behavior. Inject a custom
    * `fetch`/`now`/`timeoutMs` to opt a client into a private cache.
    *
-   * @param env - Optional environment shorthand: `"sandbox"` (default) or
+   * @param env - Optional environment: `"sandbox"`, `"production"` or
    *   `"prod"`. When provided, overrides `MPESA_ENVIRONMENT`.
    *
-   * @throws {ConfigError} When `MPESA_ENVIRONMENT` is set to an unrecognised
-   *   value and `env` is not provided.
-   * @throws {ConfigError} When a required MPESA_* variable is missing or MPESA_ENVIRONMENT is invalid.
+   * @throws {ConfigError} When a required MPESA_* variable is missing or
+   *   blank, or when the resolved environment is unrecognised.
    *
    * @example
    * ```ts
-   * const client = MpesaClient.fromEnv();       // sandbox (default)
-   * const prod = MpesaClient.fromEnv("prod");   // production
+   * const client = MpesaClient.fromEnv();            // sandbox (default)
+   * const prod = MpesaClient.fromEnv("prod");        // production
+   * const live = MpesaClient.fromEnv("production");  // production
    * ```
    */
-  static fromEnv(env?: "sandbox" | "prod"): MpesaClient {
+  static fromEnv(env?: "sandbox" | "production" | "prod"): MpesaClient {
     const names = [
       "MPESA_CONSUMER_KEY",
       "MPESA_CONSUMER_SECRET",
       "MPESA_SHORTCODE",
       "MPESA_PASSKEY",
     ] as const;
-    const values = names.map((name) => process.env[name] ?? "");
+    const values = names.map((name) => (process.env[name] ?? "").trim());
     const missing = names.filter((_, index) => values[index] === "");
     if (missing.length > 0) {
       throw new ConfigError(
@@ -888,25 +895,30 @@ export class MpesaClient {
       string, string, string, string,
     ];
 
+    const raw = (env ?? process.env.MPESA_ENVIRONMENT ?? "sandbox").trim().toLowerCase();
     let environment: Environment;
-    if (env === "prod") {
-      environment = Environment.PRODUCTION;
-    } else if (env === "sandbox") {
-      environment = Environment.SANDBOX;
-    } else {
-      // No explicit param — fall back to MPESA_ENVIRONMENT env var.
-      const envName = process.env.MPESA_ENVIRONMENT;
-      if (envName === undefined) {
+    switch (raw) {
+      case "":
+        // An unset (or blank) MPESA_ENVIRONMENT means "sandbox". An explicit
+        // argument is NEVER silently defaulted: it must name a real env.
+        if (env !== undefined) {
+          throw new ConfigError(
+            `mpesa: MPESA_ENVIRONMENT must be "sandbox", "production" or "prod", got ${JSON.stringify(raw)}`,
+          );
+        }
         environment = Environment.SANDBOX;
-      } else if (envName === "sandbox") {
+        break;
+      case "sandbox":
         environment = Environment.SANDBOX;
-      } else if (envName === "production") {
+        break;
+      case "production":
+      case "prod":
         environment = Environment.PRODUCTION;
-      } else {
+        break;
+      default:
         throw new ConfigError(
-          `mpesa: MPESA_ENVIRONMENT must be "sandbox" or "production", got ${JSON.stringify(envName)}`,
+          `mpesa: MPESA_ENVIRONMENT must be "sandbox", "production" or "prod", got ${JSON.stringify(raw)}`,
         );
-      }
     }
 
     return new MpesaClient({

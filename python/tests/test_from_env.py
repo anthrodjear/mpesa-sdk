@@ -21,6 +21,28 @@ def test_from_env_names_the_missing_variable(monkeypatch):
         raise AssertionError("expected ValueError naming MPESA_PASSKEY")
 
 
+def test_from_env_rejects_whitespace_only_credentials(monkeypatch):
+    names = (
+        "MPESA_CONSUMER_KEY",
+        "MPESA_CONSUMER_SECRET",
+        "MPESA_SHORTCODE",
+        "MPESA_PASSKEY",
+    )
+    for blank in (" ", "\t", "\n"):
+        for name in names:
+            _set_credentials(monkeypatch)
+            monkeypatch.delenv("MPESA_ENVIRONMENT", raising=False)
+            monkeypatch.setenv(name, blank)
+            try:
+                MpesaClient.from_env()
+            except ValueError as exc:
+                assert name in str(exc), (name, repr(blank), str(exc))
+            else:
+                raise AssertionError(
+                    f"expected ValueError naming {name} for {blank!r}"
+                )
+
+
 def test_from_env_accepts_environment_spellings(monkeypatch):
     _set_credentials(monkeypatch)
     for raw, expected in (("", "sandbox"), ("sandbox", "sandbox"),

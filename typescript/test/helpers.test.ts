@@ -126,6 +126,21 @@ describe("generatePassword", () => {
     ).toThrow("mpesa: invalid Date");
   });
 
+  it("rejects empty, whitespace-only and non-string passkeys before derivation", () => {
+    for (const passkey of ["", " ", "\t", "\n", "   "]) {
+      expect(() =>
+        generatePassword(SHORTCODE, passkey, new Date("2021-06-28T09:24:08Z")),
+      ).toThrow("mpesa: passkey must not be empty");
+    }
+    expect(() =>
+      generatePassword(
+        SHORTCODE,
+        42 as unknown as string,
+        new Date("2021-06-28T09:24:08Z"),
+      ),
+    ).toThrow("mpesa: passkey must not be empty");
+  });
+
   it("password is valid base64", () => {
     const { password } = generatePassword(
       SHORTCODE,

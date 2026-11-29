@@ -1,6 +1,7 @@
 package mpesa
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -21,6 +22,26 @@ func TestConfigFromEnvNamesMissingVariable(t *testing.T) {
 	_, err := ConfigFromEnv()
 	if err == nil || !strings.Contains(err.Error(), "MPESA_PASSKEY") {
 		t.Fatalf("want an error naming MPESA_PASSKEY, got %v", err)
+	}
+}
+
+func TestConfigFromEnvRejectsWhitespaceCredentials(t *testing.T) {
+	for _, blank := range []string{" ", "\t", "\n"} {
+		for _, name := range []string{
+			"MPESA_CONSUMER_KEY", "MPESA_CONSUMER_SECRET",
+			"MPESA_SHORTCODE", "MPESA_PASSKEY",
+		} {
+			t.Run(name+"/"+strconv.Quote(blank), func(t *testing.T) {
+				setEnvCredentials(t)
+				t.Setenv("MPESA_ENVIRONMENT", "")
+				t.Setenv(name, blank)
+
+				_, err := ConfigFromEnv()
+				if err == nil || !strings.Contains(err.Error(), name) {
+					t.Fatalf("blank %q: want an error naming %s, got %v", blank, name, err)
+				}
+			})
+		}
 	}
 }
 

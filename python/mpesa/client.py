@@ -247,7 +247,7 @@ class MpesaClient:
         values: dict[str, str] = {}
         missing: list[str] = []
         for variable, field in names:
-            value = os.environ.get(variable, "")
+            value = (os.environ.get(variable) or "").strip()
             if not value:
                 missing.append(variable)
             values[field] = value

@@ -20,7 +20,7 @@ func ConfigFromEnv() (Config, error) {
 	var missing []string
 
 	read := func(name string, dst *string) {
-		value := os.Getenv(name)
+		value := strings.TrimSpace(os.Getenv(name))
 		if value == "" {
 			missing = append(missing, name)
 			return
