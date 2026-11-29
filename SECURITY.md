@@ -52,42 +52,35 @@ Promotion is fully automated and runs on every green `develop` build.
 
 The merge gate is the check context `required` that the `Protect main` ruleset
 (ruleset ID 23525701) requires. It is produced by
-`.github/workflows/required-checks.yml`, which runs on `pull_request` only and
-reports success only after the `go`, `python`, `typescript` and `security`
+`.github/workflows/required-checks.yml`, which runs on `pull_request_target`
+only and reports success after the `go`, `python`, `typescript` and `security`
 check runs from `ci.yml` have all concluded `success` for the PR head SHA.
 
-**A PR cannot be the authority on whether its own gate passed.** A
-`pull_request` workflow's definition is taken from the PR's head ref, so a PR
-can rewrite `required-checks.yml` — including any verdict logic in it — to
-`echo pass` while keeping the job id `required`, and branch protection would
-then credit a green `required` check that evaluated nothing. Two layers address
-this:
+**A PR cannot be the authority on whether its own gate passed.** With
+`pull_request`, the workflow definition comes from the PR's merge commit, so a
+PR can rewrite `required-checks.yml` — including its verdict logic — to
+`echo pass` while keeping the job id `required`. With `pull_request_target`,
+GitHub runs the workflow **from the base repository's default branch**, so the
+PR's copy of the file is never executed. The job:
+- never checks out or runs PR code (it only reads the checks API);
+- uses a read-only `GITHUB_TOKEN`, even for fork PRs;
+- keeps the bare job id `required` (no `name:` override), so branch protection
+  sees exactly the same context as before;
+- is CODEOWNER-protected, so gate edits still require owner review.
 
-1. **In-workflow detection (already configured).** `required-checks.yml`
-   compares the byte-for-byte hash of its own file at the PR head with the hash
-   of the same file on `origin/main`, using read-only `git show` against a
-   throwaway shallow fetch — no PR code is checked out or executed. Any
-   difference fails the `required` check loudly. This makes tampering visible
-   and blocks a naive rewrite, but it cannot protect itself against a PR that
-   replaces the entire file. It is a **detection layer, not the authoritative
-   control**.
-2. **Ruleset required workflow (owner configuration — REQUIRED).** The
-   authoritative check must be a **required workflow whose definition is taken
-   from the default branch (`main`)**. Configure it in repository rulesets:
-   Settings → Rules → Rulesets → `Protect main` → *Require workflows to pass* →
-   add the required-checks workflow **from `main`**. A `workflow_run`-based
-   check computed from the default-branch workflow is the practical form of
-   this, but a `workflow_run` trigger is deliberately NOT added to the
-   PR-facing job: it would land a second `required` check on non-PR refs,
-   which is the exact skipped-check bug this gate was moved out of `ci.yml` to
-   eliminate. Until that ruleset entry exists, the hash check is the only
-   thing between a modified PR and a green `required` context — treat that as
-   an open, owner-owned action item, not a resolved control.
+Because the authoritative definition is already the default branch's, no hash
+self-comparison is needed. A PR that legitimately edits the gate (for example
+to add a fifth job to `EXPECTED_CHECKS`) is judged by its CI results instead of
+producing a misleading `required` failure. `workflow_run` and `push` triggers
+are still forbidden: each would create a second `required` check run on refs
+the PR never evaluated — the skipped-check bug that motivated moving the gate
+out of `ci.yml`.
 
-   A PR that legitimately changes `required-checks.yml` (for example to add a
-   fifth CI job to `EXPECTED_CHECKS`) will fail the hash check **by design**.
-   Gate changes must land on `main` through owner review first and then
-   propagate to PRs from the default-branch definition.
+**Defence in depth (owner configuration).** Configure a repository ruleset
+*Require workflows to pass* entry that adds this workflow from `main` to
+`Protect main`. That makes the default-branch definition authoritative even if
+a future change regresses the trigger, and is tracked as an owner-owned action
+item rather than an unresolved code defect.
 
 **Workflow files are CODEOWNER-protected.** `.github/CODEOWNERS` assigns
 `.github/workflows/` and `.github/dependabot.yml` to `@anthrodjear`, so any

@@ -1,6 +1,6 @@
 name: Required checks
 
-# `pull_request` ONLY, and that is the entire point of this file.
+# `pull_request_target` ONLY, and that is the entire point of this file.
 #
 # The job below is named `required`, which is the single context `Protect main`
 # (ruleset 23525701) requires. That context must be producible ONLY by a run
@@ -36,29 +36,30 @@ name: Required checks
 #
 # Do not add any of them.
 #
-# Self-integrity: why this file checks its own hash
-# -------------------------------------------------
-# A `pull_request` workflow's definition is read from the PR's own head ref.
-# That means a PR can rewrite THIS file -- including this very check -- to
-# `echo pass` while keeping the job id `required`, and branch protection would
-# then see a green `required` check produced by a gate that evaluated nothing.
+# Why this file uses `pull_request_target`, not `pull_request`
+# -----------------------------------------------------------
+# A `pull_request` workflow is read from the PR's MERGE COMMIT, which a PR
+# author controls. That let a PR rewrite this file to `echo pass` while
+# keeping the job id `required`, so a green check could be produced by a gate
+# that evaluated nothing. The previous hash self-check caught that, but it
+# also made every legitimate PR that edits this workflow go RED — including
+# the PR that hardens it.
 #
-# The first block of the step below therefore compares this file's byte-for-
-# byte hash at the PR head with its hash on `origin/main`, which the PR cannot
-# change. Both sides are read with read-only `git show` against a throwaway
-# shallow fetch -- no PR code is ever checked out or executed -- and any
-# difference fails closed. A PR that edits the gate therefore goes RED loudly
-# instead of passing silently.
-#
-# This is a DETECTION layer, not the complete fix: a PR that replaces the
-# whole file also removes the check. The authoritative control is a repository
-# RULESET REQUIRED WORKFLOW whose definition is taken from the DEFAULT BRANCH,
-# with that workflow's context required by `Protect main`. SECURITY.md records
-# this as an owner configuration obligation. A `workflow_run` trigger cannot be
-# added to this job without that ruleset change and must not be added anyway:
-# it would land a second `required` check on non-PR refs (see above).
+# `pull_request_target` takes the workflow definition from the DEFAULT BRANCH
+# of the base repository, not from the PR. A PR cannot change the code that
+# runs here at all: its copy of this file is never executed. That is the
+# structural fix, so no hash comparison is needed and workflow-edit PRs no
+# longer produce a misleading failure. This job deliberately:
+#   - never checks out or executes PR code (it only calls the checks API);
+#   - keeps a read-only GITHUB_TOKEN, even for fork PRs;
+#   - keeps the job id `required` and no `name:` override, so branch protection
+#     still sees the same context as before.
+# `.github/CODEOWNERS` still protects edits; an owner-configured ruleset
+# required-workflow from the default branch remains defence in depth (see
+# SECURITY.md). A `workflow_run` trigger must still not be added: it would
+# land a second `required` check on non-PR refs (see above).
 on:
-  pull_request:
+  pull_request_target:
     branches: [main, develop]
 
 # Least privilege for GITHUB_TOKEN, declared explicitly.
@@ -69,10 +70,8 @@ on:
 #                  scope the API call returns 403 and this gate fails closed on
 #                  every pull request - a 403 here is a missing scope, not a
 #                  passing check.
-#   contents: read  Used by the self-integrity check below to read this
-#                  workflow file on both the PR head and the default branch
-#                  (read-only git fetch + `git show`). No PR code is checked
-#                  out or executed.
+#   contents: read  Read-only metadata access; no PR code is checked out or
+#                  executed. No write scope is required or granted.
 #
 # Everything not listed is implicitly `none`: no write scope is granted, so the
 # gate cannot rewrite the status it is judging.
@@ -106,11 +105,9 @@ jobs:
       # without the quoting the runner would otherwise apply.
       GH_REPO: ${{ github.repository }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-      PR_NUMBER: ${{ github.event.pull_request.number }}
       # gh reads the runner's token from the environment; no credential is
-      # passed on a command line or written to a file. The integrity check
-      # hands the same token to git via GIT_CONFIG_* environment variables,
-      # never via argv.
+      # passed on a command line or written to a file. The token is read-only
+      # even for fork PRs, and no PR code is ever executed by this job.
       GH_TOKEN: ${{ github.token }}
 
       # The single source of truth for what this gate requires. ci.yml owns the
@@ -155,55 +152,11 @@ jobs:
             exit 1
           }
 
-          # -----------------------------------------------------------------
-          # SELF-INTEGRITY CHECK (runs before any verdict is rendered).
-          #
-          # See the file header: the definition of a `pull_request` workflow
-          # comes from the PR head, so the PR can edit this gate. Compare the
-          # file as it exists at the PR head with the file on `origin/main`,
-          # which the PR cannot change, and fail if they differ.
-          #
-          # Both copies are obtained read-only with `git show` against a
-          # throwaway shallow fetch. Nothing is checked out and nothing from
-          # either ref is executed. The token is supplied to git through the
-          # environment (GIT_CONFIG_*), not on a command line.
-          # -----------------------------------------------------------------
-          WORKFLOW_PATH=".github/workflows/required-checks.yml"
-          AUTH_DIR="$(mktemp -d)"
-          trap 'rm -rf "$AUTH_DIR"' EXIT
-
-          git -C "$AUTH_DIR" init -q
-          git -C "$AUTH_DIR" remote add origin "https://github.com/$GH_REPO.git"
-
-          # `http.<url>.extraheader` via the environment keeps the token out
-          # of argv and out of any file; it applies only to this git process.
-          export GIT_CONFIG_COUNT=1
-          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-          export GIT_CONFIG_VALUE_0="AUTHORIZATION: bearer $GH_TOKEN"
-
-          if ! git -C "$AUTH_DIR" fetch -q --depth=1 origin \
-                 "refs/heads/main:refs/remotes/origin/main"; then
-            fail "Could not fetch the default branch to verify gate integrity - refusing to pass an unverified gate."
-          fi
-          if ! git -C "$AUTH_DIR" show "origin/main:$WORKFLOW_PATH" > "$AUTH_DIR/main.yml"; then
-            fail "Could not read $WORKFLOW_PATH from the default branch - refusing to pass an unverified gate."
-          fi
-
-          if ! git -C "$AUTH_DIR" fetch -q --depth=1 origin \
-                 "refs/pull/$PR_NUMBER/head:refs/remotes/origin/pr-head"; then
-            fail "Could not fetch the PR head to verify gate integrity - refusing to pass an unverified gate."
-          fi
-          if ! git -C "$AUTH_DIR" show "origin/pr-head:$WORKFLOW_PATH" > "$AUTH_DIR/pr.yml"; then
-            fail "Could not read $WORKFLOW_PATH from the PR head - refusing to pass an unverified gate."
-          fi
-
-          MAIN_HASH="$(sha256sum "$AUTH_DIR/main.yml" | cut -d' ' -f1)"
-          PR_HASH="$(sha256sum "$AUTH_DIR/pr.yml" | cut -d' ' -f1)"
-          if [ "$MAIN_HASH" != "$PR_HASH" ]; then
-            echo "::error::$WORKFLOW_PATH differs between the PR head ($PR_HASH) and the default branch ($MAIN_HASH). The required gate may not be edited by the PR it judges."
-            fail "Required gate definition was modified in this PR ($PR_HASH != $MAIN_HASH). Land gate changes on the default branch through owner review (CODEOWNER-protected) and make a ruleset required-workflow from the default branch the authoritative context."
-          fi
-          echo "::notice::Gate integrity verified: $WORKFLOW_PATH matches the default branch ($MAIN_HASH)."
+          # No self-hash check is needed: `pull_request_target` executes this
+          # workflow from the default branch, so a PR's copy of the file is
+          # never the definition that runs. PRs that edit the gate therefore
+          # pass or fail on the substance of their CI checks, not on a
+          # misleading "gate was edited" error.
 
           # Every page of the commit's check runs, 100 per page. `gh api
           # --paginate` prints one JSON object per page instead of merging them,
