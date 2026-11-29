@@ -1,0 +1,81 @@
+name: Branch flow policy
+
+# WHAT THIS IS
+# ------------
+# A narrow, read-only gate on the ONE thing that recently broke: changes
+# landing on `main` without passing through `develop`. Recent releases were
+# merged straight into `main` from feature branches, which skipped the
+# develop CI -> promote.yml promotion contract documented in SECURITY.md.
+#
+# This workflow does not check out code, does not run any script from the PR,
+# and does not move a ref. It reads the single GitHub-supplied field
+# `github.event.pull_request.head.ref` and fails when a PR into `main` comes
+# from anywhere other than `develop` or a `hotfix/*` branch.
+#
+# OWNER ACTION REQUIRED (cannot be done from repository files)
+# ------------------------------------------------------------
+# GitHub repository rulesets are NOT configurable via files in the repo. The
+# `flow` check below only *exists* once this workflow runs, but existence is
+# not enforcement: the owner MUST add the resulting `flow` context as a
+# required status check in the existing `Protect main` ruleset (ruleset ID
+# 23525701), alongside the `required` context from required-checks.yml.
+# Until that is done this job reports a violation but does not block the
+# merge. Keep the bare job id `flow` (no `name:` override) so the check
+# context stays exactly `flow` - renaming the job silently breaks the
+# ruleset requirement.
+#
+# WHY ONLY `pull_request`
+# -----------------------
+#   push ................. a push is not a reviewable PR; it would create a
+#                          `flow` check on refs this policy cannot judge
+#   workflow_dispatch .... would land a `flow` check on an arbitrary ref
+#   workflow_run ......... would create a second `flow` check on a run whose
+#                          PR was never evaluated by this file
+# Do not add any of them. The reverse-sync safety net lives in promote.yml,
+# which is intentionally a different trigger and a different job.
+#
+# Interim gap (same as the `required` gate): under `pull_request` the
+# workflow definition comes from the PR merge ref, so a PR could rewrite this
+# file to always pass. `.github/CODEOWNERS` requires owner review for edits
+# under `.github/workflows/`; the authoritative fix is an owner-configured
+# ruleset "Require workflows to pass" entry whose definition is taken from
+# `main`. Treat that as an owner-owned action, not a resolved control.
+on:
+  pull_request:
+    branches: [main]
+
+# Least privilege: read-only, and no PR code is checked out or executed.
+# Anything not listed is implicitly `none`.
+permissions:
+  contents: read
+
+jobs:
+  flow:
+    # No `name:` override, deliberately: the check context is the bare job
+    # id `flow`, which is what the `Protect main` ruleset must require.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce branch flow into main
+        # GitHub-controlled values arrive through env, never through
+        # `${{ }}` inside `run:`. Expressions are substituted textually
+        # before bash parses the script, so an expression in `run:` is a
+        # command-injection pattern. Referencing "$HEAD_REF" cannot inject.
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          : "${HEAD_REF:?HEAD_REF was not supplied by the event}"
+
+          case "$HEAD_REF" in
+            develop)
+              echo "Branch-flow OK: PR #${PR_NUMBER} is the normal develop -> main promotion path."
+              ;;
+            hotfix/*)
+              echo "Branch-flow OK: PR #${PR_NUMBER} uses the documented hotfix/* -> main escape hatch. Follow up by merging main back into develop."
+              ;;
+            *)
+              echo "::error::Branch-flow violation: PR #${PR_NUMBER} targets 'main' from '${HEAD_REF}'. Only 'develop' (normal promotion via CI + promote.yml) and 'hotfix/*' (documented escape hatch) may target main. Land this change on develop instead, or rename the branch to hotfix/<description> if this is a genuine hotfix."
+              exit 1
+              ;;
+          esac
