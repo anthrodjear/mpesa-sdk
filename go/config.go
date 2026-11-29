@@ -31,6 +31,22 @@ type Config struct {
 	Now               func() time.Time
 	HTTPClient        *http.Client
 	TLSPinningEnabled bool
+	// AllowOpaqueHTTPTransport is a power-user escape hatch for a custom
+	// http.RoundTripper whose TLS configuration the SDK cannot inspect (for
+	// example, one that keeps its inner transport behind a func/closure).
+	// Default false: NewClient refuses such transports fail-closed, because
+	// it cannot prove TLS verification is enabled and an insecure one would
+	// MITM the OAuth credential, bearer tokens and PII.
+	//
+	// This does NOT permit disabling TLS verification on an INSPECTABLE
+	// transport: an injected *http.Transport (or wrapper chain) with
+	// InsecureSkipVerify is still refused. Nor does it opt out of the
+	// checked default transport — an insecure process-wide
+	// http.DefaultTransport is still refused. Setting this flag means the
+	// CALLER guarantees their RoundTripper verifies TLS certificates; the
+	// SDK is delegating that decision to you. When TLSPinningEnabled is set,
+	// custom transports are still refused (install SPKIVerifier yourself).
+	AllowOpaqueHTTPTransport bool
 	// Limits bounds per-transaction and per-day amounts per service.
 	//
 	// It is a PARTIAL OVERLAY, not a replacement: nil

@@ -1792,6 +1792,59 @@ func TestSTKQueryPayloadRendersRedacted(t *testing.T) {
 	_ = leakPass // documented in helpers.GeneratePassword, not needed here
 }
 
+// stkPushPayload is the value actually dispatched by STKPush: it embeds
+// STKPushRequest AND carries the injected Password. As an anonymous struct it
+// promoted STKPushRequest's own GoString/Format, which render only the
+// EMBEDDED fields — dropping Password from the render entirely (so a debug
+// render could never surface it) and leaving the credential-carrying wire
+// value without redaction of its own. Every verb, for the value and the
+// pointer, must now route through redactCredentials(payload, "Password"):
+// Password must never appear, while the non-secret wire fields stay useful.
+func TestSTKPushPayloadRendersRedacted(t *testing.T) {
+	const b64Leaked = "MTc0Mzc5UEFTU0tFWTEyMw=="
+	p := stkPushPayload{
+		STKPushRequest: STKPushRequest{
+			BusinessShortCode: testShortcode,
+			TransactionType:   "CustomerPayBillOnline",
+			Amount:            1,
+			PartyA:            "254708374149",
+			PartyB:            testShortcode,
+			PhoneNumber:       "254708374149",
+			CallBackURL:       "https://example.com/callback",
+			AccountReference:  "ref-1",
+			TransactionDesc:   "test",
+		},
+		Password:  b64Leaked,
+		Timestamp: "20260101150000",
+	}
+	renderings := map[string]string{
+		"value %v":   fmt.Sprintf("%v", p),
+		"value %+v":  fmt.Sprintf("%+v", p),
+		"value %#v":  fmt.Sprintf("%#v", p),
+		"pointer %v": fmt.Sprintf("%v", &p),
+	}
+	for name, rendered := range renderings {
+		if strings.Contains(rendered, b64Leaked) {
+			t.Errorf("%s leaks the Password: %s", name, rendered)
+		}
+		if !strings.Contains(rendered, "[REDACTED]") {
+			t.Errorf("%s lost the redaction marker: %s", name, rendered)
+		}
+		// The non-secret wire fields must survive so a debug render stays
+		// useful: the shortcode identifies the paying business and the
+		// timestamp is what the Password was derived from.
+		if !strings.Contains(rendered, testShortcode) {
+			t.Errorf("%s lost BusinessShortCode: %s", name, rendered)
+		}
+		if !strings.Contains(rendered, "20260101150000") {
+			t.Errorf("%s lost Timestamp: %s", name, rendered)
+		}
+	}
+	if strings.Contains(p.GoString(), b64Leaked) {
+		t.Errorf("GoString leaks the Password: %s", p.GoString())
+	}
+}
+
 // A closed client must not issue ANOTHER OAuth round-trip.
 //
 // Close() zeroes the cached bearer and marks the client closed, and its doc

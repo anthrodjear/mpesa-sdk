@@ -405,20 +405,16 @@ func transportWalk(v reflect.Value, depth int, visited map[transportVisit]bool, 
 		return skip.IsValid() && skip.Bool()
 	}
 
-	// Standard Unwrap() chain. Call it only where we hold a usable interface
-	// value; a panic is treated as "unknown" → refuse. Values reached through
-	// unexported fields cannot be interfaced, but their fields are still
-	// inspected below, so no transport is missed.
-	if v.CanInterface() {
-		if rt, ok := v.Interface().(http.RoundTripper); ok && rt != nil {
-			unwrapped, called, panicked := callUnwrap(rt)
-			if panicked {
-				return true
-			}
-			if called && transportWalk(reflect.ValueOf(unwrapped), depth+1, visited, budget) {
-				return true
-			}
-		}
+	// Standard Unwrap() chain, including through unexported fields where Go
+	// reflection permits the call. A panicking Unwrap is UNKNOWN → refuse.
+	// A reflection-BLOCKED Unwrap cannot be seen by either traversal, so the
+	// inspectability check in NewClient marks that shape opaque (opt-in).
+	unwrapped, called, panicked, _ := unwrapViaReflect(v)
+	if panicked {
+		return true
+	}
+	if called && transportWalk(reflect.ValueOf(unwrapped), depth+1, visited, budget) {
+		return true
 	}
 
 	// Reflection descent over fields that can hold a RoundTripper, including
@@ -460,6 +456,180 @@ func callUnwrap(rt http.RoundTripper) (unwrapped http.RoundTripper, called, pani
 	return u.Unwrap(), true, false
 }
 
+// unwrapViaReflect follows an Unwrap() http.RoundTripper chain from v. It is
+// shared by transportWalk and valueVerificationInspectable so the two
+// traversals see exactly the same keys. Four outcomes are distinguished:
+//
+//	called   — Unwrap was invoked; unwrapped holds its result (possibly nil).
+//	panicked — the Unwrap BODY panicked: UNKNOWN, so both traversals fail
+//	           closed without any opt-in.
+//	blocked  — Unwrap exists (exported method), but Go reflection refuses to
+//	           CALL it on a read-only value obtained from an unexported field.
+//	           Neither traversal can see the inner transport, so inspection
+//	           treats this exact shape as opaque and requires the opt-in.
+//
+// When v is interfaceable the ordinary type assertion is used; otherwise the
+// exported method is located by index on the concrete value. MethodByName on
+// an interface-typed field does not expose the dynamic type's methods, so the
+// interface/pointer layers are stripped first. Structural checks alone are
+// not enough: we ATTEMPT the call, then classify a reflection refusal
+// separately from a panic raised inside Unwrap.
+func unwrapViaReflect(v reflect.Value) (unwrapped http.RoundTripper, called, panicked, blocked bool) {
+	if !v.IsValid() {
+		return nil, false, false, false
+	}
+	if v.CanInterface() {
+		if rt, ok := v.Interface().(http.RoundTripper); ok && rt != nil {
+			u, c, p := callUnwrap(rt)
+			return u, c, p, false
+		}
+		return nil, false, false, false
+	}
+
+	concrete := v
+	for concrete.Kind() == reflect.Interface || concrete.Kind() == reflect.Pointer {
+		if concrete.IsNil() {
+			return nil, false, false, false
+		}
+		concrete = concrete.Elem()
+	}
+	if !concrete.IsValid() {
+		return nil, false, false, false
+	}
+	m, ok := concrete.Type().MethodByName("Unwrap")
+	// Type.MethodByName reports the receiver as the first input (NumIn==1)
+	// and Unwrap() http.RoundTripper as the single output.
+	if !ok || m.Type.NumIn() != 1 || m.Type.NumOut() != 1 || m.Type.Out(0) != roundTripperType {
+		return nil, false, false, false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			unwrapped, called = nil, false
+			// reflect rejects calls on values obtained from unexported
+			// fields; that is an inspection LIMIT, not a hostile Unwrap.
+			if s, ok := r.(string); ok && strings.Contains(s, "unexported field") {
+				blocked = true
+			} else {
+				panicked = true
+			}
+		}
+	}()
+	res := concrete.Method(m.Index).Call(nil)
+	if len(res) == 0 || res[0].IsNil() {
+		return nil, true, false, false
+	}
+	rt, _ := res[0].Interface().(http.RoundTripper)
+	return rt, true, false, false
+}
+
+// transportVerificationInspectable reports whether transportWalk can actually
+// SEE every RoundTripper held by a custom transport. "Inspectable" must mean
+// exactly "the verification walk traverses it", not merely "reflection could
+// reach it": the walk descends only through Unwrap() http.RoundTripper and
+// struct fields whose DECLARED type is an interface or implements
+// http.RoundTripper (fieldMayHoldRoundTripper). A transport that stores an
+// inner RoundTripper through any OTHER shape — a nested non-RoundTripper
+// struct, a slice/array/map, a func/chan/unsafe.Pointer — puts it where the
+// walk never looks, so an insecure *http.Transport there would walk as "safe".
+// Such a transport is opaque and needs Config.AllowOpaqueHTTPTransport.
+//
+// Nil means http.DefaultTransport (the SDK substitutes a checked transport)
+// and a concrete *http.Transport is the terminal the walk reads directly;
+// both are trivially inspectable. Depth and cycle bounds match the walk's and
+// fail closed when a chain cannot be fully accounted for.
+func transportVerificationInspectable(rt http.RoundTripper) bool {
+	if rt == nil {
+		return true
+	}
+	return valueVerificationInspectable(reflect.ValueOf(rt), 0, make(map[transportVisit]bool))
+}
+
+// valueVerificationInspectable is the recursive half of
+// transportVerificationInspectable. It mirrors transportWalk's traversal
+// exactly, including never calling Interface() on a value obtained through an
+// unexported field (which would panic). Only scalar fields — which provably
+// cannot hold a RoundTripper — are safe to ignore; every other field the walk
+// does not descend into makes the whole transport opaque.
+func valueVerificationInspectable(v reflect.Value, depth int, visited map[transportVisit]bool) bool {
+	if depth > maxTransportWalkDepth {
+		return false // fail closed: an unbounded chain cannot be fully inspected
+	}
+	if !v.IsValid() {
+		return true
+	}
+	// Cycle guard on pointer identity before dereferencing, as in transportWalk.
+	if v.Kind() == reflect.Pointer && !v.IsNil() {
+		key := transportVisit{typ: v.Type(), ptr: v.Pointer()}
+		if visited[key] {
+			return true
+		}
+		visited[key] = true
+	}
+	// Reach the concrete value through interface/pointer layers, as the walk does.
+	current := v
+	for current.Kind() == reflect.Interface || current.Kind() == reflect.Pointer {
+		if current.IsNil() {
+			return true
+		}
+		current = current.Elem()
+	}
+	if !current.IsValid() {
+		return true
+	}
+	// The walk reads TLS verification directly off a concrete *http.Transport.
+	if current.Type() == httpTransportType {
+		return true
+	}
+
+	// The same Unwrap() chain the walk follows must also be fully inspectable.
+	// A reflection-blocked Unwrap (unexported read-only field) hides its inner
+	// transport from BOTH traversals, so that exact shape is opaque: the flag
+	// is required even though ordinary unexported-field wrappers stay valid.
+	unwrapped, called, panicked, blocked := unwrapViaReflect(v)
+	if panicked || blocked {
+		return false
+	}
+	if called && !valueVerificationInspectable(reflect.ValueOf(unwrapped), depth+1, visited) {
+		return false
+	}
+
+	// Only struct fields whose declared type the walk descends into are
+	// supported paths. Any other non-scalar shape can hide a transport from
+	// the walk and therefore makes this custom transport opaque.
+	if current.Kind() != reflect.Struct {
+		return false
+	}
+	for i := 0; i < current.NumField(); i++ {
+		ft := current.Type().Field(i).Type
+		if fieldMayHoldRoundTripper(ft) {
+			if !valueVerificationInspectable(current.Field(i), depth+1, visited) {
+				return false
+			}
+			continue
+		}
+		if !fieldTypeCannotHoldRoundTripper(ft) {
+			return false
+		}
+	}
+	return true
+}
+
+// fieldTypeCannotHoldRoundTripper reports whether a declared field type is a
+// scalar that provably cannot store an http.RoundTripper. Everything else —
+// nested structs, slices, arrays, maps, funcs, channels, unsafe pointers and
+// pointers to non-RoundTripper structs — is treated as opaque because
+// transportWalk never descends into it.
+func fieldTypeCannotHoldRoundTripper(ft reflect.Type) bool {
+	switch ft.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String:
+		return true
+	default:
+		return false
+	}
+}
+
 // tunedTransport returns the transport the SDK owns: a clone of the
 // process default transport (so the system proxy, the dialer and the
 // root-CA configuration survive) carrying a real idle-connection budget.
@@ -475,27 +645,39 @@ func callUnwrap(rt http.RoundTripper) (unwrapped http.RoundTripper, called, pani
 // http.DefaultTransport with something that is not an *http.Transport:
 // rather than inherit an unknown connection budget, the SDK builds an
 // equivalent explicit transport.
-func tunedTransport() *http.Transport {
+//
+// FAIL CLOSED: cloning preserves http.DefaultTransport's TLSClientConfig,
+// including InsecureSkipVerify. A process-wide override that disables
+// verification must not silently become the SDK's transport (it would
+// MITM the OAuth Basic credential, bearer tokens and PII), so the built
+// transport is checked and an insecure config is refused. Every caller
+// must handle the returned error.
+func tunedTransport() (*http.Transport, error) {
+	var tr *http.Transport
 	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
-		tr := dt.Clone()
+		tr = dt.Clone()
 		tr.MaxIdleConns = idleConnsTotal
 		tr.MaxIdleConnsPerHost = idleConnsPerHost
 		tr.IdleConnTimeout = idleConnTimeout
-		return tr
+	} else {
+		tr = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   30 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          idleConnsTotal,
+			MaxIdleConnsPerHost:   idleConnsPerHost,
+			IdleConnTimeout:       idleConnTimeout,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
 	}
-	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          idleConnsTotal,
-		MaxIdleConnsPerHost:   idleConnsPerHost,
-		IdleConnTimeout:       idleConnTimeout,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+	if transportDisablesVerification(tr) {
+		return nil, fmt.Errorf("mpesa: refusing to clone http.DefaultTransport with InsecureSkipVerify (would disable TLS verification)")
 	}
+	return tr, nil
 }
 
 // drainOversize consumes the leftover bytes of an oversize response so
@@ -585,7 +767,16 @@ func readCapped(r io.Reader, limit int) ([]byte, error) {
 // otherwise MITM the OAuth Basic credential, bearer tokens,
 // SecurityCredential and PII. Custom RoundTrippers must preserve TLS
 // verification — never set InsecureSkipVerify, even on an inner
-// *http.Transport.
+// *http.Transport. An injected *http.Transport is deep-cloned (TLS config
+// included) so a caller mutating InsecureSkipVerify after NewClient cannot
+// change the SDK's live transport; and a custom RoundTripper whose inner
+// state cannot be inspected — e.g. a func/closure field hiding an inner
+// transport from the walk — is refused by default rather than trusted. The
+// power-user Config.AllowOpaqueHTTPTransport opt-in accepts such a transport
+// (the caller then guarantees TLS verification), but never excuses an
+// inspectable transport with verification disabled or an insecure process-
+// wide http.DefaultTransport. A nil Transport never inherits a possibly-
+// insecure http.DefaultTransport: the SDK's checked transport is substituted.
 //
 // TLS pinning (cfg.TLSPinningEnabled) is enforced, never simulated: the pin
 // set for the configured host is snapshotted once here, and NewClient fails
@@ -620,9 +811,54 @@ func NewClient(cfg Config) (*Client, error) {
 		if cloned.Timeout <= 0 {
 			cloned.Timeout = cfg.Timeout
 		}
+		switch tr := cloned.Transport.(type) {
+		case nil:
+			// A nil Transport on an injected http.Client means "inherit
+			// http.DefaultTransport" — which may have been overridden with
+			// an insecure config. Use the SDK's CHECKED transport instead so
+			// that fail-open path is closed (and the client gets the same
+			// idle-connection budget as the non-injected path).
+			checked, err := tunedTransport()
+			if err != nil {
+				return nil, err
+			}
+			cloned.Transport = checked
+		case *http.Transport:
+			// The shallow http.Client copy would otherwise ALIAS the
+			// caller's transport (and its TLSClientConfig): the caller could
+			// flip InsecureSkipVerify after NewClient and silently turn the
+			// live SDK client into a fail-open one. Deep-clone both and run
+			// the check on the snapshot the SDK will actually use.
+			safe := tr.Clone()
+			if safe.TLSClientConfig != nil {
+				safe.TLSClientConfig = safe.TLSClientConfig.Clone()
+			}
+			if transportDisablesVerification(safe) {
+				return nil, fmt.Errorf("mpesa: refusing HTTPClient with InsecureSkipVerify (would disable TLS verification)")
+			}
+			cloned.Transport = safe
+		default:
+			// A custom RoundTripper may hide an insecure *http.Transport in
+			// a func/closure that the verification walk cannot reach. Fail
+			// CLOSED by default; the caller may explicitly take responsibility
+			// for TLS verification via Config.AllowOpaqueHTTPTransport. That
+			// opt-in does NOT excuse an INSPECTABLE transport with verification
+			// disabled (already refused above), and does not excuse an
+			// insecure process-wide http.DefaultTransport (tunedTransport
+			// still fails closed below). Legitimate wrappers that expose
+			// their inner *http.Transport via Unwrap()/a field stay accepted;
+			// SPKI pinning still refuses custom transports further down.
+			if !cfg.AllowOpaqueHTTPTransport && !transportVerificationInspectable(tr) {
+				return nil, fmt.Errorf("mpesa: refusing custom HTTPClient transport whose TLS verification cannot be inspected (%T); set Config.AllowOpaqueHTTPTransport only if your RoundTripper guarantees TLS verification itself (it does not permit disabling verification on an inspectable transport); with pinning enabled, install mpesa.SPKIVerifier(hostname, pins) on your own *http.Transport instead", tr)
+			}
+		}
 		hc = &cloned
 	} else {
-		hc = &http.Client{Timeout: cfg.Timeout, Transport: tunedTransport()}
+		tr, err := tunedTransport()
+		if err != nil {
+			return nil, err
+		}
+		hc = &http.Client{Timeout: cfg.Timeout, Transport: tr}
 	}
 	if cfg.TLSPinningEnabled {
 		hostname := hostnameFromURL(cfg.Environment.BaseURL())
@@ -657,12 +893,18 @@ func NewClient(cfg Config) (*Client, error) {
 		}
 		switch concrete, _ := hc.Transport.(*http.Transport); {
 		case hc.Transport == nil:
-			// No transport injected: pin the SDK's OWN tuned transport so
-			// the pinned client inherits the same idle-connection budget
-			// (a clone of http.DefaultTransport would re-introduce the
-			// 2-per-host cap on the pinned client) while keeping the
-			// system Proxy/DialContext/RootCAs tuning.
-			hc.Transport = applyPinning(tunedTransport())
+			// No transport injected: pin the SDK's OWN checked, tuned
+			// transport so the pinned client inherits the same
+			// idle-connection budget (a clone of http.DefaultTransport would
+			// re-introduce the 2-per-host cap on the pinned client) while
+			// keeping the system Proxy/DialContext/RootCAs tuning. The
+			// checked tuned transport also refuses an insecure global
+			// default, so pinning cannot silently become a fail-open path.
+			tr, err := tunedTransport()
+			if err != nil {
+				return nil, err
+			}
+			hc.Transport = applyPinning(tr)
 		case concrete != nil:
 			// Exactly an *http.Transport: pin its clone, keeping every tuned
 			// field (Proxy, DialContext, MaxIdleConns, RootCAs...).
@@ -1273,11 +1515,11 @@ func (c *Client) STKPush(ctx context.Context, r STKPushRequest) (*STKPushRespons
 	if err != nil {
 		return nil, err
 	}
-	payload := struct {
-		STKPushRequest
-		Password  string `json:"Password"`
-		Timestamp string `json:"Timestamp"`
-	}{STKPushRequest: r, Password: password, Timestamp: timestamp}
+	payload := stkPushPayload{
+		STKPushRequest: r,
+		Password:       password,
+		Timestamp:      timestamp,
+	}
 
 	var out STKPushResponse
 	if err := c.post(ctx, stkPushPath, payload, &out); err != nil {
@@ -1328,6 +1570,30 @@ func (c *Client) STKQuery(ctx context.Context, r STKQueryRequest) (*STKQueryResp
 		return nil, err
 	}
 	return &out, nil
+}
+
+// stkPushPayload is the exact wire shape dispatched by STKPush: the
+// STKPushRequest fields plus the injected Password and Timestamp. It is a
+// NAMED type (rather than an inline anonymous struct) so it can carry the
+// redaction hooks below — Password is base64(shortcode+passkey+timestamp),
+// so rendering the payload in cleartext hands back Config.Passkey itself,
+// which authorizes every STK call until rotated. Without GoString/Format an
+// anonymous struct embeds STKPushRequest and promotes its own redacting
+// hooks, which render only the embedded fields and miss Password entirely;
+// every fmt verb on the value and the pointer must instead route through
+// redactCredentials(payload, "Password"), exactly like stkQueryPayload.
+type stkPushPayload struct {
+	STKPushRequest
+	Password  string `json:"Password"`
+	Timestamp string `json:"Timestamp"`
+}
+
+func (p stkPushPayload) GoString() string {
+	return redactCredentials(p, "Password")
+}
+
+func (p stkPushPayload) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, p.GoString())
 }
 
 // stkQueryPayload mirrors the documented STK Query wire shape; STKQueryRequest
