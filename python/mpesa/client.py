@@ -91,7 +91,7 @@ from .responses import (
     _reject_json_constant,
 )
 
-__all__ = ["MpesaClient"]
+__all__ = ["ClientClosedError", "MpesaClient"]
 
 STK_PUSH_PATH = "/mpesa/stkpush/v1/processrequest"
 STK_QUERY_PATH = "/mpesa/stkpushquery/v1/query"
@@ -112,6 +112,16 @@ BILL_DELETE_PATH = "/mpesa/billmanager/v1/delete"
 _ERR_INVALID_TOKEN = "401.003.01"  # nosec B105  # M-Pesa error code, not a token
 
 _ModelT = TypeVar("_ModelT")
+
+
+class ClientClosedError(RuntimeError):
+    """Raised by endpoints invoked on a closed :class:`MpesaClient`.
+
+    Go's ``ErrClientClosed`` (``mpesa: client is closed``) parity. It subclasses
+    ``RuntimeError`` so existing ``except RuntimeError`` handlers keep working.
+    A closed client issues NO requests and mints/caches NO bearer: :meth:`close`
+    drops the cached token and every endpoint re-checks the flag at entry.
+    """
 
 
 def _ack_body_with_originator(body: bytes, originator: str) -> Any:
@@ -306,6 +316,11 @@ class MpesaClient:
         self._cfg = config
         self._base_url = config.environment.base_url.rstrip("/")
         self._clock = config.now or _utc_now   # hoisted: no lambda per call
+        # Lifecycle state (Go Client.closed parity): Close is idempotent and
+        # WINS over every later endpoint call. The lock makes the flag safe
+        # to read while another thread is closing the client.
+        self._state_lock = threading.Lock()
+        self._closed = False
         source = config.http_client
         self._session = (copy.copy(source) if source is not None
                          else requests.Session())
@@ -382,10 +397,29 @@ class MpesaClient:
                 f"timeout_seconds={self._timeout!r})")
 
     def close(self) -> None:
-        """Release the underlying session's connection pool."""
+        """Release the session AND drop the cached bearer.
+
+        Go ``Client.Close`` parity: the client is marked closed and its token
+        cache emptied, so no later endpoint can mint/cache a bearer or put
+        the long-lived Basic-auth credential on the wire again. A refresh
+        already in flight cannot be recalled, but the cache is emptied here
+        and every endpoint re-checks the flag before dispatch. Idempotent.
+        """
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._tokens.clear()
         closer = getattr(self._session, "close", None)
         if callable(closer):
             closer()
+
+    def _check_open(self) -> None:
+        """Fail fast at endpoint entry if :meth:`close` already ran."""
+        with self._state_lock:
+            closed = self._closed
+        if closed:
+            raise ClientClosedError("mpesa: client is closed")
 
     def __enter__(self) -> "MpesaClient":
         return self
@@ -627,6 +661,7 @@ class MpesaClient:
         on the request. Pass it only for endpoints whose ACK model has that
         field so an omitted gateway echo still comes back to the caller.
         """
+        self._check_open()
         token, gen = self._tokens.get_token_with_gen()
         status_code, content_type, body = self._send(
             token, "POST", path, payload, None)
@@ -651,6 +686,7 @@ class MpesaClient:
 
             resp = client.stk_push(STKPushRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.business_short_code:
             req.business_short_code = self._cfg.shortcode
@@ -687,6 +723,7 @@ class MpesaClient:
             resp = client.stk_query(STKQueryRequest(
                 checkout_request_id="ws_CO_191220191020363925"))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.business_short_code:
             req.business_short_code = self._cfg.shortcode
@@ -711,6 +748,7 @@ class MpesaClient:
 
             ack = client.b2c_payout(B2CPayoutRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.originator_conversation_id:
             req.originator_conversation_id = new_originator_id()
@@ -736,6 +774,7 @@ class MpesaClient:
 
             ack = client.transaction_status(TransactionStatusRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.command_id:
             req.command_id = CommandID.TX_STATUS_QUERY
@@ -757,6 +796,7 @@ class MpesaClient:
 
             ack = client.reversal(ReversalRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.command_id:
             req.command_id = CommandID.REVERSAL
@@ -779,6 +819,7 @@ class MpesaClient:
 
             ack = client.account_balance(AccountBalanceRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.command_id:
             req.command_id = CommandID.ACCOUNT_BALANCE
@@ -796,6 +837,7 @@ class MpesaClient:
 
             ack = client.c2b_register_url(C2BRegisterRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
@@ -811,6 +853,7 @@ class MpesaClient:
 
             ack = client.c2b_simulate(C2BSimulateRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
@@ -841,6 +884,7 @@ class MpesaClient:
 
             qr = client.generate_qr_code(QRCodeRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         req.validate(self._limits)
         accrual_day = self._accrue_daily("qr", req.amount)
@@ -866,6 +910,7 @@ class MpesaClient:
 
             ack = client.b2b_payment(B2BRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.originator_conversation_id:
             req.originator_conversation_id = new_originator_id()
@@ -904,6 +949,7 @@ class MpesaClient:
             ack = client.tax_remittance(TaxRemittanceRequest(
                 command_id=CommandID.TAX_REMITTANCE, ...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.originator_conversation_id:
             req.originator_conversation_id = new_originator_id()
@@ -934,6 +980,7 @@ class MpesaClient:
 
             ack = client.bill_register(BillRegisterRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
@@ -951,6 +998,7 @@ class MpesaClient:
         """Look up one bill (docs/apis/bill-manager.md); ShortCode <-
         cfg.shortcode when empty. Carries no amount, so it never accrues.
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
@@ -971,6 +1019,7 @@ class MpesaClient:
 
             ack = client.bill_update(BillUpdateRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
@@ -990,6 +1039,7 @@ class MpesaClient:
         """Retire one bill (docs/apis/bill-manager.md); ShortCode <-
         cfg.shortcode when empty. Carries no amount, so it never accrues.
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode

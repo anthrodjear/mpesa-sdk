@@ -58,6 +58,10 @@ class Clock:
     def advance(self, seconds):
         self.now += timedelta(seconds=seconds)
 
+    def monotonic(self):
+        """Monotonic seconds for the rate-limit gate (test double)."""
+        return (self.now - T0).total_seconds()
+
 
 # ---- Y1: forced failures advance the rate-limit clock -----------------------
 
@@ -111,8 +115,10 @@ def test_refused_refresh_does_not_advance_rate_limit_clock():
     """
     clock = Clock()
     session = FakeOAuthFail()
+    # The 3-in-5s gate is monotonic in production; inject a monotonic clock
+    # driven by the same test clock so advancing it can release the gate.
     tm = TokenManager(session, "https://sandbox.safaricom.co.ke",
-                      "k", "s", now=clock)
+                      "k", "s", now=clock, monotonic=clock.monotonic)
     # Arm the guard: three consecutive failures at T0, T0+1s, T0+2s.
     for _ in range(3):
         with pytest.raises(MpesaError):
