@@ -172,6 +172,43 @@ parse entry point for it — your `ResultURL` handler unmarshals the body itself
 SDK-side cap to audit there. Bound it yourself, e.g. by wrapping the request body in
 `http.MaxBytesReader` before `json.Unmarshal`, exactly as the callback parsers document.
 
+## Operator detection (opt-in security event sink)
+
+All three engines expose an opt-in, dependency-free sink for a fixed, non-secret
+event record. It is a detection aid, **not** a security control: the SDK never
+forwards raw callback bodies, bearer tokens, consumer keys/passkeys, URLs with
+query strings, MSISDNs, receipts or exact amounts into it.
+
+| Field | Meaning |
+|---|---|
+| `event` | One of the fixed names below |
+| `sdk` / `sdkVersion` | `"go"` / `"python"` / `"typescript"` plus the SDK version |
+| `timestampUTC` | UTC time of emission (RFC 3339 / ISO 8601 string) |
+| `sequence` | Monotonic counter, safe to use as an ordering key: per-client in Go, process-wide in Python and TypeScript |
+| `service` | Bucket name (e.g. `stk`, `b2c`, `b2b`, `tax`, `bill`, `oauth`, `callback`) |
+| `outcome` | e.g. `rejected`, `rate_limited`, `forced`, `retried` |
+| `statusCode` | HTTP status when one is known, otherwise absent/0 |
+| `gatewayErrorCode` | Daraja `errorCode` only (no `errorMessage`) when available |
+| `generation` | OAuth token generation, when the event relates to a token |
+| `amountBucket` | Coarse magnitude bucket, never an exact amount |
+
+Events: `callback_parse_rejected`, `callback_token_mismatch`, `refresh_forced`,
+`refresh_rate_limited`, `unauthorized_retry`, `daily_limit_rejected`,
+`transaction_limit_rejected`, `oversize_rejected`, `url_rejected`,
+`tls_pin_failed`. An engine that cannot observe a condition does not emit that
+event instead of inventing behaviour — Go emits all ten; Python emits nine
+(no `tls_pin_failed`: no pinning site exists); TypeScript emits eight (no
+`callback_token_mismatch` in the wired files and no `tls_pin_failed`, which is
+Go-only). See `contract/known-divergences.md` ("Security event sink coverage")
+for the per-engine detail.
+
+**Responsibility split.** The SDK emits the record into your callback and
+never writes to disk, logs, or the network itself. Your application owns
+sink registration, delivery, retention, alert thresholds and correlation with
+its own callback-outbox ledger. A sink exception is swallowed so it cannot
+turn a rejected request into an outage; alert on missing events as well as
+spikes, because a silent sink is indistinguishable from no attack.
+
 ## User-Facing Hardening Notes
 
 Brief guidance when integrating this SDK:

@@ -453,3 +453,29 @@ This supersedes the "60 s refresh-cadence floor" baseline recorded in the
 historical review reports and in `CHANGES.md:246`. Each engine's own auth
 tests pin its formula; there is no shared fixture because the value depends
 on the negotiated OAuth TTL, not on a gateway response body.
+
+## Security event sink coverage
+
+The opt-in `SecurityEvent` schema has the same 11 non-secret fields in all
+three engines, but the set of *emitted* event names differs because each
+engine can only observe its own decision points. This is deliberate: no engine
+fakes an event to look like parity.
+
+| Event | Go | Python | TypeScript |
+|---|---|---|---|
+| `callback_parse_rejected` | yes | yes | yes |
+| `callback_token_mismatch` | yes | yes | no — the token comparator lives in `callback-token.ts`, which has no sink wiring |
+| `refresh_forced` | yes | yes | yes |
+| `refresh_rate_limited` | yes | yes | yes |
+| `unauthorized_retry` | yes | yes | yes |
+| `daily_limit_rejected` | yes | yes | yes |
+| `transaction_limit_rejected` | yes | yes | yes |
+| `oversize_rejected` | yes | yes | yes |
+| `url_rejected` | yes | yes | yes |
+| `tls_pin_failed` | yes | no — no TLS pinning in Python | no — pinning is Go-only |
+
+Sequence scope also differs: Go's counter is per client, Python's and
+TypeScript's are process-wide. Consumers must not use `sequence` as a global
+ordering key across clients in the latter two engines. Sink registration is
+process-wide in Python/TypeScript, so the last explicit registration wins;
+constructing a client without a sink never clears another client's sink.
