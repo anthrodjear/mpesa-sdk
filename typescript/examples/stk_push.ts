@@ -56,12 +56,15 @@ async function main(): Promise<void> {
       );
     }
   } catch (err) {
+    // SECURITY.md: gateway error text is untrusted input at the log boundary.
+    // Log only structured, sanitized fields — never the raw message.
     if (err instanceof MpesaError) {
-      console.error(`\n✗ Daraja error: ${err.message}`);
-      if (err.errorCode) console.error(`  errorCode:    ${err.errorCode}`);
+      console.error(
+        `\n✗ Daraja error: ${err.name} (HTTP ${err.statusCode}, code ${err.errorCode ?? "n/a"})`,
+      );
       if (err.requestId) console.error(`  requestId:    ${err.requestId}`);
     } else {
-      console.error(`\n✗ Unexpected error: ${err}`);
+      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.name : "unknown error"}`);
     }
     process.exit(1);
   }

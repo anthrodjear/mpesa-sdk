@@ -59,10 +59,14 @@ async function main(): Promise<void> {
     // which is unsigned — cap its body and gate the endpoint.
     console.log("\n✓ ACK only — settle from the confirmation callback, never this ACK.");
   } catch (err) {
+    // SECURITY.md: gateway error text is untrusted input at the log boundary.
+    // Log only structured, sanitized fields — never the raw message.
     if (err instanceof MpesaError) {
-      console.error(`\n✗ Daraja error: ${err.message}`);
+      console.error(
+        `\n✗ Daraja error: ${err.name} (HTTP ${err.statusCode}, code ${err.errorCode ?? "n/a"})`,
+      );
     } else {
-      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.message : "unknown error"}`);
+      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.name : "unknown error"}`);
     }
     process.exit(1);
   }

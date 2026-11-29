@@ -77,10 +77,14 @@ async function main(): Promise<void> {
       console.log("INDETERMINATE — keep reconciling; never auto-refund.");
     }
   } catch (err) {
+    // SECURITY.md: gateway error text is untrusted input at the log boundary.
+    // Log only structured, sanitized fields — never the raw message.
     if (err instanceof MpesaError) {
-      console.error(`\n✗ Daraja error: ${err.message}`);
+      console.error(
+        `\n✗ Daraja error: ${err.name} (HTTP ${err.statusCode}, code ${err.errorCode ?? "n/a"})`,
+      );
     } else {
-      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.message : "unknown error"}`);
+      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.name : "unknown error"}`);
     }
     process.exit(1);
   }
