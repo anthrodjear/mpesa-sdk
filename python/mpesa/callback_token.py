@@ -8,7 +8,7 @@ proving the caller KNOWS the URL. It gates the ENDPOINT, NOT payload
 content; a hit never replaces settlement -- always settle by query
 bound to YOUR CheckoutRequestID record (forged callbacks parse fine)::
     resp = client.stk_query(STKQueryRequest(checkout_request_id=crid))
-    if resp.result_code == "0":
+    if resp.result_code == "0" and result.verify_amount(order.amount):
         mark_paid(order)   # settled by query, never by the bare hit
 Scrub access logs/APM traces (the token rides in URLs); rotate
 long-lived C2B registrations via an overlap window, retiring the old

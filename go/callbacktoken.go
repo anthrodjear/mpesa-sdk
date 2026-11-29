@@ -28,10 +28,15 @@
 //	    http.NotFound(w, r) // identical answer for wrong and unknown paths
 //	    return
 //	}
+//	cb, err := mpesa.ParseSTKCallback(rawBody)
+//	if err != nil || cb == nil {
+//	    http.NotFound(w, r) // malformed/oversize body: ACK or deny per your gateway policy
+//	    return
+//	}
 //	res, err := client.STKQuery(ctx, mpesa.STKQueryRequest{
-//	    CheckoutRequestID: checkoutRequestID,
+//	    CheckoutRequestID: cb.CheckoutRequestID,
 //	})
-//	if err == nil && res.Classify() == mpesa.ResultClassSuccess {
+//	if err == nil && res.Classify() == mpesa.ResultClassSuccess && cb.AmountMatches(storedOrderAmount) {
 //	    markPaid(orderID) // settled by query, never by the bare hit
 //	}
 

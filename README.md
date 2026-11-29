@@ -223,24 +223,24 @@ classifyResultCode("1037") === ResultClass.INDETERMINATE // canonical member nam
 
 Daraja POSTs the push outcome to your `CallBackURL`. Callbacks are **unsigned** — there is no signature to verify, so rank your controls: settle **only** via a query bound to your stored `CheckoutRequestID` (a forged body parses fine and never survives the round-trip); gate the endpoint with URL tokens (`new_callback_token()` / Go `NewCallbackToken()` / TS `newCallbackToken()`); bind on `CheckoutRequestID` for **dedup only — it authenticates nothing against forgery**; IP allowlists are defense-in-depth. Full threat model: [SECURITY.md](SECURITY.md).
 
-**Amounts are advisory too.** STK Query does not return an amount, so additionally require the callback's amount to equal the amount **your order stored**: `result.verify_amount(order.amount)` (Python), `res.AmountMatches(orderAmount)` (Go), or `result.amountMatches(order.amount)` (TypeScript). These helpers fail closed on absent, duplicate-key, non-positive, malformed or mismatched amounts. The plain `amount()` / `Amount()` accessors are display-grade, never settlement-grade. Settle-first in each language:
+**Amounts are advisory too.** STK Query does not return an amount, so additionally require the callback's amount to equal the amount **your order stored**: `result.verify_amount(order.amount)` (Python), `result.AmountMatches(orderAmount)` (Go), or `result.amountMatches(order.amount)` (TypeScript). Here `result` is the parsed STK callback for that CheckoutRequestID. These helpers fail closed on absent, duplicate-key, non-positive, malformed or mismatched amounts. The plain `amount()` / `Amount()` accessors are display-grade, never settlement-grade. Settle-first in each language:
 
 ```python
 resp = client.stk_query(STKQueryRequest(checkout_request_id=crid))
-if resp.result_code == "0":
+if resp.result_code == "0" and result.verify_amount(order.amount):
     settle(order)   # settled by query, never by the bare hit
 ```
 
 ```go
 res, err := c.STKQuery(ctx, mpesa.STKQueryRequest{CheckoutRequestID: crid})
-if err == nil && res.Classify() == mpesa.ResultClassSuccess {
+if err == nil && res.Classify() == mpesa.ResultClassSuccess && result.AmountMatches(orderAmount) {
     settle(order) // settled by query, never by the bare hit
 }
 ```
 
 ```ts
 const res = await client.stkQuery({ checkoutRequestID: crid });
-if (res.ResultCode === "0") settle(order); // stkQuery normalizes ResultCode to string; raw callback JSON may carry "0" or 0 — normalize with String(), never parseInt (the number arm fails)
+if (res.ResultCode === "0" && result.amountMatches(order.amount)) settle(order); // stkQuery normalizes ResultCode to string; raw callback JSON may carry "0" or 0 — normalize with String(), never parseInt (the number arm fails)
 ```
 
 Python has the most convenient parser:

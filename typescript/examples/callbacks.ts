@@ -61,8 +61,9 @@ async function main(): Promise<void> {
 
     // 2. SETTLE ONLY BY QUERY: stkQuery ResultCode "0" bound to YOUR stored
     //    CheckoutRequestID record. A parsed callback is never proof of payment.
+    const STORED_ORDER_AMOUNT = 100; // amount stored on YOUR order at checkout
     const query = await client.stkQuery({ checkoutRequestID: result.CheckoutRequestID });
-    if (String(query.ResultCode) === "0") {
+    if (String(query.ResultCode) === "0" && result.amountMatches(STORED_ORDER_AMOUNT)) {
       console.log("✓ Query confirms payment — settle now.");
     } else {
       console.log(`✗ Not settled (${query.ResultCode}): ${query.ResultDesc}`);
@@ -73,7 +74,7 @@ async function main(): Promise<void> {
     const asyncResult = parseAsyncResultBody(ASYNC_RESULT);
     console.log(`Async Result: code=${asyncResult.ResultCode} conv=${asyncResult.OriginatorConversationID}`);
     console.log(`  receipt=${asyncResult.transactionReceipt()} class=${asyncResult.classify()}`);
-    if (asyncResult.classify() === ResultClass.INCONCLUSIVE) {
+    if (asyncResult.classify() === ResultClass.INDETERMINATE) {
       console.log("INDETERMINATE — keep reconciling; never auto-refund.");
     }
   } catch (err) {
