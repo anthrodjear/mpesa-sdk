@@ -91,7 +91,13 @@ jobs:
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
-      token: ${{ steps.app-token.outputs.token || steps.pat-fallback.outputs.token || '' }}
+      # Only the App token crosses the job boundary. A repository secret
+      # cannot: GitHub skips job outputs that contain secret values
+      # ("Skip output 'token' since it may contain secret"), which left the
+      # downstream write jobs with an empty token. The temporary PAT is
+      # injected DIRECTLY into each write job's step env instead (see the
+      # WRITE_TOKEN/GH_TOKEN expressions there).
+      token: ${{ steps.app-token.outputs.token }}
     steps:
       - id: app-token
         # v3.4.0, pinned to the immutable commit behind the release tag.
@@ -106,28 +112,6 @@ jobs:
           # green-develop and main-push paths (ref move / PR creation).
           permission-contents: ${{ github.event_name == 'schedule' && 'read' || 'write' }}
           permission-pull-requests: ${{ github.event_name == 'schedule' && 'read' || 'write' }}
-
-      # TEMPORARY FALLBACK — remove once PROMOTE_APP_CLIENT_ID /
-      # PROMOTE_APP_PRIVATE_KEY are configured (tracked in SECURITY.md).
-      # Only runs when the App identity is absent. The PAT comes from the
-      # existing repo secret, is masked, and never appears in argv, a file,
-      # or a log. The scheduled path does NOT get a write PAT: it uses a
-      # read-only App token when configured, or the read-only GITHUB_TOKEN
-      # via the fallback in the promote job's GH_TOKEN expression.
-      - id: pat-fallback
-        if: ${{ vars.PROMOTE_APP_CLIENT_ID == '' && github.event_name != 'schedule' }}
-        shell: bash
-        env:
-          PROMOTE_PAT: ${{ secrets.PROMOTE_PAT }}
-        run: |
-          set -euo pipefail
-          if [ -z "$PROMOTE_PAT" ]; then
-            echo "::error::Neither the GitHub App (PROMOTE_APP_CLIENT_ID/PROMOTE_APP_PRIVATE_KEY) nor PROMOTE_PAT is configured; promotion cannot authenticate."
-            exit 1
-          fi
-          echo "::add-mask::$PROMOTE_PAT"
-          echo "::notice::Using temporary PROMOTE_PAT fallback; configure the GitHub App and remove this fallback."
-          echo "token=$PROMOTE_PAT" >> "$GITHUB_OUTPUT"
 
   promote:
     needs: mint-token
@@ -197,7 +181,7 @@ jobs:
         # a command-injection pattern. Referencing "$HEAD_BRANCH" cannot
         # inject.
         env:
-          GH_TOKEN: ${{ needs.mint-token.outputs.token || github.token }}
+          GH_TOKEN: ${{ needs.mint-token.outputs.token || (github.event_name == 'schedule' && github.token || secrets.PROMOTE_PAT) }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
@@ -720,7 +704,10 @@ jobs:
           # that could collide with GH_TOKEN. The write-capable token is
           # injected separately and only attached to the two write calls.
           GH_TOKEN: ${{ github.token }}
-          WRITE_TOKEN: ${{ needs.mint-token.outputs.token }}
+          # TEMPORARY PAT fallback: injected directly (never via a job
+          # output, which GitHub skips for secret values). Remove once the
+          # GitHub App is configured; the App token wins when present.
+          WRITE_TOKEN: ${{ needs.mint-token.outputs.token || secrets.PROMOTE_PAT }}
         run: |
           set -euo pipefail
 
