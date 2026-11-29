@@ -48,7 +48,20 @@ jobs:
           cd python
           python -m build
 
+      - name: Skip upload when this version is already on PyPI
+        id: pypi_check
+        shell: bash
+        run: |
+          version="$(cd python && python setup.py --version)"
+          if curl -fsS "https://pypi.org/pypi/mpesa-daraja-core/${version}/json" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Version ${version} is already on PyPI; skipping upload (filenames are immutable)."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish with trusted publishing
+        if: steps.pypi_check.outputs.exists != 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: python/dist/

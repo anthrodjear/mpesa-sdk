@@ -1,3 +1,9 @@
+# Unreleased
+
+- **Release workflow.** `publish-pypi.yml` now skips the upload when the version already exists on PyPI, so a rerun of a successful publish stays green instead of failing on an immutable filename. Documented in `CONTRIBUTING.md`.
+
+---
+
 # 0.9.0 (2026-11-29)
 
 - **First-run DX parity.** Go gains `ConfigFromEnv()` / `NewClientFromEnv()`, Python gains `MpesaClient.from_env()`, and TypeScript's `fromEnv()` now names every missing `MPESA_*` variable. All three error with the same `mpesa: missing required env var(s): …` shape and accept the documented environment spellings. Manual `Config` constructors are unchanged and never read the environment.

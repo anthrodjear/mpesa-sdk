@@ -81,3 +81,4 @@ The Python distribution is `mpesa-daraja-core`; its import package is `mpesa`. P
 - The job runs in the `pypi` GitHub environment. Configure that environment in repository settings with required reviewers; only maintainers who should be able to publish may approve it.
 - The PyPI trusted publisher is registered with owner `anthrodjear`, repository `mpesa-sdk`, workflow `publish-pypi.yml`, environment `pypi`, project `mpesa-daraja-core`.
 - `workflow_dispatch` allows an owner-triggered publish of the current checkout and skips the tag/version check.
+- Reruns are idempotent: if the version already exists on PyPI, the publish step is skipped with a log line instead of failing on PyPI's immutable-file rule. A genuinely failed first publish still attempts the upload.
