@@ -184,8 +184,8 @@ type _MpesaClientOptions       = MpesaClientOptions;
 type _TokenManagerOptions      = TokenManagerOptions;
 
 describe("barrel exports — VERSION", () => {
-  it('VERSION equals "0.8.1"', () => {
-    expect(VERSION).toBe("0.8.1");
+  it('VERSION equals "0.9.0"', () => {
+    expect(VERSION).toBe("0.9.0");
   });
 });
 

@@ -17,7 +17,7 @@ LONG_DESCRIPTION = Path(__file__).with_name("README.md").read_text(encoding="utf
 
 setup(
     name="mpesa-daraja-core",
-    version="0.8.1",
+    version="0.9.0",
     description=("M-Pesa Daraja SDK for Python — one hardened core shared with Go "
                  "and TypeScript under a single executable wire contract."),
     long_description=LONG_DESCRIPTION,

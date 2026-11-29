@@ -184,4 +184,4 @@ export type {
 
 // ── Version ─────────────────────────────────────────────────────────────
 /** SDK version — kept in sync with package.json. */
-export const VERSION = "0.8.1";
+export const VERSION = "0.9.0";
