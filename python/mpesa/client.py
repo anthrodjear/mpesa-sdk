@@ -51,7 +51,18 @@ from ._limits import MAX_BODY_BYTES as _MAX_RESPONSE_BYTES  # noqa: F401
 from ._limits import read_capped
 from .auth import TokenManager, _mark_not_dispatched, _not_dispatched
 from .coercion import safe_json_int
-from .config import Config
+from .config import (
+    Config,
+)
+from .config import (
+    amount_bucket as _amount_bucket,
+)
+from .config import (
+    configure_security_event_sink as _configure_security_event_sink,
+)
+from .config import (
+    emit_security_event as _emit_security_event,
+)
 from .enums import CommandID, Environment
 from .exceptions import MpesaError
 from .helpers import EAT, generate_password, new_originator_id
@@ -327,6 +338,12 @@ class MpesaClient:
             raise ValueError(
                 "mpesa: Config.consumer_key and Config.consumer_secret "
                 "are required")
+        # Opt-in telemetry: registering here (and only when configured)
+        # lets pure helpers with no Config in scope emit from their own
+        # detection sites. A client with no sink does not clear another
+        # client's registration.
+        if config.security_event_sink is not None:
+            _configure_security_event_sink(config.security_event_sink)
         self._cfg = config
         self._base_url = config.environment.base_url.rstrip("/")
         self._clock = config.now or _utc_now   # hoisted: no lambda per call
@@ -435,6 +452,25 @@ class MpesaClient:
         if closed:
             raise ClientClosedError("mpesa: client is closed")
 
+    def _validate_request(self, req: Any, service: str) -> None:
+        """Run the model's real validation and report ONLY its ceiling verdict.
+
+        The per-transaction ceiling is enforced by the request model
+        (``requests_sync._require_ceiling``), not here. Wrapping that existing
+        call lets telemetry observe the rejection without duplicating the
+        check, changing the exception, or mislabelling unrelated validation
+        errors: the exact phrase is emitted only by that ceiling helper.
+        """
+        try:
+            req.validate(self._limits)
+        except ValueError as exc:
+            if "per-transaction ceiling" in str(exc):
+                _emit_security_event(
+                    "transaction_limit_rejected", service=service,
+                    outcome="rejected",
+                    amount_bucket=_amount_bucket(getattr(req, "amount", None)))
+            raise
+
     def __enter__(self) -> "MpesaClient":
         return self
 
@@ -506,7 +542,10 @@ class MpesaClient:
                 self._daily_day, self._daily_used = day, {}
             used = self._daily_used.get(service, 0)
             if used + amount > ceiling:
-                raise ValueError(
+                # Build the error under the lock (the read/compare is
+                # atomic) but EMIT and raise after releasing it, so a slow
+                # sink cannot park another caller's accrual.
+                rejected = ValueError(
                     f"mpesa: {service} amount {amount} would take the running "
                     f"total to {used + amount} KES, over the {ceiling} KES "
                     f"per-day ceiling configured for this service "
@@ -515,8 +554,15 @@ class MpesaClient:
                     f"{service}=ServiceLimits(max_per_day=<KES>))) -- leave "
                     f"the field unset (None) to keep the Safaricom default, "
                     f"or set it to 0 to disable the daily ceiling")
-            self._daily_used[service] = used + amount
-            return day
+            else:
+                self._daily_used[service] = used + amount
+                return day
+        # Outside _daily_lock: exact amounts stay in the exception text only;
+        # the event carries just the coarse band.
+        _emit_security_event(
+            "daily_limit_rejected", service=service, outcome="rejected",
+            amount_bucket=_amount_bucket(amount))
+        raise rejected
 
     def _rollback_daily(self, service: str, amount: int,
                         accrual_day: "str | None") -> None:
@@ -638,6 +684,8 @@ class MpesaClient:
             # parity -- the SDK surfaces HTTP-level failures as
             # MpesaError, not as a bare ValueError that callers cannot
             # distinguish from a validation failure.
+            _emit_security_event(
+                "oversize_rejected", service="transport", outcome="rejected")
             raise MpesaError(
                 413, error_message=f"mpesa: {path} response {exc}") from exc
         content_type = response.headers.get("content-type", "")
@@ -682,6 +730,10 @@ class MpesaClient:
         if status_code == 401 and self._cfg.retry_on_unauthorized:
             probe = MpesaError.from_response(401, body, content_type)
             if probe.error_code == _ERR_INVALID_TOKEN:
+                _emit_security_event(
+                    "unauthorized_retry", service="transport",
+                    outcome="retry", status_code=401,
+                    gateway_error_code=_ERR_INVALID_TOKEN, generation=gen)
                 fresh = self._tokens.refresh_after_invalid_token(gen)
                 status_code, content_type, body = self._send(
                     fresh, "POST", path, payload, None)
@@ -706,7 +758,7 @@ class MpesaClient:
             req.business_short_code = self._cfg.shortcode
         if not req.party_b:
             req.party_b = req.business_short_code
-        req.validate(self._limits)
+        self._validate_request(req, "stk")
         # Derive password FIRST: generate_password can reject a blank passkey
         # or a naive injected clock. Accruing before that fallible step spent
         # the daily quota even though no request was ever dispatched.
@@ -741,7 +793,7 @@ class MpesaClient:
         req = dataclasses.replace(req)
         if not req.business_short_code:
             req.business_short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "stk")
         effective = req.business_short_code
         # Hand-built flat payload mirrors go/client.go stkQueryPayload:
         # BusinessShortCode participates in password derivation.
@@ -768,7 +820,7 @@ class MpesaClient:
             req.originator_conversation_id = new_originator_id()
         if not req.party_a:
             req.party_a = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "b2c")
         accrual_day = self._accrue_daily("b2c", req.amount)
         try:
             return self._post_model(B2C_PATH, req.to_payload(), B2CResponse,
@@ -794,7 +846,7 @@ class MpesaClient:
             req.command_id = CommandID.TX_STATUS_QUERY
         if not req.identifier_type:
             req.identifier_type = "4"
-        req.validate(self._limits)
+        self._validate_request(req, "default")
         return self._post_model(TX_STATUS_PATH, req.to_payload(),
                                 ConversationResponse)
 
@@ -814,7 +866,7 @@ class MpesaClient:
         req = dataclasses.replace(req)
         if not req.command_id:
             req.command_id = CommandID.REVERSAL
-        req.validate(self._limits)
+        self._validate_request(req, "reversal")
         accrual_day = self._accrue_daily("reversal", req.amount)
         try:
             return self._post_model(REVERSAL_PATH, req.to_payload(),
@@ -839,7 +891,7 @@ class MpesaClient:
             req.command_id = CommandID.ACCOUNT_BALANCE
         if not req.identifier_type:
             req.identifier_type = "4"
-        req.validate(self._limits)
+        self._validate_request(req, "default")
         return self._post_model(ACCOUNT_BALANCE_PATH, req.to_payload(),
                                 ConversationResponse)
 
@@ -855,7 +907,7 @@ class MpesaClient:
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "default")
         return self._post_model(C2B_REGISTER_PATH, req.to_payload(),
                                 C2BAckResponse)
 
@@ -871,7 +923,7 @@ class MpesaClient:
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "c2b")
         accrual_day = self._accrue_daily("c2b", req.amount)
         try:
             return self._post_model(C2B_SIMULATE_PATH, req.to_payload(),
@@ -900,7 +952,7 @@ class MpesaClient:
         """
         self._check_open()
         req = dataclasses.replace(req)
-        req.validate(self._limits)
+        self._validate_request(req, "qr")
         accrual_day = self._accrue_daily("qr", req.amount)
         try:
             return self._post_model(QR_CODE_PATH, req.to_payload(),
@@ -932,7 +984,7 @@ class MpesaClient:
             req.sender_identifier_type = "4"
         if not req.receiver_identifier_type:
             req.receiver_identifier_type = "4"
-        req.validate(self._limits)
+        self._validate_request(req, "b2b")
         accrual_day = self._accrue_daily("b2b", req.amount)
         try:
             return self._post_model(B2B_PAYMENT_PATH, req.to_payload(),
@@ -971,7 +1023,7 @@ class MpesaClient:
             req.sender_identifier_type = "4"
         if not req.receiver_identifier_type:
             req.receiver_identifier_type = "4"
-        req.validate(self._limits)
+        self._validate_request(req, "tax")
         accrual_day = self._accrue_daily("tax", req.amount)
         try:
             return self._post_model(TAX_REMITTANCE_PATH, req.to_payload(),
@@ -998,7 +1050,7 @@ class MpesaClient:
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "bill")
         accrual_day = self._accrue_daily("bill", req.amount)
         try:
             return self._post_model(BILL_REGISTER_PATH, req.to_payload(),
@@ -1016,7 +1068,7 @@ class MpesaClient:
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "default")
         return self._post_model(BILL_QUERY_PATH, req.to_payload(),
                                 BillAckResponse)
 
@@ -1037,7 +1089,7 @@ class MpesaClient:
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "bill")
         amount = req.amount
         accrual_day = (self._accrue_daily("bill", amount)
                        if amount else None)
@@ -1057,6 +1109,6 @@ class MpesaClient:
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "default")
         return self._post_model(BILL_DELETE_PATH, req.to_payload(),
                                 BillAckResponse)

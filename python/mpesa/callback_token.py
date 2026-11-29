@@ -17,6 +17,8 @@ token once traffic migrates."""
 import hmac
 import secrets
 
+from .config import emit_security_event as _emit_security_event
+
 __all__ = ["callback_token_equal", "new_callback_token"]
 
 #: 128 bits -- the floor for unguessable URL capabilities -- encoding to
@@ -57,8 +59,15 @@ def callback_token_equal(expected: str, provided: str) -> bool:
     of raising ``AttributeError`` on ``.encode()``: a forged or
     mis-wired callback must fail closed, never crash the endpoint.
     """
-    if not isinstance(expected, str) or not isinstance(provided, str):
-        return False
-    if not expected or not provided:
-        return False
-    return hmac.compare_digest(expected.encode(), provided.encode())
+    verdict = (
+        isinstance(expected, str) and isinstance(provided, str)
+        and bool(expected) and bool(provided)
+        and hmac.compare_digest(expected.encode(), provided.encode())
+    )
+    if not verdict:
+        # The comparison RESULT is telemetry-worthy; the operands are not.
+        # Neither token is ever copied into the event (they ride in URLs).
+        _emit_security_event(
+            "callback_token_mismatch", service="callback",
+            outcome="mismatch")
+    return verdict

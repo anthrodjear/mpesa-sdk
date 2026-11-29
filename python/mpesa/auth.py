@@ -31,6 +31,7 @@ import requests
 
 from ._limits import MAX_BODY_BYTES as _MAX_BODY_BYTES
 from ._limits import read_capped
+from .config import emit_security_event as _emit_security_event
 from .exceptions import MpesaError, RefreshRateLimitedError
 from .responses import OAuthToken
 
@@ -183,6 +184,10 @@ class TokenManager:
             raise ValueError("mpesa: credentials must be ASCII")
         normalized = base_url.rstrip("/")
         if normalized not in _TRUSTED_BASE_URLS:
+            # The rejected URL is never copied into the event: it may carry
+            # a query string or a confused-deputy host.
+            _emit_security_event(
+                "url_rejected", service="oauth", outcome="rejected")
             raise ValueError(
                 f"mpesa: refusing untrusted OAuth base_url {base_url!r} "
                 "(want https://sandbox.safaricom.co.ke or "
@@ -358,6 +363,10 @@ class TokenManager:
         falls through and leads its OWN forced attempt (``force=True``
         skips the gate).
         """
+        # Telemetry state is captured under the lock but emitted AFTER it:
+        # a slow sink must never park another thread on this mutex.
+        emit_forced = False
+        gen_at_claim: int | None = None
         while True:
             with self._lock:
                 adopted = recheck()
@@ -391,8 +400,16 @@ class TokenManager:
                 self._refreshing = True
                 refresh_round = _RefreshRound(forced=forced)
                 self._round = refresh_round
+                emit_forced = forced
+                gen_at_claim = self._gen
             break
 
+        if emit_forced:
+            # A forced round is exactly the 401.003.01 recovery path; a peer
+            # token adopted in recheck() claims no round and emits nothing.
+            _emit_security_event(
+                "refresh_forced", service="oauth", outcome="forced",
+                generation=gen_at_claim)
         try:
             token = self._refresh(force=forced)
         except BaseException as exc:
@@ -477,6 +494,8 @@ class TokenManager:
         # always `< 5s` and refused a perfectly legitimate refresh. Token
         # expiry below still uses the wall/injected clock -- only this
         # rate-limit window is monotonic.
+        rate_limited_error: RefreshRateLimitedError | None = None
+        gen_at_gate: int | None = None
         with self._lock:
             now_gate = self._monotonic()
             if not force:
@@ -485,14 +504,22 @@ class TokenManager:
                         and now_gate - self._last_attempt_mono
                         < _REFRESH_RATE_LIMIT_SECONDS):
                     elapsed = now_gate - self._last_attempt_mono
-                    raise RefreshRateLimitedError(
+                    gen_at_gate = self._gen
+                    rate_limited_error = RefreshRateLimitedError(
                         f"mpesa: refresh rate limited after {self._failures} "
                         f"consecutive failures (last attempt {elapsed:.3f}s "
                         f"ago, need {_REFRESH_RATE_LIMIT_SECONDS:.1f}s)")
-            self._last_attempt_mono = now_gate
-            # Wall-clock mirror: preserved for token-expiry parity and for
-            # existing callers/tests that read ``_last_attempt``.
-            self._last_attempt = self._now()
+            if rate_limited_error is None:
+                self._last_attempt_mono = now_gate
+                # Wall-clock mirror: preserved for token-expiry parity and
+                # for existing callers/tests that read ``_last_attempt``.
+                self._last_attempt = self._now()
+        if rate_limited_error is not None:
+            # Same gate, same exception; the emit happens OUTSIDE the lock.
+            _emit_security_event(
+                "refresh_rate_limited", service="oauth",
+                outcome="rate_limited", generation=gen_at_gate)
+            raise rate_limited_error
         try:
             auth = base64.b64encode(
                 f"{self._consumer_key}:{self._consumer_secret}".encode("latin-1"))
@@ -531,8 +558,15 @@ class TokenManager:
             # paths never leak it. The monotonic deadline above bounds the
             # TOTAL read: a trickling slowloris body under the byte cap still
             # raises TimeoutError before the budget expires.
-            body = read_capped(response, "oauth/v1/generate response",
-                               deadline=deadline)
+            try:
+                body = read_capped(response, "oauth/v1/generate response",
+                                   deadline=deadline)
+            except ValueError:
+                # read_capped's only ValueError is the byte-cap breach;
+                # TimeoutError is deliberately NOT reported as oversize.
+                _emit_security_event(
+                    "oversize_rejected", service="oauth", outcome="rejected")
+                raise
             if not 200 <= response.status_code <= 299:
                 content_type = response.headers.get("content-type", "")
                 raise MpesaError.from_response(

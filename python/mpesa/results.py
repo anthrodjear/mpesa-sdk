@@ -35,6 +35,7 @@ from ._limits import MAX_BODY_BYTES as _MAX_BODY_BYTES  # noqa: F401
 from ._limits import check_body_size as _check_body_size
 from .classification import ResultClass, classify_result_code
 from .coercion import coerce_amount, coerce_int, coerce_str, first_wins, safe_json_int
+from .config import emit_security_event as _emit_security_event
 
 __all__ = ["AsyncResult", "Parameter", "ReferenceItem", "BalanceSegment",
            "parse_balance_segments"]
@@ -179,21 +180,35 @@ class AsyncResult:
         errors naming every missing scalar), tolerant about TYPES.
         Bodies over 1 MiB (UTF-8 bytes) are rejected before parsing."""
         if isinstance(data, (bytes, bytearray, str)):
-            _check_body_size(data, "result body")
+            try:
+                _check_body_size(data, "result body")
+            except ValueError:
+                _emit_security_event(
+                    "oversize_rejected", service="result", outcome="rejected")
+                raise
         if isinstance(data, (bytes, bytearray)):
             data = data.decode("utf-8", errors="replace")
         if isinstance(data, str):
             try:
                 data = json.loads(data, parse_int=safe_json_int)
             except (ValueError, RecursionError) as exc:
+                _emit_security_event(
+                    "callback_parse_rejected", service="result",
+                    outcome="parse_error")
                 raise ValueError(
                     f"mpesa: unparseable result body "
                     f"({type(exc).__name__})") from None
         if not isinstance(data, dict):
+            _emit_security_event(
+                "callback_parse_rejected", service="result",
+                outcome="bad_shape")
             raise ValueError("mpesa: unexpected AsyncResult shape: "
                              "missing or malformed Result")
         inner = data.get("Result")
         if not isinstance(inner, dict):
+            _emit_security_event(
+                "callback_parse_rejected", service="result",
+                outcome="bad_shape")
             raise ValueError("mpesa: unexpected AsyncResult shape: "
                              "missing or malformed Result")
         wire = (("result_type", "ResultType"), ("result_code", "ResultCode"),
@@ -203,6 +218,9 @@ class AsyncResult:
                 ("transaction_id", "TransactionID"))
         missing = [key for _, key in wire if key not in inner]
         if missing:
+            _emit_security_event(
+                "callback_parse_rejected", service="result",
+                outcome="missing_keys")
             raise ValueError(f"mpesa: unexpected AsyncResult shape: "
                              f"missing {', '.join(missing)}")
         kwargs = {attr: (coerce_int(inner[key]) if attr == "result_type"
