@@ -1,0 +1,58 @@
+[build-system]
+# Pinned backend + wheel: a backend minor bump must not change what the
+# trusted publisher uploads. `python -m build` is pinned to 1.6.1 in
+# .github/workflows/publish-pypi.yml.
+requires = ["setuptools==80.9.0", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mpesa-daraja-core"
+version = "0.9.0"
+description = "M-Pesa Daraja SDK for Python — one hardened core shared with Go and TypeScript under a single executable wire contract."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "mpesa-sdk maintainers" }]
+keywords = ["mpesa", "daraja", "safaricom", "stk-push", "payments", "mobile-money", "kenya"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Office/Business :: Financial",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+  # >=2.32.4 fixes CVE-2024-35195 (verify=False persistence) and
+  # CVE-2024-47081 (netrc credential leak).
+  "requests>=2.32.4,<3",
+  "cryptography>=48.0.1,<51",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-cov>=6"]
+
+[project.urls]
+Source = "https://github.com/anthrodjear/mpesa-sdk"
+Issues = "https://github.com/anthrodjear/mpesa-sdk/issues"
+Changelog = "https://github.com/anthrodjear/mpesa-sdk/blob/main/CHANGES.md"
+
+# setup.py keeps the same version literal (the repo's parity gate and its
+# packaging docs tests read it); setuptools treats this file as authoritative.
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.packages.find]
+include = ["mpesa*"]
+exclude = ["tests*"]
+
+[tool.setuptools.package-data]
+mpesa = ["py.typed"]
+
+# Ensure the legal and changelog documents shipped in the sdist by MANIFEST.in
+# also land in the wheel, under a predictable docs path.
+[tool.setuptools.data-files]
+"share/doc/mpesa-daraja-core" = ["LICENSE", "CHANGES.md"]

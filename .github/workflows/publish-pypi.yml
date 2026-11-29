@@ -111,6 +111,9 @@ jobs:
         run: |
           set -euo pipefail
           cd python
+          # Deterministic metadata timestamps: use the tagged commit's time
+          # so rebuilding the same ref yields byte-identical artifacts.
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
           python -m build
 
       - name: Validate distributions with twine
