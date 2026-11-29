@@ -14,7 +14,6 @@ import (
 	"reflect"
 	"regexp"
 	"strconv"
-	"strings"
 	"unicode/utf8"
 )
 
@@ -241,13 +240,4 @@ func redactedWireMap(v any, fields ...string) map[string]any {
 	}
 	scrubRenderMap(m)
 	return m
-}
-
-// safeJoined joins parts with a single space after scrubbing each one. Used
-// by the whitelist renders on parsed callback/result objects.
-func safeJoined(parts ...string) string {
-	for i := range parts {
-		parts[i] = scrubPII(parts[i])
-	}
-	return strings.Join(parts, " ")
 }

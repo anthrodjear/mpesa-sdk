@@ -378,18 +378,33 @@ func TestSecurityEventTriggers(t *testing.T) {
 		if _, err := c.STKPush(ctx, validSTKPushRequest()); err != nil {
 			t.Fatalf("STKPush with one retry: %v", err)
 		}
-		first, second := rec.next(t), rec.next(t)
-		if first.Event != "unauthorized_retry" || first.Sequence != 1 ||
-			first.StatusCode != http.StatusUnauthorized || first.GatewayErrorCode != errCodeInvalidToken ||
-			first.Service != string(ServiceSTK) {
-			t.Errorf("retry event = %+v", first)
+		// The sink runs on its own goroutine per event, so delivery order is
+		// not guaranteed; assert by event name and check the sequence set.
+		events := map[string]SecurityEvent{}
+		for i := 0; i < 2; i++ {
+			ev := rec.next(t)
+			events[ev.Event] = ev
 		}
-		if second.Event != "refresh_forced" || second.Sequence != 2 ||
-			second.Service != "OAuth" || second.GatewayErrorCode != errCodeInvalidToken {
-			t.Errorf("forced event = %+v", second)
+		retry, ok := events["unauthorized_retry"]
+		if !ok {
+			t.Fatalf("missing unauthorized_retry event: %+v", events)
 		}
-		if first.Generation == 0 || first.Generation != second.Generation {
-			t.Errorf("generations = %d/%d, want equal non-zero", first.Generation, second.Generation)
+		forced, ok := events["refresh_forced"]
+		if !ok {
+			t.Fatalf("missing refresh_forced event: %+v", events)
+		}
+		if retry.StatusCode != http.StatusUnauthorized || retry.GatewayErrorCode != errCodeInvalidToken ||
+			retry.Service != string(ServiceSTK) {
+			t.Errorf("retry event = %+v", retry)
+		}
+		if forced.Service != "OAuth" || forced.GatewayErrorCode != errCodeInvalidToken {
+			t.Errorf("forced event = %+v", forced)
+		}
+		if !((retry.Sequence == 1 && forced.Sequence == 2) || (retry.Sequence == 2 && forced.Sequence == 1)) {
+			t.Errorf("sequences = %d/%d, want {1,2}", retry.Sequence, forced.Sequence)
+		}
+		if retry.Generation == 0 || retry.Generation != forced.Generation {
+			t.Errorf("generations = %d/%d, want equal non-zero", retry.Generation, forced.Generation)
 		}
 		rec.expectEmpty(t)
 	})
@@ -468,10 +483,10 @@ func TestNilSinkEmitsNothing(t *testing.T) {
 	// Exercise every wrapper that emits; none may allocate an event or bump
 	// the sequence when no sink is configured.
 	c.VerifyCallbackToken("a", "b")
-	c.ParseSTKCallback([]byte("{bad"))
-	c.ParseAsyncResultBody([]byte("{bad"))
-	c.ValidateCallbackURL("CallBackURL", "ftp://example.com/hook")
-	c.checkDaily(ServiceSTK, 60)
+	_, _ = c.ParseSTKCallback([]byte("{bad"))
+	_, _ = c.ParseAsyncResultBody([]byte("{bad"))
+	_ = c.ValidateCallbackURL("CallBackURL", "ftp://example.com/hook")
+	_, _ = c.checkDaily(ServiceSTK, 60)
 	req := validSTKPushRequest()
 	req.Amount = 300000
 	_, _ = c.STKPush(context.Background(), req)
