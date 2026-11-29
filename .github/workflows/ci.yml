@@ -128,6 +128,43 @@ jobs:
           echo "All version literals (incl. package-lock.json) agree: $first"
         working-directory: python
 
+      - name: Published registry parity (informational)
+        # The repository's five literals agree, but publication is a separate,
+        # explicitly authorised act. Report the three live registry versions so
+        # a lag (npm 0.8.1 / no go/v0.9.0 while PyPI is 0.9.0) is visible on
+        # every run instead of silently drifting. Informational only: registry
+        # availability must not fail unrelated PRs.
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          expected="$(grep -oP 'version="\K[^"]+' setup.py)"
+          fetch() { curl -fsS --max-time 15 "$1" || echo '{"unavailable":true}'; }
+          pypi="$(fetch https://pypi.org/pypi/mpesa-daraja-core/json | python3 -c 'import json,sys
+          d=json.load(sys.stdin)
+          print(d.get("info",{}).get("version","unavailable"))')"
+          npm_latest="$(fetch https://registry.npmjs.org/@mpesa-sdk/core | python3 -c 'import json,sys
+          d=json.load(sys.stdin)
+          print(d.get("dist-tags",{}).get("latest","unavailable"))')"
+          go_latest="$(fetch https://proxy.golang.org/github.com/anthrodjear/mpesa-sdk/go/@latest | python3 -c 'import json,sys
+          d=json.load(sys.stdin)
+          print(d.get("Version","unavailable"))')"
+          go_latest="${go_latest#v}"
+          diverged=0
+          for entry in "PyPI:$pypi" "npm:$npm_latest" "Go:$go_latest"; do
+            registry="${entry%%:*}"
+            version="${entry#*:}"
+            if [ "$version" != "$expected" ]; then
+              echo "::warning::$registry publishes $version; repository version is $expected"
+              diverged=1
+            else
+              echo "$registry is in sync at $version"
+            fi
+          done
+          if [ "$diverged" -eq 1 ]; then
+            echo "::notice::Publication is an explicit owner action; see SECURITY.md (release and tag contract)."
+          fi
+        working-directory: python
+
   typescript:
     runs-on: ubuntu-latest
     steps:

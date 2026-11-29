@@ -1,0 +1,435 @@
+name: Publish to npm
+
+# Trusted publishing: no npm token is stored in this repository. There is no
+# NPM_TOKEN and no NODE_AUTH_TOKEN secret to leak, rotate or over-scope - the
+# `publish` job authenticates to npmjs.com with a short-lived OIDC token minted
+# for this workflow run. Provenance attestations are generated from the same
+# token, so a published version can be traced to this workflow and this commit.
+#
+# Register the publisher once, on npmjs.com, under package @mpesa-sdk/core ->
+# Publishing access -> Trusted Publisher -> GitHub Actions:
+#   Organization or user : anthrodjear
+#   Repository           : mpesa-sdk
+#   Workflow filename    : publish-npm.yml   (filename ONLY, not the path)
+#   Environment name     : npm               (must match the job `environment`)
+#   Allowed actions      : npm publish       (direct publishing must be allowed)
+# Those values are case-sensitive and npm does not verify them when saving, so
+# check them against this file. Until that configuration exists the publish
+# step fails with an authentication error - it never falls back to a token.
+#
+# npm provenance requirements (docs.npmjs.com):
+#   - GitHub-hosted runner (ubuntu-latest), never self-hosted
+#   - npm CLI >= 11.5.1 (Node >= 22.14.0) - installed explicitly below
+#   - public package published from a public repository - both true here
+#   - package.json "repository" matches the publishing repository (case-sensitive)
+# Only the `publish` job receives `id-token: write`; build steps never see OIDC.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release to publish, e.g. 0.9.0 (strict X.Y.Z; must equal typescript/package.json and have a vX.Y.Z tag)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Serialize runs for the same version so a second run cannot race the first
+# into a duplicate (immutable) npm upload. Same shape as publish-pypi.yml.
+concurrency:
+  group: npm-publish-${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and verify the npm tarball
+    runs-on: ubuntu-latest
+    # Deliberately no `environment:` and no `id-token: write` here. This job
+    # runs npm ci, which executes devDependency install scripts over whatever
+    # the tag points at - if it could mint an OIDC token, a compromised
+    # dependency would have a publishing credential, not just sandboxed code
+    # execution. The publish credential is minted in the second job only.
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+      ref: ${{ steps.validate.outputs.ref }}
+      tarball: ${{ steps.pack.outputs.tarball }}
+      integrity: ${{ steps.pack.outputs.integrity }}
+      shasum: ${{ steps.pack.outputs.shasum }}
+    steps:
+      - name: Resolve and validate release version
+        id: validate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+          else
+            case "$REF_NAME" in
+              v*) version="${REF_NAME#v}" ;;
+              *) echo "Only vX.Y.Z tag pushes trigger a publish" >&2; exit 1 ;;
+            esac
+          fi
+
+          # Strict X.Y.Z only. Rejects v/0.9.0, v0.9, v1.0.0rc1, spaces, etc.
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '$version': expected X.Y.Z" >&2
+            exit 1
+          fi
+
+          tag="v${version}"
+          # The tag must exist in the remote for EVERY trigger, including manual,
+          # so a dispatch cannot publish a ref that was never tagged.
+          if ! remote_refs="$(git ls-remote --exit-code --refs \
+              "${SERVER_URL}/${REPOSITORY}.git" "refs/tags/${tag}")"; then
+            echo "Missing tag refs/tags/${tag}" >&2
+            exit 1
+          fi
+          if [ -z "$remote_refs" ] || \
+             [ "$(printf '%s\n' "$remote_refs" | awk 'NR == 1 { print $2 }')" != "refs/tags/${tag}" ]; then
+            echo "Tag refs/tags/${tag} could not be verified" >&2
+            exit 1
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the validated tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.validate.outputs.ref }}
+          # Nothing in this workflow pushes, and leaving the runner's
+          # GITHUB_TOKEN in .git/config would hand that credential to every
+          # install script `npm ci` executes below.
+          persist-credentials: false
+
+      - name: Set up Node (release toolchain, no cache)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          # Node 24 satisfies npm's Node >= 22.14.0 requirement for trusted
+          # publishing; the CLI itself is pinned separately below because the
+          # bundled npm lags.
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          # Never cache in a release build: a cached dependency tree is not a
+          # reproducible one, and a provenance attestation should describe what
+          # this run actually installed.
+          package-manager-cache: false
+
+      - name: Install npm CLI pinned (>= 11.5.1 is required for trusted publishing)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pinned range rather than `npm@latest`, for the same reason every
+          # other tool in this repository is pinned: a new major could change
+          # publishing behaviour without a commit here. 11.5.1 is the first
+          # release that performs the OIDC trusted-publishing exchange.
+          npm install --global "npm@^11.5.1"
+          npm --version
+
+      - name: Assert the package version matches the release
+        shell: bash
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          # npm pkg get would work too, but its output is a JSON-quoted string.
+          actual="$(node -p "JSON.parse(require('fs').readFileSync('typescript/package.json','utf8')).version")"
+          if [ "$actual" != "$VERSION" ]; then
+            echo "typescript/package.json version '${actual}' does not match release '${VERSION}'" >&2
+            exit 1
+          fi
+          echo "typescript/package.json version matches the release: ${VERSION}"
+
+      - name: Install locked dependencies
+        run: npm ci
+        working-directory: typescript
+
+      - name: Build (compile dist/)
+        run: npm run build
+        working-directory: typescript
+
+      - name: Typecheck and test (packed from a green tree)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd typescript
+          # Same suite ci.yml runs. Cheap, and it stops a release from being
+          # cut from a tree that no longer compiles or tests clean.
+          npm run typecheck
+          npm test
+
+      - name: Assert the published entry points exist in the build output
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd typescript
+          # The exports map is what consumers resolve. Every path it names -
+          # via main, types and every exports condition - must exist in the
+          # tarball, or a consumer gets a resolution error after release.
+          node - <<'NODE'
+          const fs = require("fs");
+
+          const manifest = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const paths = new Set();
+          const walk = (value) => {
+            if (typeof value === "string") {
+              paths.add(value);
+            } else if (value && typeof value === "object") {
+              Object.values(value).forEach(walk);
+            }
+          };
+          for (const field of ["main", "types", "exports"]) {
+            if (manifest[field] !== undefined) walk(manifest[field]);
+          }
+
+          console.log("exports map: " + JSON.stringify(manifest.exports));
+          console.log("main: " + manifest.main + " | types: " + manifest.types);
+
+          const missing = [...paths].filter((p) => {
+            if (!p.startsWith("./")) {
+              console.error("entry point is not a relative path: " + p);
+              return true;
+            }
+            return !fs.existsSync(p.replace(/^\.\//, ""));
+          });
+          if (missing.length) {
+            console.error("entry points missing from the build output: " + missing.join(", "));
+            process.exit(1);
+          }
+          console.log("entry points verified: " + [...paths].sort().join(", "));
+          NODE
+
+      - name: Pack the tarball and record its digest
+        id: pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd typescript
+          # --json reports name/version/filename/integrity/shasum for the bytes
+          # actually packed. Those exact bytes are what gets uploaded and what
+          # the publish job digests, so the idempotency check compares against
+          # the artifact, not against a second pack.
+          npm pack --json > "${RUNNER_TEMP}/npm-pack.json"
+          tarball="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP + '/npm-pack.json','utf8'))[0].filename")"
+          integrity="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP + '/npm-pack.json','utf8'))[0].integrity")"
+          shasum="$(node -p "JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP + '/npm-pack.json','utf8'))[0].shasum")"
+
+          for value in "$tarball" "$integrity" "$shasum"; do
+            if [ -z "$value" ]; then
+              echo "npm pack did not report the tarball metadata" >&2
+              exit 1
+            fi
+          done
+          if [ ! -f "typescript/${tarball}" ]; then
+            echo "expected tarball typescript/${tarball} was not produced" >&2
+            exit 1
+          fi
+
+          # A shipping tarball must carry the compiled entry points, the
+          # manifest itself and the two files npm always adds by hand.
+          contents="$(node -p "JSON.stringify(JSON.parse(require('fs').readFileSync(process.env.RUNNER_TEMP + '/npm-pack.json','utf8'))[0].files.map(f => f.path).filter(p => p === 'package.json' || p === 'README.md' || p === 'LICENSE' || /^dist\/[^/]+$/.test(p)))")"
+          echo "tarball: typescript/${tarball}"
+          echo "  integrity: ${integrity}"
+          echo "  shasum:    ${shasum}"
+          echo "  contents:  ${contents}"
+
+          echo "tarball=typescript/${tarball}" >> "$GITHUB_OUTPUT"
+          echo "integrity=${integrity}" >> "$GITHUB_OUTPUT"
+          echo "shasum=${shasum}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: npm-dist
+          path: typescript/*.tgz
+          if-no-files-found: error
+
+  publish:
+    name: Publish to npm
+    needs: build
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      # The only job that can mint an OIDC token. It grants nothing else: it
+      # cannot read secrets, write to the repository or trigger workflows.
+      id-token: write
+    steps:
+      # The tarball is published by path, so this checkout is not needed to
+      # build it. It exists because npm binds the provenance attestation to the
+      # repository, ref and commit the publish claims, and having the real git
+      # context in the working directory makes that binding (and any registry
+      # validation of it) unambiguous. No credential is left behind.
+      - name: Check out the validated tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.build.outputs.ref }}
+          persist-credentials: false
+
+      - name: Set up Node (publish toolchain, no cache)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Install npm CLI pinned (>= 11.5.1 is required for trusted publishing)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Same pinned CLI as the build job: the version that performs the
+          # OIDC exchange must be pinned, not whatever the runner ships.
+          npm install --global "npm@^11.5.1"
+          npm --version
+
+      - name: Download the verified tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: npm-dist
+          path: npm-dist
+
+      - name: Skip publishing only when the registry copy is byte-identical
+        id: npm_check
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          BUILD_INTEGRITY: ${{ needs.build.outputs.integrity }}
+          BUILD_SHASUM: ${{ needs.build.outputs.shasum }}
+          BUILD_TARBALL: ${{ needs.build.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          package="@mpesa-sdk/core"
+          tarball="./npm-dist/$(basename "${BUILD_TARBALL}")"
+
+          if [ ! -f "$tarball" ]; then
+            echo "Missing artifact file ${tarball}" >&2
+            exit 1
+          fi
+
+          # Recompute the digest from the bytes we are about to upload. The
+          # build job's value is reported, never trusted: the artifact crossed
+          # an upload/download boundary, so a digest that changed in between
+          # must fail here rather than be published or silently skipped.
+          local_integrity="$(node -p 'const c=require("crypto"),f=require("fs");"sha512-"+c.createHash("sha512").update(f.readFileSync(process.argv[1])).digest("base64")' "$tarball")"
+          local_shasum="$(node -p 'const c=require("crypto"),f=require("fs");c.createHash("sha1").update(f.readFileSync(process.argv[1])).digest("hex")' "$tarball")"
+          if [ "$local_integrity" != "$BUILD_INTEGRITY" ] || [ "$local_shasum" != "$BUILD_SHASUM" ]; then
+            echo "Artifact digest changed between build and publish" >&2
+            echo "  build:  ${BUILD_INTEGRITY} ${BUILD_SHASUM}" >&2
+            echo "  upload: ${local_integrity} ${local_shasum}" >&2
+            exit 1
+          fi
+
+          # 1. What is published right now? A missing package is the normal
+          #    first-release case; anything else than 404 is treated as an
+          #    error rather than as "not published".
+          errors="$(mktemp)"
+          if ! published_latest="$(npm view "$package" dist-tags.latest 2>"$errors")"; then
+            if grep -q 'npm error 404' "$errors"; then
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+              echo "Package ${package} is not on npm yet."
+              exit 0
+            fi
+            echo "npm view failed for an unexpected reason:" >&2
+            cat "$errors" >&2
+            exit 1
+          fi
+          echo "npm dist-tags.latest is currently ${published_latest} (release ${VERSION})"
+          # Warn, do not fail: npm only moves the `latest` dist-tag forward, so
+          # publishing an older version than the current latest leaves `latest`
+          # pointing at the previous release. That is sometimes wanted (a patch
+          # of an older line) and usually not, so it is surfaced rather than
+          # silently accepted.
+          if [ "$published_latest" != "$VERSION" ]; then
+            echo "::warning::dist-tags.latest is ${published_latest}, not ${VERSION}. Publishing ${VERSION} will NOT move the latest tag; npm only advances latest forward. Remediation: retag vX.Y.Z with X.Y.Z greater than ${published_latest}, or run 'npm dist-tag add @mpesa-sdk/core@${VERSION} latest' explicitly after a deliberate back-release."
+          fi
+
+          # 2. Is this exact version already published?
+          if ! published="$(npm view "$package@${VERSION}" dist.integrity dist.shasum --json 2>"$errors")"; then
+            if grep -q 'npm error 404' "$errors"; then
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+              echo "Version ${VERSION} is not on npm yet."
+              exit 0
+            fi
+            echo "npm view failed for an unexpected reason:" >&2
+            cat "$errors" >&2
+            exit 1
+          fi
+
+          remote_integrity="$(node -p "JSON.parse(process.argv[1])['dist.integrity']" "$published")"
+          remote_shasum="$(node -p "JSON.parse(process.argv[1])['dist.shasum']" "$published")"
+
+          # npm versions are immutable. Identical bytes mean an earlier run
+          # already published this tarball, so re-running is a safe no-op;
+          # different bytes mean the registry holds something we did not
+          # build, which must stop the release, not overwrite it.
+          if [ "$local_integrity" = "$remote_integrity" ] && [ "$local_shasum" = "$remote_shasum" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Version ${VERSION} is already on npm byte-for-byte; skipping publish."
+            exit 0
+          fi
+
+          echo "Version ${VERSION} is on npm with different bytes - refusing to publish." >&2
+          echo "  npm:    ${remote_integrity} ${remote_shasum}" >&2
+          echo "  local:  ${local_integrity} ${local_shasum}" >&2
+          echo "npm versions are immutable, so this cannot be an overwrite." >&2
+          echo "Remediation: retag a NEW version (vX.Y.Z+1) and rerun, or delete" >&2
+          echo "and rebuild the offending release on npmjs.com if the published" >&2
+          echo "tarball is genuinely wrong." >&2
+          exit 1
+
+      - name: Publish with trusted publishing (OIDC, no token)
+        if: steps.npm_check.outputs.exists != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          BUILD_TARBALL: ${{ needs.build.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          tarball="./npm-dist/$(basename "${BUILD_TARBALL}")"
+          # Fail loudly if we are about to publish an already-published
+          # version instead of letting the registry reject the upload.
+          if npm view "@mpesa-sdk/core@${VERSION}" version >/dev/null 2>&1; then
+            echo "Version ${VERSION} is already on npm; aborting publish." >&2
+            exit 1
+          fi
+          # The exact bytes the build job packed and this job digested.
+          # --access public: the package is scoped, and the first publish of a
+          # scoped package defaults to restricted without it. --provenance is
+          # also set in package.json publishConfig; passing it keeps the
+          # intent visible at the call site.
+          npm publish "$tarball" --provenance --access public
+
+      - name: Verify the published copy is the bytes we built
+        if: steps.npm_check.outputs.exists != 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          BUILD_INTEGRITY: ${{ needs.build.outputs.integrity }}
+          BUILD_SHASUM: ${{ needs.build.outputs.shasum }}
+          BUILD_TARBALL: ${{ needs.build.outputs.tarball }}
+        run: |
+          set -euo pipefail
+          published="$(npm view "@mpesa-sdk/core@${VERSION}" dist.integrity dist.shasum --json)"
+          remote_integrity="$(node -p "JSON.parse(process.argv[1])['dist.integrity']" "$published")"
+          remote_shasum="$(node -p "JSON.parse(process.argv[1])['dist.shasum']" "$published")"
+          if [ "$remote_integrity" != "$BUILD_INTEGRITY" ] || [ "$remote_shasum" != "$BUILD_SHASUM" ]; then
+            echo "Published tarball differs from the built one" >&2
+            echo "  npm:   ${remote_integrity} ${remote_shasum}" >&2
+            echo "  built: ${BUILD_INTEGRITY} ${BUILD_SHASUM}" >&2
+            exit 1
+          fi
+          echo "Published @mpesa-sdk/core@${VERSION} is byte-identical to the built tarball."
+          echo "Verify the provenance attestation with: npm audit signatures"

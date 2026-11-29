@@ -106,6 +106,13 @@ Actions bumps from Dependabot are never auto-merged (see above).
   not repeat, imitate, or promote it.
 - Cut a release tag **from `main` only**, after the automated `develop` →
   `main` promotion has completed. Never tag a `develop` commit.
+- A tag alone is **not** a publication: PyPI and npm publishing are separate,
+  explicitly authorised owner actions. `publish-npm.yml` uses npm trusted
+  publishing (OIDC, `npm publish --provenance`, environment `npm`); no
+  `NPM_TOKEN` is stored in the repository. Both publish workflows require an
+  existing `vX.Y.Z` tag and a version equal to the checked-in literals, and
+  skip only on a byte-identical registry artifact. `go/vX.Y.Z` is likewise a
+  deliberate owner action; CI reports registry lag informationally.
 
 ## Engine scope of the security controls
 
