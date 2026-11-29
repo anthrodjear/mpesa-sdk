@@ -40,7 +40,7 @@ Four jobs run on pushes to `develop` **and `main`**, and on PRs into `develop` o
 
 Do not rename the `required` or `flow` jobs, add a `name:` override, or add `push`/`workflow_run`/`workflow_dispatch` triggers to [`required-checks.yml`](.github/workflows/required-checks.yml) or [`branch-policy.yml`](.github/workflows/branch-policy.yml). Do not add `uses:` steps to the promotion, reverse-sync or Dependabot-merge jobs — their token is deliberately scoped to a single step.
 
-Promotion to `main` is automated by [`promote.yml`](.github/workflows/promote.yml) on green `develop` CI. It uses `--merge` (not squash) and a short-lived GitHub App installation token (`PROMOTE_APP_CLIENT_ID` / `PROMOTE_APP_PRIVATE_KEY`), not a long-lived PAT; see [SECURITY.md](SECURITY.md#release-automation). A push to `main` also drives a reverse-sync that fast-forwards `develop` only when it is a clean ancestor, or opens a sync PR on divergence. Do not hand-merge to `main` and do not change those workflow guards.
+Promotion to `main` is automated by [`promote.yml`](.github/workflows/promote.yml) on green `develop` CI. It uses `--merge` (not squash) and a short-lived GitHub App installation token (`PROMOTE_APP_CLIENT_ID` / `PROMOTE_APP_PRIVATE_KEY`). **Temporary:** while the App is not configured, `promote.yml` falls back to the existing `PROMOTE_PAT` secret (masked, non-scheduled paths only); see [SECURITY.md](SECURITY.md#release-automation) for the owner action to remove it. A push to `main` also drives a reverse-sync that fast-forwards `develop` only when it is a clean ancestor, or opens a sync PR on divergence. Do not hand-merge to `main` and do not change those workflow guards.
 
 ## Changing behaviour or contracts
 
