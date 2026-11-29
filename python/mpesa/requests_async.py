@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._redaction import safe_repr
 from .enums import RECEIVER_IDENTIFIER_ORG, CommandID
 from .limits import TransactionLimits
 from .requests_sync import (
@@ -64,8 +65,14 @@ _B2B_COMMANDS = {CommandID.BUSINESS_PAY_BILL.value,
 
 
 def _safe(model: Any, *shown: str) -> str:
-    """Shared credential-safe renderer used by every async model's repr."""
-    body = ", ".join(f"{name}={getattr(model, name)!r}" for name in shown)
+    """Shared credential-safe renderer used by every async model's repr.
+
+    PII fields (``PartyB``, ``msisdn``) are simply absent from *shown*;
+    every remaining value is still scrubbed, because a hostile number or
+    receipt token can land in any whitelisted field.
+    """
+    body = ", ".join(f"{name}={safe_repr(getattr(model, name))}"
+                     for name in shown)
     return f"<{type(model).__name__}({body}, credentials=REDACTED)>"
 
 
@@ -102,7 +109,8 @@ class B2CPayoutRequest:
     def __repr__(self) -> str:
         return _safe(self, "party_a", "amount")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         """Constraint parity with Go Validate(); normalizes PartyB.
 
         Daraja contract on OriginatorConversationID: REQUIRED at validate
@@ -133,8 +141,9 @@ class B2CPayoutRequest:
         self.party_a = _shortcode("PartyA", self.party_a)
         self.party_b = _phone("PartyB", self.party_b)
         self.remarks = _free_text("B2C Remarks", self.remarks, 100, minimum=2)
-        _url("QueueTimeOutURL", self.queue_time_out_url)
-        _url("ResultURL", self.result_url)
+        _url("QueueTimeOutURL", self.queue_time_out_url,
+             require_https=require_https)
+        _url("ResultURL", self.result_url, require_https=require_https)
         self._validated = True
 
     def to_payload(self) -> dict[str, Any]:
@@ -182,7 +191,8 @@ class TransactionStatusRequest:
     def __repr__(self) -> str:
         return _safe(self, "transaction_id", "original_conversation_id")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         self.transaction_id = self.transaction_id.strip()
         self.original_conversation_id = self.original_conversation_id.strip()
         if not self.transaction_id and not self.original_conversation_id:
@@ -213,8 +223,9 @@ class TransactionStatusRequest:
         if self.identifier_type:
             _printable("IdentifierType", self.identifier_type, 12)
         self.remarks = _free_text("Remarks", self.remarks, 100)
-        _url("ResultURL", self.result_url)
-        _url("QueueTimeOutURL", self.queue_time_out_url)
+        _url("ResultURL", self.result_url, require_https=require_https)
+        _url("QueueTimeOutURL", self.queue_time_out_url,
+             require_https=require_https)
         self._validated = True
 
     def to_payload(self) -> dict[str, Any]:
@@ -261,7 +272,8 @@ class ReversalRequest:
     def __repr__(self) -> str:
         return _safe(self, "transaction_id", "amount")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         cmd = _enum_value(self.command_id)
         if cmd and cmd != CommandID.REVERSAL.value:
             raise ValueError("mpesa: Reversal CommandID must be TransactionReversal")
@@ -282,8 +294,9 @@ class ReversalRequest:
             _printable("ReceiverIdentifierType", self.receiver_identifier_type, 12)
         self.remarks = _free_text(
             "Reversal Remarks", self.remarks, 100, minimum=2)
-        _url("ResultURL", self.result_url)
-        _url("QueueTimeOutURL", self.queue_time_out_url)
+        _url("ResultURL", self.result_url, require_https=require_https)
+        _url("QueueTimeOutURL", self.queue_time_out_url,
+             require_https=require_https)
         self._validated = True
 
     def to_payload(self) -> dict[str, Any]:
@@ -328,7 +341,8 @@ class AccountBalanceRequest:
     def __repr__(self) -> str:
         return _safe(self, "party_a")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         # No amount (a balance query reports one, it never sends one):
         # ``limits`` is accepted only so the client can call
         # validate(limits=...) uniformly across every model.
@@ -345,8 +359,9 @@ class AccountBalanceRequest:
         if self.identifier_type:
             _printable("IdentifierType", self.identifier_type, 12)
         self.remarks = _free_text("Remarks", self.remarks, 100)
-        _url("QueueTimeOutURL", self.queue_time_out_url)
-        _url("ResultURL", self.result_url)
+        _url("QueueTimeOutURL", self.queue_time_out_url,
+             require_https=require_https)
+        _url("ResultURL", self.result_url, require_https=require_https)
         self._validated = True
 
     def to_payload(self) -> dict[str, Any]:
@@ -408,7 +423,8 @@ class B2BRequest:
     def __repr__(self) -> str:
         return _safe(self, "party_a", "amount")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         """Constraint parity with the Go Validate(); ``limits`` supplies
         the ``b2b`` tier ceiling (see :mod:`mpesa.limits`).
         """
@@ -446,8 +462,9 @@ class B2BRequest:
                        self.receiver_identifier_type, 12)
         else:
             self.receiver_identifier_type = "4"
-        _url("QueueTimeOutURL", self.queue_time_out_url)
-        _url("ResultURL", self.result_url)
+        _url("QueueTimeOutURL", self.queue_time_out_url,
+             require_https=require_https)
+        _url("ResultURL", self.result_url, require_https=require_https)
         self._validated = True
 
     def to_payload(self) -> dict[str, Any]:
@@ -517,7 +534,8 @@ class TaxRemittanceRequest:
         # secret and is deliberately NOT whitelisted here.
         return _safe(self, "party_a", "amount", "tax_period")
 
-    def validate(self, limits: "TransactionLimits | None" = None) -> None:
+    def validate(self, limits: "TransactionLimits | None" = None,
+                 *, require_https: bool = False) -> None:
         """The B2B core with ``CommandID`` pinned and ``limits`` supplying
         the ``tax`` tier ceiling.
         """
@@ -558,8 +576,9 @@ class TaxRemittanceRequest:
                        self.receiver_identifier_type, 12)
         else:
             self.receiver_identifier_type = "4"
-        _url("QueueTimeOutURL", self.queue_time_out_url)
-        _url("ResultURL", self.result_url)
+        _url("QueueTimeOutURL", self.queue_time_out_url,
+             require_https=require_https)
+        _url("ResultURL", self.result_url, require_https=require_https)
         self._validated = True
 
     def to_payload(self) -> dict[str, Any]:

@@ -216,3 +216,16 @@ def test_post_init_accepts_valid_shortcode(valid_shortcode):
 def test_post_init_allows_empty_shortcode():
     cfg = Config(shortcode="")
     assert cfg.shortcode == ""
+
+
+def test_post_init_allows_empty_passkey():
+    cfg = Config(passkey="")
+    assert cfg.passkey == ""
+
+
+def test_empty_shortcode_and_passkey_construction_allowed():
+    """Empty shortcode/passkey are legal; required lazily at endpoints."""
+    cfg = Config(consumer_key="k", consumer_secret="s",
+                 shortcode="", passkey="")
+    assert cfg.shortcode == ""
+    assert cfg.passkey == ""

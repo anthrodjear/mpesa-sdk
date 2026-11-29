@@ -26,13 +26,13 @@ const stkCallback = `{"Body":{"stkCallback":{` +
 	`"CheckoutRequestID":"ws_CO_191220191020363925",` +
 	`"ResultCode":0,"ResultDesc":"success",` +
 	`"CallbackMetadata":{"Item":[{"Name":"Amount","Value":100},` +
-	`{"Name":"MpesaReceiptNumber","Value":"NLJ7RT61SV"}]}}}}`
+	`{"Name":"MpesaReceiptNumber","Value":"RECEIPT_EXAMPLE"}]}}}}`
 
 const asyncResult = `{"Result":{"ResultType":0,"ResultCode":0,` +
 	`"ResultDesc":"success","OriginatorConversationID":"a1b2c3d4e5f6a7b8",` +
-	`"ConversationID":"AG_20200101_00001abc","TransactionID":"NLJ7RT61SV",` +
+	`"ConversationID":"AG_20200101_00001abc","TransactionID":"RECEIPT_EXAMPLE",` +
 	`"ResultParameters":{"ResultParameter":[` +
-	`{"Key":"TransactionReceipt","Value":"NLJ7RT61SV"}]}}}`
+	`{"Key":"TransactionReceipt","Value":"RECEIPT_EXAMPLE"}]}}}`
 
 func main() {
 	cfg := mpesa.Config{

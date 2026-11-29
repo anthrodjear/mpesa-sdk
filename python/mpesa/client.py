@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import json
 import math
 import os
 import threading
@@ -49,7 +50,19 @@ from requests.adapters import DEFAULT_POOLSIZE, HTTPAdapter
 from ._limits import MAX_BODY_BYTES as _MAX_RESPONSE_BYTES  # noqa: F401
 from ._limits import read_capped
 from .auth import TokenManager, _mark_not_dispatched, _not_dispatched
-from .config import Config
+from .coercion import safe_json_int
+from .config import (
+    Config,
+)
+from .config import (
+    amount_bucket as _amount_bucket,
+)
+from .config import (
+    configure_security_event_sink as _configure_security_event_sink,
+)
+from .config import (
+    emit_security_event as _emit_security_event,
+)
 from .enums import CommandID, Environment
 from .exceptions import MpesaError
 from .helpers import EAT, generate_password, new_originator_id
@@ -86,9 +99,10 @@ from .responses import (
     QRCodeResponse,
     STKPushResponse,
     STKQueryResponse,
+    _reject_json_constant,
 )
 
-__all__ = ["MpesaClient"]
+__all__ = ["ClientClosedError", "MpesaClient"]
 
 STK_PUSH_PATH = "/mpesa/stkpush/v1/processrequest"
 STK_QUERY_PATH = "/mpesa/stkpushquery/v1/query"
@@ -109,6 +123,42 @@ BILL_DELETE_PATH = "/mpesa/billmanager/v1/delete"
 _ERR_INVALID_TOKEN = "401.003.01"  # nosec B105  # M-Pesa error code, not a token
 
 _ModelT = TypeVar("_ModelT")
+
+
+class ClientClosedError(RuntimeError):
+    """Raised by endpoints invoked on a closed :class:`MpesaClient`.
+
+    Go's ``ErrClientClosed`` (``mpesa: client is closed``) parity. It subclasses
+    ``RuntimeError`` so existing ``except RuntimeError`` handlers keep working.
+    A closed client issues NO requests and mints/caches NO bearer: :meth:`close`
+    drops the cached token and every endpoint re-checks the flag at entry.
+    """
+
+
+def _ack_body_with_originator(body: bytes, originator: str) -> Any:
+    """Return a decodable ACK body carrying the EFFECTIVE request key.
+
+    Daraja may accept a request and omit ``OriginatorConversationID`` from
+    the instant ACK. The key was generated on a ``dataclasses.replace`` copy
+    of the request, so without restoring it the caller has nothing to
+    persist and a timeout retry mints a NEW key for money that may already
+    have moved. Python's response decoder rejects missing wire keys, so the
+    key is restored into the body BEFORE decoding: response shapes and the
+    wire payload sent to Daraja stay exactly as they were. A gateway value
+    that is already present is never overwritten.
+    """
+    if not originator:
+        return body
+    try:
+        raw = (body.decode("utf-8", errors="replace")
+               if isinstance(body, (bytes, bytearray)) else body)
+        data = json.loads(raw, parse_int=safe_json_int,
+                          parse_constant=_reject_json_constant)
+    except (TypeError, ValueError, RecursionError):
+        return body  # let the model decoder report the malformed body
+    if isinstance(data, dict) and not data.get("OriginatorConversationID"):
+        return {**data, "OriginatorConversationID": originator}
+    return body
 
 
 def _utc_now() -> datetime:
@@ -231,26 +281,40 @@ class MpesaClient:
 
     @classmethod
     def from_env(cls, env: object = None) -> "MpesaClient":
-        """Build a client from the four required ``MPESA_*`` variables.
+        """Build a client from the environment.
 
-        A missing variable raises ``ValueError`` naming it, so a typo fails
-        at construction instead of at the first API call. ``env`` overrides
-        ``MPESA_ENVIRONMENT`` and accepts the same spellings as
-        :meth:`Environment.from_config` (sandbox / production / prod).
+        Only ``MPESA_CONSUMER_KEY`` and ``MPESA_CONSUMER_SECRET`` are hard
+        requirements; a missing or whitespace-only value raises ``ValueError``
+        naming the variable, so a typo fails at construction instead of at
+        the first API call. ``MPESA_SHORTCODE`` and ``MPESA_PASSKEY`` are
+        optional: values are trimmed, and empty-after-trim leaves the field
+        at its empty default. The shortcode is then lazily required -- with
+        a field-specific error -- only by endpoints that need one; the
+        passkey is lazily required only by STK Push / STK Query. ``env``
+        overrides ``MPESA_ENVIRONMENT`` and accepts the same spellings as
+        :meth:`Environment.from_config` (sandbox / production / prod); an
+        empty ``MPESA_ENVIRONMENT`` is treated as unset.
         """
-        names = (
+        required = (
             ("MPESA_CONSUMER_KEY", "consumer_key"),
             ("MPESA_CONSUMER_SECRET", "consumer_secret"),
+        )
+        optional = (
             ("MPESA_SHORTCODE", "shortcode"),
             ("MPESA_PASSKEY", "passkey"),
         )
         values: dict[str, str] = {}
         missing: list[str] = []
-        for variable, field in names:
-            value = os.environ.get(variable, "")
+        for variable, field in required:
+            value = (os.environ.get(variable) or "").strip()
             if not value:
                 missing.append(variable)
             values[field] = value
+        for variable, field in optional:
+            # Optional: trim like the required vars, but an empty-after-trim
+            # value simply leaves the field empty (lazily required later by
+            # the endpoints that need it) instead of failing construction.
+            values[field] = (os.environ.get(variable) or "").strip()
         if missing:
             raise ValueError(
                 "mpesa: missing required env var(s): " + ", ".join(missing))
@@ -274,9 +338,20 @@ class MpesaClient:
             raise ValueError(
                 "mpesa: Config.consumer_key and Config.consumer_secret "
                 "are required")
+        # Opt-in telemetry: registering here (and only when configured)
+        # lets pure helpers with no Config in scope emit from their own
+        # detection sites. A client with no sink does not clear another
+        # client's registration.
+        if config.security_event_sink is not None:
+            _configure_security_event_sink(config.security_event_sink)
         self._cfg = config
         self._base_url = config.environment.base_url.rstrip("/")
         self._clock = config.now or _utc_now   # hoisted: no lambda per call
+        # Lifecycle state (Go Client.closed parity): Close is idempotent and
+        # WINS over every later endpoint call. The lock makes the flag safe
+        # to read while another thread is closing the client.
+        self._state_lock = threading.Lock()
+        self._closed = False
         source = config.http_client
         self._session = (copy.copy(source) if source is not None
                          else requests.Session())
@@ -353,10 +428,54 @@ class MpesaClient:
                 f"timeout_seconds={self._timeout!r})")
 
     def close(self) -> None:
-        """Release the underlying session's connection pool."""
+        """Release the session AND drop the cached bearer.
+
+        Go ``Client.Close`` parity: the client is marked closed and its token
+        cache emptied, so no later endpoint can mint/cache a bearer or put
+        the long-lived Basic-auth credential on the wire again. A refresh
+        already in flight cannot be recalled, but the cache is emptied here
+        and every endpoint re-checks the flag before dispatch. Idempotent.
+        """
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._tokens.clear()
         closer = getattr(self._session, "close", None)
         if callable(closer):
             closer()
+
+    def _check_open(self) -> None:
+        """Fail fast at endpoint entry if :meth:`close` already ran."""
+        with self._state_lock:
+            closed = self._closed
+        if closed:
+            raise ClientClosedError("mpesa: client is closed")
+
+    def _validate_request(self, req: Any, service: str) -> None:
+        """Run the model's real validation and report ONLY its ceiling verdict.
+
+        The per-transaction ceiling is enforced by the request model
+        (``requests_sync._require_ceiling``), not here. Wrapping that existing
+        call lets telemetry observe the rejection without duplicating the
+        check, changing the exception, or mislabelling unrelated validation
+        errors: the exact phrase is emitted only by that ceiling helper.
+        """
+        try:
+            # PRODUCTION callbacks must be TLS; sandbox keeps the historical
+            # http(s) policy. The flag is keyword-only on every model, so
+            # direct/offline validate() calls stay sandbox-compatible.
+            req.validate(
+                self._limits,
+                require_https=self._cfg.environment is Environment.PRODUCTION,
+            )
+        except ValueError as exc:
+            if "per-transaction ceiling" in str(exc):
+                _emit_security_event(
+                    "transaction_limit_rejected", service=service,
+                    outcome="rejected",
+                    amount_bucket=_amount_bucket(getattr(req, "amount", None)))
+            raise
 
     def __enter__(self) -> "MpesaClient":
         return self
@@ -429,7 +548,10 @@ class MpesaClient:
                 self._daily_day, self._daily_used = day, {}
             used = self._daily_used.get(service, 0)
             if used + amount > ceiling:
-                raise ValueError(
+                # Build the error under the lock (the read/compare is
+                # atomic) but EMIT and raise after releasing it, so a slow
+                # sink cannot park another caller's accrual.
+                rejected = ValueError(
                     f"mpesa: {service} amount {amount} would take the running "
                     f"total to {used + amount} KES, over the {ceiling} KES "
                     f"per-day ceiling configured for this service "
@@ -438,8 +560,15 @@ class MpesaClient:
                     f"{service}=ServiceLimits(max_per_day=<KES>))) -- leave "
                     f"the field unset (None) to keep the Safaricom default, "
                     f"or set it to 0 to disable the daily ceiling")
-            self._daily_used[service] = used + amount
-            return day
+            else:
+                self._daily_used[service] = used + amount
+                return day
+        # Outside _daily_lock: exact amounts stay in the exception text only;
+        # the event carries just the coarse band.
+        _emit_security_event(
+            "daily_limit_rejected", service=service, outcome="rejected",
+            amount_bucket=_amount_bucket(amount))
+        raise rejected
 
     def _rollback_daily(self, service: str, amount: int,
                         accrual_day: "str | None") -> None:
@@ -561,13 +690,15 @@ class MpesaClient:
             # parity -- the SDK surfaces HTTP-level failures as
             # MpesaError, not as a bare ValueError that callers cannot
             # distinguish from a validation failure.
+            _emit_security_event(
+                "oversize_rejected", service="transport", outcome="rejected")
             raise MpesaError(
                 413, error_message=f"mpesa: {path} response {exc}") from exc
         content_type = response.headers.get("content-type", "")
         return response.status_code, content_type, body
 
     def _post_model(self, path: str, payload: dict[str, Any],
-                    model: type[_ModelT]) -> _ModelT:
+                    model: type[_ModelT], *, originator: str = "") -> _ModelT:
         """Authenticated POST -> parsed sync-response model, consuming the
         ``(status_code, content_type, body)`` tuple from :meth:`_send`,
         with the documented retry-once on 401.003.01 (see
@@ -593,19 +724,28 @@ class MpesaClient:
         tagged by :func:`mpesa.auth._mark_not_dispatched` are refunded, by
         the endpoint-level ``except`` branch calling
         :meth:`_rollback_daily`.
+
+        ``originator`` is the effective async idempotency key actually sent
+        on the request. Pass it only for endpoints whose ACK model has that
+        field so an omitted gateway echo still comes back to the caller.
         """
+        self._check_open()
         token, gen = self._tokens.get_token_with_gen()
         status_code, content_type, body = self._send(
             token, "POST", path, payload, None)
         if status_code == 401 and self._cfg.retry_on_unauthorized:
             probe = MpesaError.from_response(401, body, content_type)
             if probe.error_code == _ERR_INVALID_TOKEN:
+                _emit_security_event(
+                    "unauthorized_retry", service="transport",
+                    outcome="retry", status_code=401,
+                    gateway_error_code=_ERR_INVALID_TOKEN, generation=gen)
                 fresh = self._tokens.refresh_after_invalid_token(gen)
                 status_code, content_type, body = self._send(
                     fresh, "POST", path, payload, None)
         if not 200 <= status_code <= 299:
             raise MpesaError.from_response(status_code, body, content_type)
-        return model.from_json(body)
+        return model.from_json(_ack_body_with_originator(body, originator))
 
     # ---- endpoints --------------------------------------------------------
 
@@ -618,12 +758,13 @@ class MpesaClient:
 
             resp = client.stk_push(STKPushRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.business_short_code:
             req.business_short_code = self._cfg.shortcode
         if not req.party_b:
             req.party_b = req.business_short_code
-        req.validate(self._limits)
+        self._validate_request(req, "stk")
         # Derive password FIRST: generate_password can reject a blank passkey
         # or a naive injected clock. Accruing before that fallible step spent
         # the daily quota even though no request was ever dispatched.
@@ -654,10 +795,11 @@ class MpesaClient:
             resp = client.stk_query(STKQueryRequest(
                 checkout_request_id="ws_CO_191220191020363925"))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.business_short_code:
             req.business_short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "stk")
         effective = req.business_short_code
         # Hand-built flat payload mirrors go/client.go stkQueryPayload:
         # BusinessShortCode participates in password derivation.
@@ -671,20 +813,24 @@ class MpesaClient:
     def b2c_payout(self, req: B2CPayoutRequest) -> B2CResponse:
         """Async payout (docs/apis/b2c.md); OriginatorConversationID <-
         new_originator_id() and PartyA <- cfg.shortcode when empty.
+        The ACK always carries the effective OriginatorConversationID:
+        persist it and reuse it on every retry.
 
         Example::
 
             ack = client.b2c_payout(B2CPayoutRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.originator_conversation_id:
             req.originator_conversation_id = new_originator_id()
         if not req.party_a:
             req.party_a = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "b2c")
         accrual_day = self._accrue_daily("b2c", req.amount)
         try:
-            return self._post_model(B2C_PATH, req.to_payload(), B2CResponse)
+            return self._post_model(B2C_PATH, req.to_payload(), B2CResponse,
+                                    originator=req.originator_conversation_id)
         except requests.exceptions.RequestException as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("b2c", req.amount, accrual_day)
@@ -700,12 +846,13 @@ class MpesaClient:
 
             ack = client.transaction_status(TransactionStatusRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.command_id:
             req.command_id = CommandID.TX_STATUS_QUERY
         if not req.identifier_type:
             req.identifier_type = "4"
-        req.validate(self._limits)
+        self._validate_request(req, "default")
         return self._post_model(TX_STATUS_PATH, req.to_payload(),
                                 ConversationResponse)
 
@@ -721,10 +868,11 @@ class MpesaClient:
 
             ack = client.reversal(ReversalRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.command_id:
             req.command_id = CommandID.REVERSAL
-        req.validate(self._limits)
+        self._validate_request(req, "reversal")
         accrual_day = self._accrue_daily("reversal", req.amount)
         try:
             return self._post_model(REVERSAL_PATH, req.to_payload(),
@@ -743,12 +891,13 @@ class MpesaClient:
 
             ack = client.account_balance(AccountBalanceRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.command_id:
             req.command_id = CommandID.ACCOUNT_BALANCE
         if not req.identifier_type:
             req.identifier_type = "4"
-        req.validate(self._limits)
+        self._validate_request(req, "default")
         return self._post_model(ACCOUNT_BALANCE_PATH, req.to_payload(),
                                 ConversationResponse)
 
@@ -760,10 +909,11 @@ class MpesaClient:
 
             ack = client.c2b_register_url(C2BRegisterRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "default")
         return self._post_model(C2B_REGISTER_PATH, req.to_payload(),
                                 C2BAckResponse)
 
@@ -775,10 +925,11 @@ class MpesaClient:
 
             ack = client.c2b_simulate(C2BSimulateRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "c2b")
         accrual_day = self._accrue_daily("c2b", req.amount)
         try:
             return self._post_model(C2B_SIMULATE_PATH, req.to_payload(),
@@ -805,8 +956,9 @@ class MpesaClient:
 
             qr = client.generate_qr_code(QRCodeRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
-        req.validate(self._limits)
+        self._validate_request(req, "qr")
         accrual_day = self._accrue_daily("qr", req.amount)
         try:
             return self._post_model(QR_CODE_PATH, req.to_payload(),
@@ -819,7 +971,8 @@ class MpesaClient:
     def b2b_payment(self, req: B2BRequest) -> ConversationResponse:
         """B2B Express Checkout business payment (docs/apis/b2b.md);
         OriginatorConversationID <- new_originator_id() and both
-        identifier types <- "4" when unset.
+        identifier types <- "4" when unset. The ACK always carries the
+        effective key: persist it and reuse it on every retry.
 
         Daily quota accrues against the dedicated ``"b2b"`` bucket
         (see :meth:`_accrue_daily`), consumed-on-attempt with
@@ -829,6 +982,7 @@ class MpesaClient:
 
             ack = client.b2b_payment(B2BRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.originator_conversation_id:
             req.originator_conversation_id = new_originator_id()
@@ -836,11 +990,12 @@ class MpesaClient:
             req.sender_identifier_type = "4"
         if not req.receiver_identifier_type:
             req.receiver_identifier_type = "4"
-        req.validate(self._limits)
+        self._validate_request(req, "b2b")
         accrual_day = self._accrue_daily("b2b", req.amount)
         try:
             return self._post_model(B2B_PAYMENT_PATH, req.to_payload(),
-                                    ConversationResponse)
+                                    ConversationResponse,
+                                    originator=req.originator_conversation_id)
         except requests.exceptions.RequestException as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("b2b", req.amount, accrual_day)
@@ -849,7 +1004,8 @@ class MpesaClient:
     def tax_remittance(self, req: TaxRemittanceRequest) -> ConversationResponse:
         """Tax remittance to the KRA (docs/apis/tax-remittance.md);
         OriginatorConversationID <- new_originator_id() and both identifier
-        types <- "4" when unset.
+        types <- "4" when unset. The ACK always carries the effective key:
+        persist it and reuse it on every retry.
 
         CommandID is NOT defaulted: ``TaxRemittanceRequest.validate``
         rejects anything but ``TAX_REMITTANCE``, so silently rewriting the
@@ -865,6 +1021,7 @@ class MpesaClient:
             ack = client.tax_remittance(TaxRemittanceRequest(
                 command_id=CommandID.TAX_REMITTANCE, ...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.originator_conversation_id:
             req.originator_conversation_id = new_originator_id()
@@ -872,11 +1029,12 @@ class MpesaClient:
             req.sender_identifier_type = "4"
         if not req.receiver_identifier_type:
             req.receiver_identifier_type = "4"
-        req.validate(self._limits)
+        self._validate_request(req, "tax")
         accrual_day = self._accrue_daily("tax", req.amount)
         try:
             return self._post_model(TAX_REMITTANCE_PATH, req.to_payload(),
-                                    ConversationResponse)
+                                    ConversationResponse,
+                                    originator=req.originator_conversation_id)
         except requests.exceptions.RequestException as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("tax", req.amount, accrual_day)
@@ -894,10 +1052,11 @@ class MpesaClient:
 
             ack = client.bill_register(BillRegisterRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "bill")
         accrual_day = self._accrue_daily("bill", req.amount)
         try:
             return self._post_model(BILL_REGISTER_PATH, req.to_payload(),
@@ -911,10 +1070,11 @@ class MpesaClient:
         """Look up one bill (docs/apis/bill-manager.md); ShortCode <-
         cfg.shortcode when empty. Carries no amount, so it never accrues.
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "default")
         return self._post_model(BILL_QUERY_PATH, req.to_payload(),
                                 BillAckResponse)
 
@@ -931,10 +1091,11 @@ class MpesaClient:
 
             ack = client.bill_update(BillUpdateRequest(...))
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "bill")
         amount = req.amount
         accrual_day = (self._accrue_daily("bill", amount)
                        if amount else None)
@@ -950,9 +1111,10 @@ class MpesaClient:
         """Retire one bill (docs/apis/bill-manager.md); ShortCode <-
         cfg.shortcode when empty. Carries no amount, so it never accrues.
         """
+        self._check_open()
         req = dataclasses.replace(req)
         if not req.short_code:
             req.short_code = self._cfg.shortcode
-        req.validate(self._limits)
+        self._validate_request(req, "default")
         return self._post_model(BILL_DELETE_PATH, req.to_payload(),
                                 BillAckResponse)

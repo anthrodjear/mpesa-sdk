@@ -90,6 +90,34 @@ describe("classifyResultCode", () => {
     });
   });
 
+  describe("padded quote-wrapped codes stay INDETERMINATE (cross-engine safe direction)", () => {
+    // Task 2.4: Go/Python re-trim spaces INSIDE quotes and would settle;
+    // TypeScript deliberately does NOT, so a padded success code cannot
+    // reach a settlement decision from an unsigned callback.
+    it("classifies '\" 0 \"' as INDETERMINATE", () => {
+      expect(classifyResultCode('" 0 "')).toBe(ResultClass.INDETERMINATE);
+    });
+
+    it("classifies ' \" 0 \" ' as INDETERMINATE", () => {
+      expect(classifyResultCode(' " 0 " ')).toBe(ResultClass.INDETERMINATE);
+    });
+
+    it("does not promote padded quote-wrapped failure codes to FAILURE", () => {
+      expect(classifyResultCode('" 1032 "')).toBe(ResultClass.INDETERMINATE);
+      expect(classifyResultCode(' " 2001 " ')).toBe(ResultClass.INDETERMINATE);
+    });
+
+    it("does not weaken quote-wrapped codes WITHOUT inner padding", () => {
+      expect(classifyResultCode('"0"')).toBe(ResultClass.SUCCESS);
+      expect(classifyResultCode(' "0" ')).toBe(ResultClass.SUCCESS);
+      expect(classifyResultCode('"1032"')).toBe(ResultClass.FAILURE);
+      expect(classifyResultCode('""2001""')).toBe(ResultClass.FAILURE);
+      expect(classifyResultCode("0")).toBe(ResultClass.SUCCESS);
+      expect(classifyResultCode("0.0")).toBe(ResultClass.SUCCESS);
+      expect(classifyResultCode(0)).toBe(ResultClass.SUCCESS);
+    });
+  });
+
   describe("INCONCLUSIVE (everything else)", () => {
     it("returns INCONCLUSIVE for null and undefined", () => {
       expect(classifyResultCode(null)).toBe(ResultClass.INCONCLUSIVE);

@@ -1,0 +1,89 @@
+[build-system]
+# PEP 517/518 build backend, pinned exactly.
+#
+# Exact, not `>=`: a front end that resolves "whatever is newest" turns an
+# upstream setuptools release into an unannounced change to the artifacts we
+# publish, and (worse for a payments SDK) into a silent change in what the
+# wheel contains. The floor that matters is 77.0.0, the first setuptools that
+# speaks PEP 639 (`license` as an SPDX expression plus `license-files`);
+# older releases cannot parse `[project].license` as a string at all.
+#
+# Bumping this pin is a deliberate, reviewable act: install the new version,
+# rebuild, diff the sdist/wheel listings, then move the pin.
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mpesa-daraja-core"
+# Authoritative. `python/setup.py` mirrors this literal for the gates that
+# cannot follow it here (ci.yml's version-parity step greps setup.py, and the
+# release ritual in CONTRIBUTING.md names it); tests/test_packaging.py fails
+# when this value and `mpesa.__version__` diverge.
+version = "0.10.0"
+description = "M-Pesa Daraja SDK for Python — one hardened core shared with Go and TypeScript under a single executable wire contract."
+readme = "README.md"
+requires-python = ">=3.11"
+# PEP 639: an SPDX expression here becomes `License-Expression`, which is the
+# field PyPI validates and displays. `License` (a free-text string) and the
+# `License :: OSI Approved :: ...` trove classifier are the deprecated forms
+# and are deliberately absent below — metadata 2.4 treats `License` and
+# `License-Expression` as mutually exclusive and PyPI rejects both at once.
+license = "MIT"
+# CHANGES.md is listed on purpose: PEP 639 allows non-license notices to ship
+# with the distribution, and the release history belongs next to the grant in
+# every artifact rather than only on the GitHub page. Both files are mirrored
+# from the repository root (tests/test_packaging.py fails on drift).
+license-files = ["LICENSE", "CHANGES.md"]
+authors = [{ name = "mpesa-sdk maintainers" }]
+keywords = ["mpesa", "daraja", "safaricom", "stk-push", "payments", "mobile-money", "kenya"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Office/Business :: Financial",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+# Runtime dependencies, not dev tooling: the sync transport imports `requests`
+# and SecurityCredential generation imports `cryptography` (RSA PKCS#1 v1.5 is
+# not safely expressible with the stdlib). The floors are CVE floors —
+# requests >=2.32.4 fixes CVE-2024-35195 and CVE-2024-47081.
+# `python/requirements-dev.txt` used to duplicate this information with
+# different floors; it is deleted, so this table is the only place a
+# dependency floor is ever written down.
+dependencies = [
+    "requests>=2.32.4,<3",
+    "cryptography>=48.0.1,<51",
+]
+
+[project.urls]
+Homepage = "https://github.com/anthrodjear/mpesa-sdk"
+Source = "https://github.com/anthrodjear/mpesa-sdk"
+Issues = "https://github.com/anthrodjear/mpesa-sdk/issues"
+Changelog = "https://github.com/anthrodjear/mpesa-sdk/blob/main/CHANGES.md"
+
+[project.optional-dependencies]
+# The Python CI job installs `pip install -e ".[dev]"` from the repository
+# root. Ruff is deliberately NOT here: CONTRIBUTING documents it as a
+# separately pinned install (`ruff==0.16.9`), so the lint gate's tool does not
+# float with the test dependencies.
+dev = [
+    "pytest>=8",
+    "pytest-cov>=6",
+]
+
+[tool.setuptools]
+# Explicit package list, never auto-discovery. `python/` is a flat layout
+# whose siblings `examples/` and `tests/` are not part of the distribution;
+# setuptools' flat-layout guesser either refuses ("multiple top-level
+# packages") or ships the wrong directories. Saying exactly what ships keeps
+# a stray top-level directory from silently becoming an importable name.
+packages = ["mpesa"]
+# MANIFEST.in carries `recursive-include mpesa py.typed`, so the PEP 561
+# marker lands in the wheel with the source it annotates.
+include-package-data = true
+
+[tool.setuptools.package-data]
+mpesa = ["py.typed"]

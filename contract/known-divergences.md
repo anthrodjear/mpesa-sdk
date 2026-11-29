@@ -65,6 +65,18 @@ this is a per-engine *policy* difference, not a wire value.
 it as an ordinary request-rejection fixture. Until then the divergences are
 pinned by each engine's own validation tests.
 
+## Request timeout configuration: clamp vs fail-fast
+
+**The divergence.** `Config.Timeout <= 0` is clamped back to 30 s in Go
+(`go/client.go`) and a non-finite or `<= 0` `timeoutMs` is treated as the default
+in TypeScript (`typescript/src/client.ts`). Python instead rejects a
+non-numeric, non-finite or non-positive `Config.timeout_seconds` with a
+`ValueError` **at client construction** (`python/mpesa/client.py`), before any
+request or token mint. The wire timeout sent to Daraja is unaffected; this is a
+configuration-validation difference, not a parity claim that all three clamp.
+Application code that wants identical startup behaviour should validate its
+timeout explicitly before building the client.
+
 ## Typed error surface: transport/timeout/throttle paths are not typed
 
 **The divergence.** The documented contract â€” *one typed error carrying
@@ -73,7 +85,8 @@ non-2xx gateway response in all three engines. It does NOT hold for:
 
 - **Transport failures / timeouts** â€” Go wraps (`fmt.Errorf(... %w)`,
   `go/client.go` `post`), Python lets `requests.exceptions.RequestException`
-  propagate untouched, TypeScript throws a plain `Error`. None is an
+  propagate untouched, TypeScript throws a typed `NotDispatchedError` carrying
+  the underlying failure in `{ cause }` (`typescript/src/auth.ts`). None is an
   `MpesaError`/`*MpesaError`/`MpesaError` subclass, so `errors.As` /
   `except MpesaError` / `instanceof MpesaError` cannot classify a
   `context.DeadlineExceeded` or a `Timeout` as an SDK error.
@@ -316,10 +329,14 @@ done via the M1 review finding (`typescript/src/client.ts` `_post`).
 
 ## Rate-limit attempt clock and free-text length units
 
-- **Attempt clock:** Go advances `lastRefreshAttempt` only on refresh failure,
-  Python and TypeScript stamp at attempt start and again on failure. During a
-  slow/hung OAuth attempt the 3-failures/5 s gate measures from a different
-  instant; all settle to the failure instant once the attempt completes.
+- **Attempt clock (aligned):** all three now measure the 3-failures/5 s gate
+  from the **last refresh failure instant on a monotonic clock** â€” Go
+  `lastRefreshFailureMono` (`go/client.go`), Python `_last_attempt_mono`
+  (`python/mpesa/auth.py`), TypeScript `_lastAttemptMs`
+  (`typescript/src/auth.ts`). A backward wall-clock step can no longer spuriously
+  trip or re-arm the gate; wall time remains only for token expiry. A refused
+  (gated) attempt advances neither failure count nor the window stamp; a forced
+  (401-triggered) refresh bypasses the gate but still advances both.
 - **Free-text cap units:** Go measures with `len(v)` (bytes), Python with
   `len(text)` (characters), TypeScript with `[...value].length` (code points).
   A 64-character multibyte `PayerName` is accepted by Python/TS and rejected
@@ -436,3 +453,60 @@ This supersedes the "60 s refresh-cadence floor" baseline recorded in the
 historical review reports and in `CHANGES.md:246`. Each engine's own auth
 tests pin its formula; there is no shared fixture because the value depends
 on the negotiated OAuth TTL, not on a gateway response body.
+
+## Security event sink coverage
+
+The opt-in `SecurityEvent` schema has the same 11 non-secret fields in all
+three engines, but the set of *emitted* event names differs because each
+engine can only observe its own decision points. This is deliberate: no engine
+fakes an event to look like parity.
+
+| Event | Go | Python | TypeScript |
+|---|---|---|---|
+| `callback_parse_rejected` | yes | yes | yes |
+| `callback_token_mismatch` | yes | yes | no — the token comparator lives in `callback-token.ts`, which has no sink wiring |
+| `refresh_forced` | yes | yes | yes |
+| `refresh_rate_limited` | yes | yes | yes |
+| `unauthorized_retry` | yes | yes | yes |
+| `daily_limit_rejected` | yes | yes | yes |
+| `transaction_limit_rejected` | yes | yes | yes |
+| `oversize_rejected` | yes | yes | yes |
+| `url_rejected` | yes | yes | yes |
+| `tls_pin_failed` | yes | no — no TLS pinning in Python | no — pinning is Go-only |
+
+Sequence scope also differs: Go's counter is per client, Python's and
+TypeScript's are process-wide. Consumers must not use `sequence` as a global
+ordering key across clients in the latter two engines. Sink registration is
+process-wide in Python/TypeScript, so the last explicit registration wins;
+constructing a client without a sink never clears another client's sink.
+
+## PII redaction and URL policy differences (Phase 5.2 / 6.4)
+
+All three engines now block the same five address ranges **before** DNS/network
+use (`64:ff9b::/96`, `64:ff9b:1::/48`, `fec0::/10`, `100.64.0.0/10`,
+`240.0.0.0/4`), require HTTPS for callback URLs in `PRODUCTION`, enforce a
+whitespace gate on URLs, cap callback scalars at 4096, and scrub MSISDN /
+receipt-shaped values from safe renders and error messages. Differences that
+remain are presentational, not policy gaps:
+
+- **Cap units / wording.** Go reports lengths in **bytes**; Python reports
+  **characters** (its URL cap still measures UTF-8 bytes, so ASCII inputs
+  agree). TypeScript's URL error reports **bytes**, while its simplified
+  `parseAsyncResult` envelope caps scalars in UTF-16 code units.
+- **MSISDN shapes.** Go and Python scrub `2547…`, `2541…` and `07…` spellings;
+  TypeScript scrubs canonical `2547…` and `+2547…`. Receipt-token regexes also
+  differ in breadth (Go `[A-Z]{2,4}[0-9A-Z]{5,10}`, Python uppercase
+  letters+digit tokens, TypeScript 7–20 character letters+digit tokens).
+- **Safe-render field visibility.** TypeScript redacts `PartyA`/`PartyB` by
+  field name unconditionally; Go and Python keep shortcode-bearing join keys
+  visible in some request renders while scrubbing the values. Correlation keys
+  (`TransactionID`, `CheckoutRequestID`, `MerchantRequestID`,
+  `OriginatorConversationID`, `ConversationID`, `RequestID`) are intentionally
+  preserved in request renders across engines — they are operational join keys,
+  not PII; whitelist callback renders omit them.
+- **Reason labels.** Go emits distinct labels (`nat64-well-known`,
+  `nat64-local-use`, `cgnat`, `site-local`, `reserved`); Python/TS use a coarser
+  label or boolean. The blocked sets are identical.
+- **Pre-existing, unchanged.** Python still accepts a signed numeric host
+  (e.g. `-1`) as a DNS name where Go/TS fail closed. DNS rebinding at connect
+  time is an application/egress-proxy control in all three engines.

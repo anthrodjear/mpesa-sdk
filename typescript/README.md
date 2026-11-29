@@ -42,37 +42,79 @@ missing, duplicated-key, non-positive, fractional, whitespace-padded, above-10^1
 
 ## Receiving callbacks
 
-`tokenOnFile`, `repo`, `client`, `settle` and `markPendingReconcile` are application code; `newCallbackToken()` generates the token and `callbackTokenEqual()` compares it in constant time.
+`tokenOnFile`, `repo`, `events`, `enqueue`, `limiter`, `db`, `log`, `client`, `settle` and `markPendingReconcile` are application code; `newCallbackToken()` generates the token and `callbackTokenEqual()` compares it in constant time. Credentials come from `MpesaClient.fromEnv()` — no key/secret/passkey literal anywhere.
 
-A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. Malformed bodies are ACKed 200 rather than returning 5xx. Framework-level body limits (Flask MAX_CONTENT_LENGTH, express.raw() default) can still return 413 before the handler — configure them to match your policy.
+A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. Keep the established four-layer hierarchy intact — settle only via `stkQuery` bound to your stored `CheckoutRequestID`; gate the endpoint with `newCallbackToken()`/`callbackTokenEqual()`; bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route (`429` + `Retry-After`) and log **structured identifiers only** (`checkoutRequestId`, result code, event key) — never full bodies, tokens or secrets.
+
+Malformed bodies are ACKed 200 rather than returning 5xx. Framework-level body limits (Flask MAX_CONTENT_LENGTH, express.raw() default) can still return 413 before the handler — configure them to match your policy.
+
+**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `parseSTKCallback` only parses and validates.
 
 ```ts
 import express from "express";
 import { callbackTokenEqual, newCallbackToken, parseSTKCallback, ResultClass } from "@mpesa-sdk/core";
 
 // token = newCallbackToken(); embed it in the registered CallBackURL path.
-app.post("/mpesa/callback/:token", express.raw({ type: "application/json" }), async (req, res) => {
-  // 404 for every bad path — wrong and unknown tokens get the identical answer.
-  if (!callbackTokenEqual(tokenOnFile, req.params.token)) return res.status(404).end();
-  let result: ReturnType<typeof parseSTKCallback>;
-  try {
-    result = parseSTKCallback(req.body);
-  } catch {
-    return res.status(200).end(); // malformed: always ACK
-  }
+app.post("/mpesa/callback/:token", express.raw({ type: "application/json", limit: "1mb" }),
+  async (req, res) => {
+    // 404 for every bad path — wrong and unknown tokens get the identical answer.
+    if (!callbackTokenEqual(tokenOnFile, req.params.token)) return res.status(404).end();
+    if (!limiter.allow(req.ip)) {                   // 5th control: route rate limit
+      res.set("Retry-After", "1");
+      return res.status(429).end();                // over budget: no ACK, retry later
+    }
+    let result: ReturnType<typeof parseSTKCallback>;
+    try {
+      result = parseSTKCallback(req.body);          // parser also enforces the 1 MiB cap
+    } catch {
+      return res.status(200).end();                // malformed: always ACK
+    }
+    const resultCode = String(result.classify());
+    const key = `${result.CheckoutRequestID}|${resultCode}|${result.mpesaReceiptNumber() ?? ""}`;
+    if (!events.insertUnique(key, req.body)) return res.status(200).end(); // persist BEFORE settle
+    log.info("stk.callback", {                      // structured IDs ONLY —
+      checkoutRequestId: result.CheckoutRequestID, resultCode, eventId: key,
+    });                                            // never body, token or secrets
+    enqueue(key);                                  // app-side worker picks it up
+    return res.status(200).end();                  // ACK immediately — no query, no settle
+  });
+
+// --- app-side worker (runs after the 200 has been sent) ---
+async function handleStkEvent(event: { key: string; raw: Buffer }) {
+  const result = parseSTKCallback(event.raw);
   const order = repo.byCheckout(result.CheckoutRequestID);
-  if (!order) return res.status(200).end();
+  if (!order) return;                              // unknown: nothing to settle
   let paid = false;
-  if (result.classify() === ResultClass.SUCCESS) {
+  if (result.classify() === ResultClass.SUCCESS) { // HINT only —
     const q = await client.stkQuery({ checkoutRequestID: result.CheckoutRequestID });
     if (q.ResultCode === "0" && result.amountMatches(order.amount)) {
-      settle(order);
-      paid = true;
+      paid = settle(order, result.mpesaReceiptNumber(), result.amount()); // CAS + outbox, below
     }
   }
-  if (!paid) markPendingReconcile(order);
-  return res.status(200).end();
-});
+  if (!paid) markPendingReconcile(order);          // failure/indeterminate → stk_query decides
+}
+
+// --- settle() stub: conditional (CAS) transition + outbox — application-side (ADR-010) ---
+function settle(order: Order, receipt: string, amount: number): boolean {
+  db.exec("BEGIN IMMEDIATE");                       // CAS + outbox in ONE transaction
+  try {
+    const updated = db.prepare(
+      "UPDATE orders SET status='paid', receipt=?, amount=? " +
+      "WHERE id=? AND status IN ('pending','awaiting_callback')"
+    ).run(receipt, amount, order.id).changes;
+    if (updated !== 1) {                            // already settled / not pending
+      db.exec("ROLLBACK");
+      return false;
+    }
+    db.prepare("INSERT INTO outbox(topic,payload) VALUES('payment.paid',?)")
+      .run(JSON.stringify({ orderId: order.id, receipt }));
+    db.exec("COMMIT");
+    return true;
+  } catch (err) {
+    db.exec("ROLLBACK");                            // never leave the txn open
+    throw err;
+  }
+}
 ```
 
 > **One hardened core, three languages.** Go, Python and TypeScript share one executable wire contract, pinned by a fixture corpus across all three engines. TypeScript has no runtime dependencies (native `fetch` + `node:crypto`).

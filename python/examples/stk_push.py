@@ -3,7 +3,8 @@
 Run:
 
     export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... \\
-           MPESA_SHORTCODE=... MPESA_PASSKEY=...
+           MPESA_SHORTCODE=... MPESA_PASSKEY=... \
+           MPESA_TEST_MSISDN=<dummy sandbox payer number>
     python stk_push.py
 """
 from __future__ import annotations
@@ -37,12 +38,15 @@ def main() -> None:
     client = MpesaClient(cfg)
 
     try:
-        # 3. Send the STK Push prompt.
+        # 3. Send the STK Push prompt. Payer numbers are PII: this example
+        #    reads a DUMMY sandbox number from the environment instead of
+        #    embedding a real customer MSISDN in source code.
+        test_msisdn = os.environ["MPESA_TEST_MSISDN"]
         resp = client.stk_push(STKPushRequest(
             transaction_type=TransactionType.CUSTOMER_PAY_BILL_ONLINE,
             amount=100,
-            party_a="254712345678",
-            phone_number="254712345678",
+            party_a=test_msisdn,
+            phone_number=test_msisdn,
             call_back_url="https://example.com/callback",
             account_reference="Order 42",
             transaction_desc="test payment",

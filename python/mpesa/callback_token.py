@@ -8,7 +8,7 @@ proving the caller KNOWS the URL. It gates the ENDPOINT, NOT payload
 content; a hit never replaces settlement -- always settle by query
 bound to YOUR CheckoutRequestID record (forged callbacks parse fine)::
     resp = client.stk_query(STKQueryRequest(checkout_request_id=crid))
-    if resp.result_code == "0":
+    if resp.result_code == "0" and result.verify_amount(order.amount):
         mark_paid(order)   # settled by query, never by the bare hit
 Scrub access logs/APM traces (the token rides in URLs); rotate
 long-lived C2B registrations via an overlap window, retiring the old
@@ -16,6 +16,8 @@ token once traffic migrates."""
 
 import hmac
 import secrets
+
+from .config import emit_security_event as _emit_security_event
 
 __all__ = ["callback_token_equal", "new_callback_token"]
 
@@ -57,8 +59,15 @@ def callback_token_equal(expected: str, provided: str) -> bool:
     of raising ``AttributeError`` on ``.encode()``: a forged or
     mis-wired callback must fail closed, never crash the endpoint.
     """
-    if not isinstance(expected, str) or not isinstance(provided, str):
-        return False
-    if not expected or not provided:
-        return False
-    return hmac.compare_digest(expected.encode(), provided.encode())
+    verdict = (
+        isinstance(expected, str) and isinstance(provided, str)
+        and bool(expected) and bool(provided)
+        and hmac.compare_digest(expected.encode(), provided.encode())
+    )
+    if not verdict:
+        # The comparison RESULT is telemetry-worthy; the operands are not.
+        # Neither token is ever copied into the event (they ride in URLs).
+        _emit_security_event(
+            "callback_token_mismatch", service="callback",
+            outcome="mismatch")
+    return verdict

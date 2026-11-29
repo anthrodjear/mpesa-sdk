@@ -4,8 +4,11 @@
  * Run:
  *
  *   export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... \
- *          MPESA_SHORTCODE=... MPESA_PASSKEY=...
+ *          MPESA_SHORTCODE=... MPESA_PASSKEY=... MPESA_CUSTOMER_MSISDN=2547XXXXXXXX
  *   npx tsx stk_push.ts
+ *
+ * The payer MSISDN is PII: it is read from the environment at runtime and
+ * is never hard-coded here or printed in a log line.
  */
 import {
   Config,
@@ -30,12 +33,14 @@ async function main(): Promise<void> {
   const client = new MpesaClient({ config: cfg, timeoutMs: 15_000 });
 
   try {
-    // 3. Send the STK Push prompt.
+    // 3. Send the STK Push prompt. The customer MSISDN is caller PII —
+    //    supply it at runtime, never as a literal in source or logs.
+    const customer = requiredEnv("MPESA_CUSTOMER_MSISDN");
     const resp = await client.stkPush({
       transactionType: TransactionType.PayBillOnline,
       amount: 100,
-      partyA: "254712345678",
-      phoneNumber: "254712345678",
+      partyA: customer,
+      phoneNumber: customer,
       callBackURL: "https://example.com/callback",
       accountReference: "Order 42",
       transactionDesc: "test payment",

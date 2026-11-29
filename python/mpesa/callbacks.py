@@ -47,6 +47,7 @@ from typing import Any
 # the F401 suppression on the next line is scoped to it deliberately.
 from ._limits import MAX_BODY_BYTES as _MAX_BODY_BYTES  # noqa: F401
 from ._limits import check_body_size as _check_body_size
+from ._redaction import safe_repr, scrub_text
 from .classification import ResultClass, classify_result_code
 from .coercion import coerce_amount, coerce_int, coerce_str, first_wins, safe_json_int
 
@@ -56,6 +57,19 @@ __all__ = ["StkCallbackResult", "MetadataItem"]
 # ``from mpesa.callbacks import _MAX_BODY_BYTES`` imports keep working.
 # Callers should pass label="callback body" to preserve this module's
 # historic error text ("mpesa: callback body exceeds ...").
+#: Per-scalar diagnostic cap, matching ``coercion._MAX_STR_LEN`` (4096) and
+#: the callback/result scalar caps in the sibling engines. Metadata values
+#: are advisory and JSON-decoded already; a hostile 1 MiB single string
+#: must not survive into a parsed object just because the whole body fit.
+_MAX_SCALAR_CHARS = 4096
+
+
+def _scalar(value: Any) -> Any:
+    """Cap an advisory scalar string at the shared 4096-character diagnostic
+    cap; every non-string decoded JSON value passes through unchanged."""
+    if isinstance(value, str) and len(value) > _MAX_SCALAR_CHARS:
+        return value[:_MAX_SCALAR_CHARS]
+    return value
 
 
 def _item_name(entry: dict[str, Any]) -> str:
@@ -72,10 +86,24 @@ def _item_name(entry: dict[str, Any]) -> str:
 @dataclass(frozen=True)
 class MetadataItem:
     """One ``CallbackMetadata.Item`` entry; Value kept as the decoded
-    JSON value (int/float/str/bool/None)."""
+    JSON value (int/float/str/bool/None).
+
+    ``value_raw`` is intentionally still available to callers: the guard is
+    on RENDERING, not on object access. ``repr``/``log_safe`` scrub PII-shaped
+    tokens so a receipt or MSISDN cannot reach a log via a metadata dump.
+    """
 
     name: str
     value_raw: Any = None
+
+    def __repr__(self) -> str:
+        return (f"MetadataItem(name={safe_repr(self.name)}, "
+                f"value_raw={safe_repr(self.value_raw)})")
+
+    def log_safe(self) -> dict[str, Any]:
+        """PII-scrubbed dict for structured logging."""
+        return {"name": scrub_text(self.name),
+                "value_raw": scrub_text(self.value_raw)}
 
 
 @dataclass(frozen=True)
@@ -131,11 +159,34 @@ class StkCallbackResult:
         meta = inner.get("CallbackMetadata") or {}
         item_list = meta.get("Item") if isinstance(meta, dict) else None
         items = tuple(MetadataItem(name=_item_name(e),
-                                   value_raw=e.get("Value"))
+                                   value_raw=_scalar(e.get("Value")))
                       for e in (item_list or []) if isinstance(e, dict))
         return cls(_items=items,
                    **{attr: coerce_str(inner[key]) or ""
                       for attr, key in wire_keys})
+
+    def __repr__(self) -> str:
+        """PII-safe: scalars only (scrubbed), metadata COUNT, no values.
+
+        ``_items`` is ``repr=False`` already, and the metadata items have
+        their own scrubbed renderer, so neither the envelope nor a dump of
+        its items can emit a payer MSISDN or receipt token.
+        """
+        body = ", ".join(
+            f"{name}={safe_repr(getattr(self, name))}"
+            for name in ("merchant_request_id", "checkout_request_id",
+                         "result_code", "result_desc"))
+        return f"StkCallbackResult({body}, items={len(self._items)})"
+
+    def log_safe(self) -> dict[str, Any]:
+        """PII-scrubbed dict for structured logging; no metadata values."""
+        return {
+            "merchant_request_id": scrub_text(self.merchant_request_id),
+            "checkout_request_id": scrub_text(self.checkout_request_id),
+            "result_code": scrub_text(self.result_code),
+            "result_desc": scrub_text(self.result_desc),
+            "items": len(self._items),
+        }
 
     def items(self) -> tuple[MetadataItem, ...]:
         """Raw metadata items, duplicates included, order preserved."""

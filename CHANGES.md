@@ -1,3 +1,20 @@
+# Unreleased
+
+_Nothing yet._
+
+# 0.10.0 (2026-11-29)
+
+- **Go injected transports gain a narrow opt-in.** `NewClient` still fails closed by default when an injected `http.RoundTripper` cannot be inspected for TLS verification; the new `Config.AllowOpaqueHTTPTransport` (default `false`) lets callers of genuinely opaque wrappers accept that risk explicitly. It does **not** relax the refusal of insecure TLS on an inspectable transport or an insecure process-wide `http.DefaultTransport`, the trusted base-URL allowlist, or `TLSPinningEnabled`'s refusal of custom/wrapped `RoundTripper`s. Injected `*http.Transport`s (including `TLSClientConfig`) are cloned so post-construction mutation cannot weaken TLS. Documented in `SECURITY.md`.
+- **Release workflow.** `publish-pypi.yml` now skips the upload when the version already exists on PyPI, so a rerun of a successful publish stays green instead of failing on an immutable filename. Documented in `CONTRIBUTING.md`.
+- **Settlement and async-result hardening (all three engines).** Async callbacks require the `{"Result":{…}}` wrapper; Go gains a 1 MiB-capped `ParseAsyncResultBody` and a strict `AmountMatches`, TypeScript rejects forged flat Result envelopes and settles only via originator binding → amount gate → authoritative `transactionStatus` → CAS. Padded/quoted result codes classify as `INDETERMINATE`. Callback-handler docs now ACK before any settlement and show an atomic CAS+outbox transition. Effective `OriginatorConversationID` is echoed into B2C/B2B/Tax ACKs.
+- **Lifecycle and concurrency.** TypeScript captures token+generation atomically, clears privately-owned token managers on `close()` (never the shared process-wide cache), and supports per-call `AbortSignal`; Python `close()` marks the client closed and clears the bearer; the refresh rate-limit gate uses monotonic time in all three engines. Env loaders hard-require only key+secret — shortcode/passkey are lazily enforced with field-specific errors.
+- **Supply chain and CI.** PyPI publishing is split into an OIDC-free build job and an `environment: pypi` publish job with hash-checked idempotency; `publish-npm.yml` prepares provenance publishing (owner authorisation still required before any publish/tag). The required gate now self-checks its file hash, workflows are CODEOWNER-protected, promotion uses short-lived GitHub App tokens instead of a long-lived PAT, and gitleaks + CodeQL are hard CI gates. No push, tag or publish was performed by this work.
+- **Observability and privacy (opt-in, dependency-free).** All three engines expose a fixed-schema, non-secret `SecurityEvent` sink; Go/Python/TypeScript wire the events their own decision points can observe (documented coverage differences). Safe renders and error envelopes scrub MSISDNs/receipts, callback URL blocklists add NAT64, site-local, CGNAT and reserved ranges, production callbacks require HTTPS, and Python packaging ships PEP 639 metadata with LICENSE/CHANGES.md in both artifacts.
+- **Documentation corrections.** async wrapper, env requirements, limits buckets, dynamic QR method names, shortcode length, monotonic rate-limit wording, timeout/masking/environment parity and the updated blocklist now match the code; `contract/known-divergences.md` records the remaining presentational differences.
+- **Coordinated version bump to 0.10.0.** All six version literals (Go, Python package/pyproject/setup shim, TypeScript package/index/lockfile) move together; the Python changelog mirror is refreshed. No wire/fixture or dependency change. npm and Go publication remains a separate, explicitly authorised owner action — CI reports registry lag informationally.
+
+---
+
 # 0.9.0 (2026-11-29)
 
 - **First-run DX parity.** Go gains `ConfigFromEnv()` / `NewClientFromEnv()`, Python gains `MpesaClient.from_env()`, and TypeScript's `fromEnv()` now names every missing `MPESA_*` variable. All three error with the same `mpesa: missing required env var(s): …` shape and accept the documented environment spellings. Manual `Config` constructors are unchanged and never read the environment.

@@ -10,7 +10,8 @@
  * callbacks parse fine), e.g.
  * ```ts
  * try {
- *   if (parseInt((await client.stkQuery({ checkoutRequestID })).ResultCode, 10) === 0) markPaid(order);
+ *   const query = await client.stkQuery({ checkoutRequestID });
+ *   if (String(query.ResultCode) === "0" && result.amountMatches(order.amount)) markPaid(order);
  * } catch {
  *   // inconclusive — never markPaid
  * }

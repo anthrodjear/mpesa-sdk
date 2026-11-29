@@ -40,8 +40,12 @@ HTTP 400/401 with the standard envelope:
 ### Refresh rate limiting — `mpesa: refresh rate limited ...`
 
 All three engines throttle their own retry loop, so this error comes from the SDK, not
-from Safaricom. After **3 consecutive refresh failures** within a **5-second** window the
-client refuses further OAuth attempts:
+from Safaricom. After **3 consecutive refresh failures**, the client refuses further
+**unforced** OAuth attempts for **5 seconds**. Go and Python measure that window from the
+last **failure instant** on a **monotonic clock** — an NTP/wall-clock step backwards can
+neither spuriously trip the gate nor re-arm it, and the wall clock is still what drives
+token expiry — and TypeScript applies the same 3-failures / 5000 ms gate. A refused
+(gated) attempt is not an attempt: it neither counts as a failure nor extends the window:
 
 ```
 mpesa: refresh rate limited after 3 consecutive failures (last attempt 0.412s ago, need 5.0s)
@@ -53,19 +57,24 @@ The wording is identical in all three engines — only the rendering differs:
 - **Python** — the same shape as a typed `RefreshRateLimitedError`: `mpesa: refresh rate limited after 3 consecutive failures (last attempt 0.412s ago, need 5.0s)`.
 - **TypeScript** — a typed `MpesaError` (status `429`), so the canonical prefix carries the status: `mpesa: HTTP 429 refresh rate limited after 3 consecutive failures (last attempt 412ms ago, need 5000ms)`.
 
-Match on the prefix, not on the whole string: the elapsed figure moves with the clock, and the window renders as a Go `Duration` (`5s`), Python seconds (`5.0s`) and milliseconds (`5000ms`).
+Match on the prefix, not on the whole string: the elapsed figure is measured from the last
+failure instant and changes with each new attempt, and the window renders as a Go `Duration`
+(`5s`), Python seconds (`5.0s`) and milliseconds (`5000ms`).
 
-| Engine | Threshold | Window | Constants |
-|---|---|---|---|
-| Go         | 3 failures | 5 s    | `refreshRateLimit` (`go/client.go`) |
-| Python     | 3 failures | 5 s    | `_REFRESH_FAILURE_THRESHOLD`, `_REFRESH_RATE_LIMIT_SECONDS` (`python/mpesa/auth.py`) |
-| TypeScript | 3 failures | 5000 ms | `REFRESH_FAILURE_THRESHOLD`, `REFRESH_RATE_LIMIT_MS` (`typescript/src/auth.ts`) |
+| Engine | Threshold | Window | Clock | Constants |
+|---|---|---|---|---|
+| Go         | 3 failures | 5 s    | monotonic (`time.Since` of `lastRefreshFailureMono`) | `refreshRateLimit` (`go/client.go`) |
+| Python     | 3 failures | 5 s    | monotonic (`_last_attempt_mono`, `time.monotonic`) | `_REFRESH_FAILURE_THRESHOLD`, `_REFRESH_RATE_LIMIT_SECONDS` (`python/mpesa/auth.py`) |
+| TypeScript | 3 failures | 5000 ms | same 5 s gate (`REFRESH_RATE_LIMIT_MS`) | `REFRESH_FAILURE_THRESHOLD`, `REFRESH_RATE_LIMIT_MS` (`typescript/src/auth.ts`) |
 
 - **The counter resets on the first successful refresh**, so a transient gateway blip does
   not accumulate into a permanent block.
-- **A 401-triggered forced refresh bypasses the limit.** The `401.003.01` retry path calls
+- **A 401-triggered forced refresh bypasses the gate.** The `401.003.01` retry path calls
   the refresh with `force=true` specifically so a genuine credential rotation is never
-  refused by the breaker. Only *ordinary* (unforced) refreshes are throttled.
+  refused by the breaker. Only *ordinary* (unforced) refreshes are throttled — but forced
+  failures still advance the failure counter and the window stamp (Go
+  `recordRefreshFailure`), so a burst of forced failures still gates the next unforced
+  refresh, and an all-forced crash loop cannot leave the gate reading a stale timestamp.
 - **What it protects:** a crash-loop. Without it, a process with bad credentials retries the
   token endpoint as fast as the network allows and can get the app rate-limited by
   Safaricom — turning one config error into a self-inflicted outage.
@@ -83,7 +92,7 @@ Match on the prefix, not on the whole string: the elapsed figure moves with the 
    - TypeScript: promise memoization (store the in-flight promise)
 3. On any business-API `401.003.01` (invalid/expired token): force-refresh once, retry the call once, surface error if it repeats.
 4. The credential does not expire; safe to embed in long-lived client config (still load from env/secret store, never hardcode).
-5. Break repeated refresh failures yourself (3 failures / 5 s) so a crash-loop cannot hammer the token endpoint — see [Refresh rate limiting](#refresh-rate-limiting--mpesa-refresh-rate-limited-) above.
+5. The SDKs already break repeated refresh failures so a crash-loop cannot hammer the token endpoint: 3 consecutive failures gate further **unforced** refreshes for 5 s (Go and Python measure that window on a monotonic clock), while a 401-triggered **forced** refresh bypasses the gate — see [Refresh rate limiting](#refresh-rate-limiting--mpesa-refresh-rate-limited-) above.
 
 ## SDK Design Notes
 

@@ -17,7 +17,7 @@ Auth: Bearer token + `SecurityCredential` (see getting-started.md).
 
 | Field | Type | Constraints |
 |---|---|---|
-| `OriginatorConversationID` | string | merchant-generated unique ID (<20 chars); duplicate ⇒ `500.002.1001`. Generate ONCE per business operation with `NewOriginatorID()` (Go) / `new_originator_id()` (Python) / `newOriginatorID()` (TS) and **reuse it on retries**: the SDK's automatic key is minted on an internal copy and is not returned, so a timeout retry with an empty field becomes a NEW payout |
+| `OriginatorConversationID` | string | merchant-generated unique ID (<20 chars); duplicate ⇒ `500.002.1001`. Generate ONCE per business operation with `NewOriginatorID()` (Go) / `new_originator_id()` (Python) / `newOriginatorID()` (TS) and **reuse it on retries**. Historically the SDK's automatic key was minted on an internal copy and **not returned**, so a lost ACK made a retry mint a NEW key and could pay twice. The ACK now carries the EFFECTIVE key (caller-supplied or auto-generated) even when Daraja omits it from the reply: **persist `ack.OriginatorConversationID` / `ack.originator_conversation_id` and send it back on every retry.** |
 | `InitiatorName` | string | API operator username from portal (⚠️ NOT `Initiator` — TxStatus/Reversal use that) |
 | `SecurityCredential` | string | RSA PKCS#1 v1.5 + Base64 of initiator password w/ env cert (344 chars) |
 | `CommandID` | enum | `SalaryPayment` \| `BusinessPayment` \| `PromotionPayment` (registered-only except Salary) |
@@ -57,6 +57,12 @@ Sample request:
   "ResponseDescription": "Accept the service request successfully."
 }
 ```
+
+Daraja sometimes accepts the request but omits `OriginatorConversationID` from
+this ACK. The SDK fills it from the effective request key — supplied by you or
+auto-generated — before returning the ACK, so **persist the ACK key with the
+pending payout and reuse it on every retry**, including after a lost reply.
+A gateway value that is present is preserved unchanged.
 
 ## Async Result Callback (to ResultURL)
 
@@ -124,5 +130,5 @@ authority: amounts above your tier fail there with `ResultCode 3`.
 
 1. `SecurityCredential` builder: load .cer file (skip expiry-chain validation — official certs are
    long-expired), RSA PKCS#1 v1.5 encrypt raw password bytes, Base64 output.
-2. Generate `OriginatorConversationID` server-side when caller omits it (UUID-based).
+2. Generate `OriginatorConversationID` server-side when caller omits it (UUID-based) and return the effective key on the ACK so callers can persist and reuse it on retry (never mint a second key for a timeout).
 3. Typed Result-callback parser exposing typed accessors over the parameter map.

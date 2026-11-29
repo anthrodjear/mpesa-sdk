@@ -1,6 +1,6 @@
 {
   "name": "@mpesa-sdk/core",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "M-Pesa Daraja SDK in Go, Python and TypeScript under one executable wire contract. Zero runtime dependencies in Go and TypeScript.",
   "keywords": [
     "mpesa",
@@ -28,8 +28,11 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.js",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist"
@@ -43,7 +46,8 @@
     "url": "https://github.com/anthrodjear/mpesa-sdk/issues"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "provenance": true
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",

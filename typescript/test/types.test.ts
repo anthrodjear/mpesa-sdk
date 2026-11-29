@@ -684,16 +684,25 @@ describe("isAccepted", () => {
 // ─── Section 12: parseAsyncResult ────────────────────────────────────────────
 
 describe("parseAsyncResult", () => {
-  it("parses flat envelope", () => {
-    const result = parseAsyncResult({
-      ResultCode: "0", ResultDesc: "Success",
-      MerchantRequestID: "m1", CheckoutRequestID: "c1",
-    });
-    expect(result.ResultCode).toBe("0");
-    expect(result.MerchantRequestID).toBe("m1");
+  it("rejects a flat two-field body (forged callback cannot pass validation)", () => {
+    // SECURITY: a forged `{"ResultCode":"0","ResultDesc":"ok"}` used to pass
+    // structural validation and reach settlement decisions. The wrapper is
+    // now mandatory (Task 2.2).
+    expect(() =>
+      parseAsyncResult({ ResultCode: "0", ResultDesc: "Success" }),
+    ).toThrow(/invalid async result envelope/);
   });
 
-  it("unwraps { Result: { ... } } envelope (Daraja wire shape)", () => {
+  it("rejects a flat body even with extra envelope fields", () => {
+    expect(() =>
+      parseAsyncResult({
+        ResultCode: "0", ResultDesc: "Success",
+        MerchantRequestID: "m1", CheckoutRequestID: "c1",
+      }),
+    ).toThrow(/missing Result wrapper/);
+  });
+
+  it("parses and unwraps { Result: { ... } } envelope (Daraja wire shape)", () => {
     const result = parseAsyncResult({
       Result: {
         ResultCode: "0", ResultDesc: "Completed",
@@ -708,15 +717,17 @@ describe("parseAsyncResult", () => {
 
   it("accepts ResultCode as string (cross-language parity)", () => {
     const result = parseAsyncResult({
-      ResultCode: "1032", ResultDesc: "Request cancelled by user",
+      Result: { ResultCode: "1032", ResultDesc: "Request cancelled by user" },
     });
     expect(result.ResultCode).toBe("1032");
   });
 
   it("coerces numeric ResultCode/ResultDesc via String() (Go FlexString parity)", () => {
-    const flat = parseAsyncResult({ ResultCode: 0, ResultDesc: 0 });
-    expect(flat.ResultCode).toBe("0");
-    expect(flat.ResultDesc).toBe("0");
+    const numeric = parseAsyncResult({
+      Result: { ResultCode: 0, ResultDesc: 0 },
+    });
+    expect(numeric.ResultCode).toBe("0");
+    expect(numeric.ResultDesc).toBe("0");
 
     const wrapped = parseAsyncResult({
       Result: { ResultCode: 1032, ResultDesc: "Request cancelled by user" },
@@ -726,12 +737,14 @@ describe("parseAsyncResult", () => {
 
   it("rejects non-string/number ResultCode (boolean/null)", () => {
     expect(() =>
-      parseAsyncResult({ ResultCode: true, ResultDesc: "Success" }),
+      parseAsyncResult({ Result: { ResultCode: true, ResultDesc: "Success" } }),
     ).toThrow("invalid");
   });
 
   it("throws on missing ResultCode", () => {
-    expect(() => parseAsyncResult({ ResultDesc: "x" })).toThrow("invalid");
+    expect(() =>
+      parseAsyncResult({ Result: { ResultDesc: "x" } }),
+    ).toThrow("invalid");
   });
 
   it("throws on null", () => {
@@ -748,6 +761,10 @@ describe("parseAsyncResult", () => {
     );
   });
 
+  it("throws when Result is an array (non-plain object)", () => {
+    expect(() => parseAsyncResult({ Result: [] })).toThrow("invalid");
+  });
+
   it("throws when wrapped envelope is missing ResultCode", () => {
     expect(() =>
       parseAsyncResult({ Result: { ResultDesc: "fail" } }),
@@ -757,12 +774,19 @@ describe("parseAsyncResult", () => {
 
 // ─── Section 13: parseAsyncResultJson (bounded entry) ─────────────────────────
 // SECURITY: never JSON.parse uncapped callback bodies — this entry enforces
-// the 1 MiB cap BEFORE parsing, then delegates to parseAsyncResult.
+// the 1 MiB cap BEFORE parsing, then delegates to parseAsyncResult, which
+// requires the {"Result":{...}} wrapper.
 
 describe("parseAsyncResultJson", () => {
-  it("parses a valid flat envelope from a string", () => {
+  it("rejects a flat two-field JSON body (forged envelope)", () => {
+    expect(() =>
+      parseAsyncResultJson('{"ResultCode":"0","ResultDesc":"Completed"}'),
+    ).toThrow(TypeError);
+  });
+
+  it("parses a valid wrapped envelope from a string", () => {
     const result = parseAsyncResultJson(
-      '{"ResultCode":"0","ResultDesc":"Completed","MerchantRequestID":"m1"}',
+      '{"Result":{"ResultCode":"0","ResultDesc":"Completed","MerchantRequestID":"m1"}}',
     );
     expect(result.ResultCode).toBe("0");
     expect(result.ResultDesc).toBe("Completed");
@@ -779,7 +803,9 @@ describe("parseAsyncResultJson", () => {
   });
 
   it("delegates envelope validation (missing ResultCode throws TypeError)", () => {
-    expect(() => parseAsyncResultJson('{"ResultDesc":"x"}')).toThrow(TypeError);
+    expect(() =>
+      parseAsyncResultJson('{"Result":{"ResultDesc":"x"}}'),
+    ).toThrow(TypeError);
   });
 
   it("non-object JSON (null/array) throws MpesaDecodeError, not TypeError", () => {
@@ -803,12 +829,12 @@ describe("parseAsyncResultJson", () => {
 
   it("rejects an oversize string body (> 1 MiB UTF-8)", () => {
     const overhead = new TextEncoder().encode(
-      '{"ResultCode":"0","ResultDesc":""}',
+      '{"Result":{"ResultCode":"0","ResultDesc":""}}',
     ).length;
     const oversize =
-      '{"ResultCode":"0","ResultDesc":"' +
+      '{"Result":{"ResultCode":"0","ResultDesc":"' +
       "A".repeat(MAX_ASYNC_RESULT_BYTES - overhead + 1) +
-      '"}';
+      '"}}';
     const byteLen = new TextEncoder().encode(oversize).length;
     expect(byteLen).toBeGreaterThan(MAX_ASYNC_RESULT_BYTES);
     expect(() => parseAsyncResultJson(oversize)).toThrow(
@@ -847,12 +873,12 @@ describe("parseAsyncResultJson", () => {
 
   it("accepts a body of exactly 1 MiB", () => {
     const overhead = new TextEncoder().encode(
-      '{"ResultCode":"0","ResultDesc":""}',
+      '{"Result":{"ResultCode":"0","ResultDesc":""}}',
     ).length;
     const exact =
-      '{"ResultCode":"0","ResultDesc":"' +
+      '{"Result":{"ResultCode":"0","ResultDesc":"' +
       "A".repeat(MAX_ASYNC_RESULT_BYTES - overhead) +
-      '"}';
+      '"}}';
     expect(new TextEncoder().encode(exact).length).toBe(MAX_ASYNC_RESULT_BYTES);
     const result = parseAsyncResultJson(exact);
     expect(result.ResultCode).toBe("0");

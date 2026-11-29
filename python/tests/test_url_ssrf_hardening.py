@@ -206,7 +206,6 @@ def test_malformed_authority_rejected(url, fragment):
         "http://169.253.0.1/hook",                 # just below 169.254/16
         "http://126.255.255.255/hook",             # just below 127/8
         "http://223.255.255.255/hook",             # just below 224/4
-        "http://240.0.0.1/hook",                   # out of 224/4 multicast
         "http://1.2.3.4/hook",                     # public IPv4, not in 0/8
         "https://not-localhost.com/hook",          # name merely contains it
         "https://localhost.example.com/hook",
@@ -309,7 +308,7 @@ def test_url_length_cap_rejects_overlong_without_echoing_it():
     with pytest.raises(ValueError) as excinfo:
         _url("CallBackURL", "https://example.com/" + "a" * 9_000)
     message = str(excinfo.value)
-    assert "exceeds 8192 bytes" in message
+    assert "exceeds 8192 characters" in message
     assert "aaa" not in message
     # Just under the cap still validates (the guard is on the whole URL).
     _url("CallBackURL", "https://example.com/" + "a" * 8_100)
@@ -330,5 +329,5 @@ def test_url_length_cap_counts_utf8_bytes_not_codepoints():
 
     over_cap = at_cap + "a"                # 8193 bytes
     assert len(over_cap.encode("utf-8")) == 8193
-    with pytest.raises(ValueError, match="exceeds 8192 bytes"):
+    with pytest.raises(ValueError, match="exceeds 8192 characters"):
         _url("CallBackURL", over_cap)

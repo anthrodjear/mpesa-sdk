@@ -4,6 +4,7 @@ package mpesa
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"regexp"
 	"strconv"
@@ -15,13 +16,16 @@ import (
 //
 // Size scoping for the 1 MiB-before-parse guarantee: the SDK caps every body
 // IT reads before parsing — OAuth/business responses in client.go
-// (maxResponseLen, enforced before json.Unmarshal) and STK callbacks in
-// ParseSTKCallback (maxCallbackBodyBytes). AsyncResult has NO SDK-side parse
-// entry point — ingestion happens in caller-owned ResultURL handlers via a
-// direct json.Unmarshal — so there is no SDK-side body to gate and no cap is
-// added here. Callers must enforce the same 1 MiB bound themselves, e.g. by
-// wrapping the request body in http.MaxBytesReader before unmarshalling,
-// exactly as ParseSTKCallback's documentation recommends for callbacks.
+// (maxResponseLen), STK callbacks in ParseSTKCallback (maxCallbackBodyBytes),
+// and async Result envelopes in ParseAsyncResultBody
+// (maxAsyncResultBodyBytes). Route raw ResultURL bodies through that entry
+// point; callers who still unmarshal themselves must cap the body with, e.g.,
+// http.MaxBytesReader before decoding, exactly as callbacks recommend.
+//
+// An async Result is UNSIGNED: never settle on a bare ResultCode "0". Bind
+// OriginatorConversationID to a request YOU stored, require a decision-grade
+// amount match via AsyncResultBody.AmountMatches, and confirm the authoritative
+// transaction status with a query before any irreversible action.
 type AsyncResult struct {
 	Result AsyncResultBody `json:"Result"`
 }
@@ -39,8 +43,11 @@ type AsyncResultBody struct {
 
 	// paramsCache is built once by UnmarshalJSON (a plain map — value copies
 	// share the same underlying map). It is nil for hand-built values, which
-	// fall back to computing the view on demand in Parameters.
+	// fall back to computing the view on demand in the accessors below.
 	paramsCache map[string]string
+	// paramDupes is the parse-time duplicate count from the same pass. It is
+	// meaningful only when paramsCache is non-nil (i.e. decoded from wire).
+	paramDupes int
 }
 
 // UnmarshalJSON decodes the wire shape and eagerly builds the flattened
@@ -52,9 +59,64 @@ func (r *AsyncResultBody) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &p); err != nil {
 		return err
 	}
+	capWireStrings(&p)
 	*r = AsyncResultBody(p)
 	r.paramsCache = buildParamsCache(r.ResultParameters)
+	r.paramDupes = countParamDuplicates(r.ResultParameters)
 	return nil
+}
+
+// redactedResult is the whitelist render for an async Result envelope. The
+// TransactionID (a receipt) and both parameter lists (which carry the
+// customer MSISDN and receipt) are deliberately excluded: no fmt verb on a
+// parsed Result can leak them. Only coarse, non-PII outcome fields appear.
+func (r AsyncResultBody) redactedResult() string {
+	return fmt.Sprintf("AsyncResultBody{ResultType:%q ResultCode:%q ResultDesc:%q OriginatorConversationID:%q ConversationID:%q DuplicateKeys:%d HasParameters:%t}",
+		scrubPII(r.ResultType.String()), scrubPII(r.ResultCode.String()), scrubPII(r.ResultDesc),
+		scrubPII(r.OriginatorConversationID), scrubPII(r.ConversationID),
+		r.DuplicateKeys(), r.ResultParameters != nil)
+}
+
+// String/GoString/Format route EVERY fmt verb through the whitelist render.
+func (r AsyncResultBody) String() string   { return r.redactedResult() }
+func (r AsyncResultBody) GoString() string { return r.redactedResult() }
+func (r AsyncResultBody) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, r.redactedResult())
+}
+
+// LogSafe returns a whitelist map safe for structured logging (no receipt,
+// no parameters). SafeParameters is the log-safe form of the parameter view.
+func (r AsyncResultBody) LogSafe() map[string]any {
+	return map[string]any{
+		"ResultType":               scrubPII(r.ResultType.String()),
+		"ResultCode":               scrubPII(r.ResultCode.String()),
+		"ResultDesc":               scrubPII(r.ResultDesc),
+		"OriginatorConversationID": scrubPII(r.OriginatorConversationID),
+		"ConversationID":           scrubPII(r.ConversationID),
+		"DuplicateKeys":            r.DuplicateKeys(),
+		"HasParameters":            r.ResultParameters != nil,
+	}
+}
+
+// SafeParameters is Parameters() with every MSISDN and receipt-like token
+// replaced by [REDACTED]. Use it for logs/errors; Parameters() stays raw for
+// authorised settlement code.
+func (r AsyncResultBody) SafeParameters() map[string]string {
+	out := r.Parameters()
+	for k, v := range out {
+		if s, ok := scrubPIIValue(v).(string); ok {
+			out[k] = s
+		}
+	}
+	return out
+}
+
+// The outer envelope delegates to the body's whitelist render so %v/%+v/%#v
+// on AsyncResult (value or pointer) is PII-safe at every level.
+func (a AsyncResult) String() string   { return a.Result.redactedResult() }
+func (a AsyncResult) GoString() string { return a.Result.redactedResult() }
+func (a AsyncResult) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, a.Result.redactedResult())
 }
 
 // buildParamsCache flattens ResultParameter entries with first-wins semantics.
@@ -72,9 +134,90 @@ func buildParamsCache(params *ResultParameters) map[string]string {
 			out[p.Key] = string(p.Value)
 			continue
 		}
-		out[p.Key] = fs.String()
+		out[p.Key] = capScalar(fs.String())
 	}
 	return out
+}
+
+// countParamDuplicates counts ResultParameter entries shadowed by an earlier
+// same-Key entry. Any duplicate makes the envelope ambiguous — including a
+// duplicate on a key OTHER than TransactionAmount — so the settlement gate
+// refuses the whole result (Python verify_amount / TS amountMatches parity).
+func countParamDuplicates(params *ResultParameters) int {
+	if params == nil {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(params.ResultParameter))
+	dupes := 0
+	for _, p := range params.ResultParameter {
+		if _, exists := seen[p.Key]; exists {
+			dupes++
+			continue
+		}
+		seen[p.Key] = struct{}{}
+	}
+	return dupes
+}
+
+// DuplicateKeys reports how many ResultParameter entries were shadowed by an
+// earlier same-Key entry (gateway retries have been observed). The count is
+// built once at parse time; hand-built values compute it on demand.
+func (r AsyncResultBody) DuplicateKeys() int {
+	if r.paramsCache != nil {
+		return r.paramDupes
+	}
+	return countParamDuplicates(r.ResultParameters)
+}
+
+// Amount returns the async result's TransactionAmount as a positive whole-KES
+// int64, and reports whether that value is safe to use for verification.
+//
+// The strict coercion is NOT reimplemented here: the raw ResultParameter value
+// is fed through the callback engine's MetadataItem → STKCallbackResult.Amount
+// path, so numbers, canonical digit strings with optional all-zero fractions,
+// integral floats and bounded exponent forms behave exactly as they do for a
+// callback. Bools, null, objects, non-positive/fractional/oversized values and
+// ANY duplicated parameter key are refused. Parameters() itself stays the
+// lenient, first-wins, display-grade string view it has always been.
+func (r AsyncResultBody) Amount() (int64, bool) {
+	if r.DuplicateKeys() > 0 || r.ResultParameters == nil {
+		return 0, false
+	}
+	items := make([]MetadataItem, 0, 1)
+	for _, p := range r.ResultParameters.ResultParameter {
+		if p.Key != "TransactionAmount" {
+			continue
+		}
+		// The callback accessor reads "Amount"; the async wire key is
+		// "TransactionAmount". Nothing else is renamed, so an unrelated
+		// "Amount" parameter can never collide with it here.
+		items = append(items, MetadataItem{Name: "Amount", Value: p.Value})
+	}
+	if len(items) == 0 {
+		return 0, false
+	}
+	proxy := STKCallbackResult{CallbackMetadata: &CallbackMetadata{Item: items}}
+	proxy.metaCache = buildSTKMetadataCache(items)
+	return proxy.Amount()
+}
+
+// AmountMatches reports whether the async result carries exactly the expected
+// whole-KES TransactionAmount in an unambiguous, valid shape. It is the
+// decision-grade settlement gate: every refusal path returns false, including
+// an absent amount, a hostile type, duplicates and any mismatch.
+//
+// This is NOT origin authentication. An async Result is unsigned; bind
+// OriginatorConversationID to YOUR stored request, require a successful
+// authoritative status query, and only then settle. A bare ResultCode "0"
+// never authorises payment.
+func (r AsyncResultBody) AmountMatches(expected int64) bool {
+	// Mirror the callback/Python/TypeScript expected-value gate: an unusable
+	// expectation fails closed even when the wire amount looks valid.
+	if expected <= 0 || expected > maxCallbackAmount {
+		return false
+	}
+	v, ok := r.Amount()
+	return ok && v == expected
 }
 
 // Parameters flattens ResultParameters tolerating absent sections; values are
@@ -173,6 +316,64 @@ func (ri *ReferenceItem) UnmarshalJSON(b []byte) error {
 	}
 	ri.Value = fs.String()
 	return nil
+}
+
+// maxAsyncResultBodyBytes caps a raw async Result POST body at 1 MiB before
+// parsing, matching ParseSTKCallback's callback cap and Python/TypeScript's
+// 1 MiB async-result gates.
+const maxAsyncResultBodyBytes = 1 << 20
+
+// ParseAsyncResultBody decodes a raw ResultURL POST body into the full async
+// Result envelope. It enforces the 1 MiB cap BEFORE json.Unmarshal (an
+// unbounded parse would materialise attacker-controlled memory first) and
+// reports decode failures the same way ParseSTKCallback does: a wrapped error
+// preserving the underlying *json.SyntaxError / *json.UnmarshalTypeError for
+// callers that need to classify it with errors.As, and a non-nil error for
+// every shape that cannot be decoded — never a zero-value result that looks
+// like a successful transaction.
+//
+// Parsing semantics are otherwise identical to json.Unmarshal into
+// AsyncResult: the Result wrapper is decoded into the typed envelope, absent
+// sections stay nil, and ReferenceData accepts both the single-object and list
+// shapes. Binding OriginatorConversationID and confirming the authoritative
+// transaction status remain the caller's responsibility; a parsed Result is
+// unsigned and never proof of payment.
+func ParseAsyncResultBody(body []byte) (*AsyncResult, error) {
+	if len(body) > maxAsyncResultBodyBytes {
+		return nil, fmt.Errorf("mpesa: async result body too large (%d bytes, max %d)",
+			len(body), maxAsyncResultBodyBytes)
+	}
+	var res AsyncResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return nil, fmt.Errorf("mpesa: parse async result body: %w", err)
+	}
+	return &res, nil
+}
+
+// ParseAsyncResultBody is the Client-scoped form of the package parser: it
+// emits callback_parse_rejected at the exact point the parser already refuses
+// a body (oversize or undecodable). The body is NEVER forwarded to the event —
+// it is attacker-controlled and can carry a callback capability token in the
+// URL path or PII in its fields. Returns the parser's result and error
+// unchanged.
+func (c *Client) ParseAsyncResultBody(body []byte) (*AsyncResult, error) {
+	res, err := ParseAsyncResultBody(body)
+	if err != nil {
+		c.events.emit("callback_parse_rejected", "Callback", "parse_failed", 0, "", 0, 0)
+	}
+	return res, err
+}
+
+// ParseSTKCallback is the Client-scoped form of the package callback parser
+// (callbacks.go). The parse decision stays in that file; this wrapper only
+// makes an existing rejection observable through the configured sink. It is
+// the opt-in entry point for ingestion handlers that already hold a Client.
+func (c *Client) ParseSTKCallback(body []byte) (*STKCallbackResult, error) {
+	res, err := ParseSTKCallback(body)
+	if err != nil {
+		c.events.emit("callback_parse_rejected", "Callback", "parse_failed", 0, "", 0, 0)
+	}
+	return res, err
 }
 
 // BalanceSegment is one parsed account row of an Account Balance result.

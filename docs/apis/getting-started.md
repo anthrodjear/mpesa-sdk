@@ -58,11 +58,13 @@ Before a request leaves the process, the SDK validates every URL you supply — 
 The same blocked set is enforced in all three engines: `go/requests.go`, `python/mpesa/requests_sync.py`
 (`_BLOCKED_NETWORKS`/`_BLOCKED_EXACT`, enforced by `_url()`), and `typescript/src/client.ts`.
 
-> ⚠️ **Intentionally allowed ranges** (not blocked in any engine): IPv6 site-local `fec0::/10`,
-> documentation `2001:db8::/32`, carrier-grade NAT `100.64.0.0/10`, and broadcast `255.255.255.255`.
-> These are not internal address ranges and blocking them would break legitimate public endpoints
-> that happen to use those addresses. If your threat model requires blocking them, resolve the
-> callback hostname and check the IP yourself before registration.
+> ⚠️ **Blocked in all three engines** (before any DNS or network use): NAT64 translation
+> prefixes `64:ff9b::/96` and `64:ff9b:1::/48`, legacy IPv6 site-local `fec0::/10`,
+> carrier-grade NAT `100.64.0.0/10`, and reserved `240.0.0.0/4` (including broadcast
+> `255.255.255.255`). Documentation addresses `2001:db8::/32` remain allowed. Callback
+> URLs must also use HTTPS in `PRODUCTION` (sandbox still accepts HTTP); the trusted
+> Daraja base-URL allowlist is unchanged. This guards the host *literal* only — see the
+> DNS-rebinding note below.
 
 > ⚠️ **This guards the host *literal* only — it is not a DNS-rebinding filter.** A name like
 > `internal.corp` that resolves to `10.0.0.5` is accepted, exactly as in all three engines. If you

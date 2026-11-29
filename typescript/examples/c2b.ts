@@ -4,8 +4,11 @@
  *
  * Run:
  *
- *   export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=...
+ *   export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=... \
+ *          MPESA_CUSTOMER_MSISDN=2547XXXXXXXX
  *   npx tsx examples/c2b.ts
+ *
+ * The payer MSISDN is PII: supplied at runtime, never hard-coded here.
  */
 import {
   CommandID,
@@ -44,7 +47,7 @@ async function main(): Promise<void> {
     const ack = await client.c2bSimulate({
       commandID: CommandID.PayBill,
       amount: 100,
-      msisdn: "254712345678",
+      msisdn: requiredEnv("MPESA_CUSTOMER_MSISDN"), // payer PII — runtime only
       billRefNumber: "ACCOUNT-42",
     });
     console.log(`simulated: id=${ack.OriginatorCoversationID} code=${ack.ResponseCode}`);
@@ -53,7 +56,8 @@ async function main(): Promise<void> {
     // billRefNumber — a till has no account reference:
     //
     //   await client.c2bSimulate({
-    //     commandID: CommandID.PayGoods, amount: 100, msisdn: "254712345678",
+    //     commandID: CommandID.PayGoods, amount: 100,
+    //     msisdn: requiredEnv("MPESA_CUSTOMER_MSISDN"),
     //   });
     // The ACK is NOT settlement: settle from the CONFIRMATION callback,
     // which is unsigned — cap its body and gate the endpoint.

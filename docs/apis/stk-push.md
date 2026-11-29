@@ -16,7 +16,7 @@ Auth: Bearer token. All fields required.
 
 | Field | Type | Constraints |
 |---|---|---|
-| `BusinessShortCode` | numeric | 5–6 digit PayBill/Till (sandbox test: `174379`) |
+| `BusinessShortCode` | numeric | **5–10 digit** PayBill/Till (sandbox test: `174379`) — all three engines validate the shape client-side (`go/config.go` `^\d{5,10}$`, `python/mpesa/config.py` `[0-9]{5,10}`, TypeScript `typescript/src/config.ts` `/^\d{5,10}$/` plus `5-10 ASCII digits` per-request checks in `client.ts`) |
 | `Password` | string | `base64.encode(Shortcode + Passkey + Timestamp)` — plain concat, no separators |
 | `Timestamp` | string | exactly 14 digits `YYYYMMDDHHmmss`, **EAT (UTC+3)** |
 | `TransactionType` | enum | `CustomerPayBillOnline` \| `CustomerBuyGoodsOnline` |

@@ -62,7 +62,10 @@ surfacing here) as pending — never as failure.
 
 ## SDK Design Notes
 
-- Provide `STKQuery(req)` primitive only; ship an optional `AwaitSTKResult(checkoutID, opts)`
-  convenience implementing the poll loop above with cancellation context.
+- Provide the `STKQuery(req)` primitive (`STKQuery` Go / `stk_query` Python / `stkQuery`
+  TypeScript) and nothing more: no polling helper ships in any engine, so the loop above
+  (start ≈ 25–30 s after the push, back off between polls, stop on a terminal code) is
+  application code. The SDK classifies each result (`classifyResultCode` /
+  `ClassifyResultCode` / `ResultClass`) and normalizes `ResultCode` to a string.
 - Unit-test: terminal code stops polling; indeterminate keeps polling until deadline; context
   cancel aborts cleanly.

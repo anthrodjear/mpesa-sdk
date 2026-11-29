@@ -38,6 +38,8 @@ import math
 import unicodedata
 from typing import Any, Callable
 
+from ._redaction import scrub_text
+
 __all__ = ["MpesaError", "InvalidTokenError", "RefreshRateLimitedError"]
 
 _MAX_FIELD_CHARS = 512
@@ -66,6 +68,16 @@ def _sanitize(value: str, limit: int = _MAX_FIELD_CHARS) -> str:
         if unicodedata.category(c) not in ("Cc", "Cf", "Zl", "Zp")
     )
     return cleaned[:limit]
+
+
+def _scrub_optional(value: str | None) -> str | None:
+    """Scrub an optional member for RENDERING (never mutate the attribute).
+
+    The retry probe keys on ``error_code`` and operators keep ``request_id``
+    as a trace handle, so the public attributes stay verbatim. Only the text
+    copies that land in ``args``/``__str__`` are masked.
+    """
+    return scrub_text(value) if value is not None else None
 
 
 def _ascii_snippet(text: str, limit: int = _MAX_SNIPPET_CHARS) -> str:
@@ -156,22 +168,43 @@ class MpesaError(Exception):
     def __init__(self, status_code: int, request_id: str | None = None,
                  error_code: str | None = None,
                  error_message: str | None = None) -> None:
-        """Store the four attributes; hand-raised inputs must already be sanitized."""
+        """Store the four attributes verbatim; scrub only their RENDERED copies.
+
+        A gateway often echoes the caller's MSISDN/receipt inside
+        ``errorMessage`` -- but it can also put one in ``requestId`` or
+        ``errorCode``. This object is rendered by every ``logger.exception``
+        on the call path (``str(exc)``) and by traceback printers (``args``),
+        so ALL interpolated copies must be masked. The public attributes
+        stay raw: the 401 retry probe keys on ``error_code`` and operators
+        keep ``request_id`` as a trace handle. Redaction is idempotent.
+        """
         self.status_code = status_code
         self.request_id = request_id
         self.error_code = error_code
-        self.error_message = error_message
-        super().__init__(status_code, request_id, error_code, error_message)
+        self.error_message = (scrub_text(error_message)
+                              if error_message is not None else None)
+        super().__init__(
+            status_code,
+            _scrub_optional(request_id),
+            _scrub_optional(error_code),
+            self.error_message,
+        )
 
     def __str__(self) -> str:
         """Render Go-style: ``mpesa: HTTP 500 <msg> [<code>] requestId=<id>``."""
         parts = [f"HTTP {self.status_code}"]
         if self.error_message:
-            parts.append(self.error_message)
-        if self.error_code:
-            parts.append(f"[{self.error_code}]")
-        if self.request_id:
-            parts.append(f"requestId={self.request_id}")
+            scrubbed = scrub_text(self.error_message)
+            if scrubbed:
+                parts.append(scrubbed)
+        # Public attributes stay raw for callers; only these text copies are
+        # masked, so a PII-shaped code/id cannot reach a log via str(exc).
+        code = _scrub_optional(self.error_code)
+        if code:
+            parts.append(f"[{code}]")
+        request_id = _scrub_optional(self.request_id)
+        if request_id:
+            parts.append(f"requestId={request_id}")
         return "mpesa: " + " ".join(parts)
 
     @classmethod

@@ -2,7 +2,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python)](https://pypi.org/project/mpesa-daraja-core/)
 
-Python SDK for the Safaricom M-Pesa Daraja API. Zero-config first call: four environment variables and one client.
+Python SDK for the Safaricom M-Pesa Daraja API. Zero-config first call: two environment variables and one client.
 
 ## Install
 
@@ -29,7 +29,7 @@ resp = client.stk_push(STKPushRequest(
 print(resp.response_code, resp.checkout_request_id)
 ```
 
-`from_env()` reads `MPESA_CONSUMER_KEY`, `MPESA_CONSUMER_SECRET`, `MPESA_SHORTCODE` and `MPESA_PASSKEY`. A missing variable raises `ValueError` naming it. `MPESA_ENVIRONMENT` accepts `sandbox` (default), `production` or `prod`; `MpesaClient.from_env("prod")` overrides the variable.
+`from_env()` requires only `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET`; a missing or whitespace-only value raises `ValueError` naming the variable. `MPESA_SHORTCODE` and `MPESA_PASSKEY` are optional — values are trimmed, and a value that is empty after trimming leaves the field unset until the endpoints that need it raise a field-specific error (the passkey for STK Push/Query, the shortcode for `BusinessShortCode`/`ShortCode`/`PartyA`). `MPESA_ENVIRONMENT` accepts `sandbox` (default), `production` or `prod`; `MpesaClient.from_env("prod")` overrides the variable.
 
 > Accepted ≠ paid. `response_code == "0"` means the prompt was queued. Settle only after an `stk_query` bound to your stored `checkout_request_id`, and require `result.verify_amount(order_amount)`.
 
@@ -39,41 +39,73 @@ One hardened core is implemented in Go, Python and TypeScript against one execut
 
 ## Receiving callbacks
 
-`token_on_file`, `repo`, `client`, `mark_paid` and `mark_pending_reconcile` are application code.
+`token_on_file`, `repo`, `events`, `enqueue`, `limiter`, `db`, `log`, `client` and `mark_pending_reconcile` are application code; credentials come from `MpesaClient.from_env()` — no key/secret/passkey literal anywhere.
 
-Daraja callbacks are unsigned; the query round-trip and stored-amount check are the settlement controls. Indeterminate results are never auto-failed — reconcile them.
+Daraja callbacks are unsigned; the query round-trip and stored-amount check are the settlement controls. Indeterminate results are never auto-failed — reconcile them. Keep the established four-layer hierarchy intact — settle only via an `stk_query` bound to your stored `checkout_request_id`; gate the endpoint with `new_callback_token()`/`callback_token_equal()`; bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route (`429` + `Retry-After`) and log **structured identifiers only** (`checkout_request_id`, result code, event key) — never full bodies, tokens or secrets.
 
 A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. This example returns 200 for a token mismatch — a deliberate per-engine difference, not a weaker control. Malformed bodies are ACKed 200 rather than returning 5xx. Framework-level body limits (Flask MAX_CONTENT_LENGTH, express.raw() default) can still return 413 before the handler — configure them to match your policy.
+
+**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `StkCallbackResult.from_json` only parses and validates.
 
 ```python
 from flask import Flask, request
 from mpesa import ResultClass, STKQueryRequest, StkCallbackResult, callback_token_equal
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 1 << 20
+app.config["MAX_CONTENT_LENGTH"] = 1 << 20  # 1 MiB cap at the framework too
 
 
 @app.post("/mpesa/callback/<token>")
 def stk_callback(token: str):
-    if not callback_token_equal(token_on_file, token):
+    if not callback_token_equal(token_on_file, token):        # token gate FIRST
         return "", 200
+    if not limiter.allow(client_ip(request)):                 # 5th control: route rate limit
+        return "", 429, {"Retry-After": "1"}                  # over budget: no ACK, retry later
+    raw = request.get_data()                                  # already capped at 1 MiB
     try:
-        result = StkCallbackResult.from_json(request.get_data())
+        result = StkCallbackResult.from_json(raw)
     except ValueError:
         return "", 200  # malformed: ACK, never a 5xx
+    result_code = str(result.classify())                      # result-code class, app-side dedup
+    key = (result.checkout_request_id, result_code,            # unique key (checkout_request_id,
+           result.mpesa_receipt() or "")                       #   result_code, receipt)
+    if not events.insert_unique(key, raw_body=raw):           # persist BEFORE any settlement
+        return "", 200  # at-least-once redelivery: ACK, ignore
+    log.info("stk.callback", checkout_request_id=key[0],      # structured IDs ONLY —
+             result_code=result_code, event_id=key)           # never body, token or secrets
+    enqueue(key)                                              # app-side worker picks it up
+    return "", 200                                            # ACK immediately — no query, no settle
+
+
+# --- app-side worker (runs after the 200 has been sent) ---
+def handle_stk_event(event):
+    result = StkCallbackResult.from_json(event.raw_body)
     order = repo.by_checkout(result.checkout_request_id)
     if order is None:
-        return "", 200
+        return  # unknown: nothing to settle
     paid = False
     if result.classify() is ResultClass.SUCCESS:
         resp = client.stk_query(STKQueryRequest(
             checkout_request_id=result.checkout_request_id))
         if resp.result_code == "0" and result.verify_amount(order.amount):
-            mark_paid(order)
-            paid = True
+            paid = settle(order, receipt=result.mpesa_receipt(),
+                          amount=result.amount())  # CAS + outbox, below
     if not paid:
-        mark_pending_reconcile(order)
-    return "", 200
+        mark_pending_reconcile(order)  # failure/indeterminate → stk_query decides, never refund here
+
+
+# --- settle() stub: conditional (CAS) transition + outbox — application-side (ADR-010) ---
+def settle(order, *, receipt, amount):
+    with db.transaction():
+        n = db.execute(
+            "UPDATE orders SET status='paid', receipt=?, amount=? "
+            "WHERE id=? AND status IN ('pending','awaiting_callback')",
+            (receipt, amount, order.id)).rowcount
+        if n != 1:
+            return False  # already settled / not pending
+        db.execute("INSERT INTO outbox(topic,payload) VALUES('payment.paid',?)",
+                   (json.dumps({"order_id": order.id, "receipt": receipt}),))
+    return True
 ```
 
 ## What is covered

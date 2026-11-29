@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"time"
 
 	mpesa "github.com/anthrodjear/mpesa-sdk/go"
@@ -31,10 +32,12 @@ func main() {
 	defer cancel()
 
 	resp, err := client.STKPush(ctx, mpesa.STKPushRequest{
-		TransactionType:  mpesa.TransactionTypePayBillOnline,
-		Amount:           100,
-		PartyA:           "254712345678",
-		PhoneNumber:      "254712345678",
+		TransactionType: mpesa.TransactionTypePayBillOnline,
+		Amount:          100,
+		// No PII literals in examples: supply a SANDBOX test MSISDN via the
+		// environment. The SDK redacts both fields at every render anyway.
+		PartyA:           os.Getenv("MPESA_TEST_MSISDN"),
+		PhoneNumber:      os.Getenv("MPESA_TEST_MSISDN"),
 		CallBackURL:      "https://example.com/callback",
 		AccountReference: "Order 42",
 		TransactionDesc:  "test payment",

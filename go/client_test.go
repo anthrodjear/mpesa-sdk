@@ -1312,14 +1312,13 @@ func TestRefreshRateLimit(t *testing.T) {
 		t.Fatalf("oauthHits = %d, want 3 (no rate limit without failures)", oauthHits)
 	}
 
-	// 3. After 3+ consecutive failures, rate limiting kicks in. The clock
-	// is failure-driven (lastRefreshAttempt is stamped only by
-	// recordRefreshFailure), so arm it the way three real failures would.
+	// 3. After 3+ consecutive failures, rate limiting kicks in. The gate
+	// clock is failure-driven (lastRefreshFailureMono is stamped only by
+	// recordRefreshFailure), so arm it the way three real failures would —
+	// with a monotonic time.Now() reading, not the injected wall clock.
 	c.mu.Lock()
 	c.refreshFailures = 3
-	c.lastRefreshAttempt = now
-	c.mu.Unlock()
-	c.mu.Lock()
+	c.lastRefreshFailureMono = time.Now()
 	c.tokenExpiry = now.Add(-1 * time.Second)
 	c.mu.Unlock()
 	_, err = c.Token(ctx)
@@ -1333,11 +1332,11 @@ func TestRefreshRateLimit(t *testing.T) {
 		t.Fatalf("oauthHits = %d, want still 3 (rate limited)", oauthHits)
 	}
 
-	// 4. After the rate limit window passes, refresh works again
-	mu.Lock()
-	now = now.Add(6 * time.Second)
-	mu.Unlock()
+	// 4. After the monotonic rate-limit window passes, refresh works again.
+	// Move only the gate stamp back past the window; the injected wall clock
+	// has no say in this gate.
 	c.mu.Lock()
+	c.lastRefreshFailureMono = time.Now().Add(-(refreshRateLimit + time.Second))
 	c.tokenExpiry = now.Add(-1 * time.Second)
 	c.mu.Unlock()
 	tok, err = c.Token(ctx)
@@ -1352,11 +1351,84 @@ func TestRefreshRateLimit(t *testing.T) {
 	}
 }
 
+// TestBackwardWallClockJumpDoesNotThrottle verifies the monotonic gate fix:
+// an NTP-style backward step of the injected wall clock must NOT re-arm the
+// 3-failures/5s rate limit once the monotonic window has elapsed. Token
+// expiry still derives from the wall clock (cfg.Now), so the two stay
+// independent.
+func TestBackwardWallClockJumpDoesNotThrottle(t *testing.T) {
+	var mu sync.Mutex
+	now := fixedClock
+	currentNow := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	oauthHits := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("/oauth/v1/generate", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		oauthHits++
+		mu.Unlock()
+		writeJSON(t, w, http.StatusOK, map[string]any{"access_token": "tok-clock", "expires_in": "3599"})
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c, err := NewClient(Config{
+		ConsumerKey: "test-key", ConsumerSecret: "test-secret",
+		Environment: Sandbox, Now: currentNow,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.baseURL = srv.URL
+	ctx := context.Background()
+
+	// Three failures armed the gate, but the monotonic window has since
+	// elapsed. Stamp it directly with a monotonic reading 6s in the past;
+	// really sleeping 5s here would only slow the suite down.
+	c.mu.Lock()
+	c.refreshFailures = 3
+	c.lastRefreshFailureMono = time.Now().Add(-(refreshRateLimit + time.Second))
+	c.mu.Unlock()
+
+	// NTP correction: the wall clock jumps an HOUR backwards. The old
+	// wall-clock gate would see a negative "time since last failure" and
+	// throttle; the monotonic gate must not.
+	mu.Lock()
+	now = fixedClock.Add(-time.Hour)
+	mu.Unlock()
+
+	tok, err := c.Token(ctx)
+	if err != nil {
+		t.Fatalf("refresh after backward wall-clock jump err = %v, want success", err)
+	}
+	if tok != "tok-clock" {
+		t.Fatalf("token = %q, want tok-clock", tok)
+	}
+	mu.Lock()
+	hits := oauthHits
+	mu.Unlock()
+	if hits != 1 {
+		t.Fatalf("oauthHits = %d, want 1 (gate must not throttle)", hits)
+	}
+	c.mu.RLock()
+	failures, expiry := c.refreshFailures, c.tokenExpiry
+	c.mu.RUnlock()
+	if failures != 0 {
+		t.Fatalf("refreshFailures = %d, want 0 after a successful refresh", failures)
+	}
+	if want := currentNow().Add(refreshCadence(FlexInt64(3599))); !expiry.Equal(want) {
+		t.Fatalf("tokenExpiry = %v, want wall-clock-derived %v", expiry, want)
+	}
+}
+
 // TestForcedRefreshFailuresAdvanceRateLimitClock verifies the rate-limit
 // clock fix: consecutive forced (401-triggered) refresh failures must advance
-// lastRefreshAttempt, so a following non-forced refresh within the 5s window
-// is rate-limited instead of escaping on a stale clock. Forced refreshes
-// themselves still bypass the gate.
+// lastRefreshFailureMono, so a following non-forced refresh within the 5s
+// monotonic window is rate-limited instead of escaping on a stale clock.
+// Forced refreshes themselves still bypass the gate.
 func TestForcedRefreshFailuresAdvanceRateLimitClock(t *testing.T) {
 	var mu sync.Mutex
 	now := fixedClock
@@ -1411,9 +1483,9 @@ func TestForcedRefreshFailuresAdvanceRateLimitClock(t *testing.T) {
 		t.Fatalf("refreshFailures = %d, want 3", failures)
 	}
 
-	// The 4th refresh is non-forced and (the clock never advanced past
-	// fixedClock) within 5s of the forced failures, so it must be
-	// rate-limited without touching the wire.
+	// The 4th refresh is non-forced and within 5s (monotonic) of the forced
+	// failures, so it must be rate-limited without touching the wire. The
+	// injected wall clock is irrelevant to this gate.
 	_, _, err = c.tokenWithGen(ctx)
 	if err == nil || !strings.Contains(err.Error(), "rate limited") {
 		t.Fatalf("non-forced refresh after 3 forced failures err = %v, want a rate-limit error", err)
@@ -1426,27 +1498,18 @@ func TestForcedRefreshFailuresAdvanceRateLimitClock(t *testing.T) {
 }
 
 // TestThreeTimeoutsSpreadOutStillGateFourth verifies the failure-instant rate
-// limit clock: lastRefreshAttempt is stamped only when an attempt FAILS, so
-// a hung in-flight refresh must not extend the 5s gate. Sequence: three
-// transport failures spread out, then a fourth attempt that hangs past the
-// window — a fifth call inside the hang must pass the gate (the old
-// attempt-start stamp would have gated it on the hung attempt's start time).
+// limit clock: lastRefreshFailureMono is stamped only when an attempt FAILS,
+// so a hung in-flight refresh must not extend the 5s gate. Three transport
+// failures are followed by a fourth attempt that passes the (elapsed) gate
+// and hangs; a fifth call inside the hang must pass too. The gate runs on
+// monotonic time, so elapsed time is simulated by moving the private stamp
+// back — the injected wall clock is fixed throughout and must not matter.
+//
 // refresh is called directly (not via Token/tokenWithGen) to bypass the
 // single-flight leader election, which would otherwise make the fifth caller
 // wait on the hung leader instead of reaching the gate check.
 func TestThreeTimeoutsSpreadOutStillGateFourth(t *testing.T) {
 	var mu sync.Mutex
-	now := fixedClock
-	currentNow := func() time.Time {
-		mu.Lock()
-		defer mu.Unlock()
-		return now
-	}
-	advance := func(d time.Duration) {
-		mu.Lock()
-		now = now.Add(d)
-		mu.Unlock()
-	}
 	oauthHits := 0
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -1459,7 +1522,7 @@ func TestThreeTimeoutsSpreadOutStillGateFourth(t *testing.T) {
 		mu.Unlock()
 		if n == 4 {
 			// Hang until the test releases us: the client-side gate check
-			// for this attempt has already run (and stamped the old clock).
+			// for this attempt has already run.
 			once.Do(func() { close(entered) })
 			<-release
 		}
@@ -1473,7 +1536,7 @@ func TestThreeTimeoutsSpreadOutStillGateFourth(t *testing.T) {
 	c, err := NewClient(Config{
 		ConsumerKey: "test-key", ConsumerSecret: "test-secret",
 		Shortcode: testShortcode, Passkey: testPasskey,
-		Environment: Sandbox, Now: currentNow,
+		Environment: Sandbox, Now: func() time.Time { return fixedClock },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1481,17 +1544,18 @@ func TestThreeTimeoutsSpreadOutStillGateFourth(t *testing.T) {
 	c.baseURL = srv.URL
 	ctx := context.Background()
 
-	// Three consecutive transport failures, 1s and 2s apart: each stamps
-	// lastRefreshAttempt at its failure instant (t0, t0+1s, t0+2s).
+	// Three consecutive transport failures: each stamps
+	// lastRefreshFailureMono at its failure instant.
 	for i := 0; i < 3; i++ {
 		if _, err := c.refresh(ctx, false); err == nil {
 			t.Fatalf("refresh %d succeeded against an aborting endpoint, want failure", i+1)
 		}
-		advance(time.Second)
 	}
-	// At t0+7s the window (last failure t0+2s) has fully elapsed: the fourth
-	// attempt passes the gate and hangs in the network leg.
-	advance(4 * time.Second)
+	// The window has elapsed monotonically: the last failure is 7s old, so
+	// the fourth attempt passes the gate and hangs in the network leg.
+	c.mu.Lock()
+	c.lastRefreshFailureMono = time.Now().Add(-7 * time.Second)
+	c.mu.Unlock()
 	hangDone := make(chan struct{})
 	go func() {
 		_, _ = c.refresh(ctx, false)
@@ -1499,11 +1563,9 @@ func TestThreeTimeoutsSpreadOutStillGateFourth(t *testing.T) {
 	}()
 	<-entered // the gate check for attempt 4 has run
 
-	// While attempt 4 is still in flight, advance to t0+9s. The last
-	// FAILURE is still t0+2s (7s ago) — attempt 4 has not failed yet — so
-	// the fifth call must pass the gate. The old attempt-start stamp (t0+7s)
-	// would have made this look 2s inside the window and gated it.
-	advance(2 * time.Second)
+	// While attempt 4 is still in flight, the last FAILURE stamp is still
+	// ~7s old — attempt 4 has not failed yet — so the fifth call must pass
+	// the gate. The old attempt-start stamp would have gated it.
 	_, err = c.refresh(ctx, false)
 	if err == nil {
 		t.Fatal("fifth refresh succeeded against an aborting endpoint, want a transport error")
@@ -1790,6 +1852,59 @@ func TestSTKQueryPayloadRendersRedacted(t *testing.T) {
 		t.Errorf("GoString leaks the Password: %s", p.GoString())
 	}
 	_ = leakPass // documented in helpers.GeneratePassword, not needed here
+}
+
+// stkPushPayload is the value actually dispatched by STKPush: it embeds
+// STKPushRequest AND carries the injected Password. As an anonymous struct it
+// promoted STKPushRequest's own GoString/Format, which render only the
+// EMBEDDED fields — dropping Password from the render entirely (so a debug
+// render could never surface it) and leaving the credential-carrying wire
+// value without redaction of its own. Every verb, for the value and the
+// pointer, must now route through redactCredentials(payload, "Password"):
+// Password must never appear, while the non-secret wire fields stay useful.
+func TestSTKPushPayloadRendersRedacted(t *testing.T) {
+	const b64Leaked = "MTc0Mzc5UEFTU0tFWTEyMw=="
+	p := stkPushPayload{
+		STKPushRequest: STKPushRequest{
+			BusinessShortCode: testShortcode,
+			TransactionType:   "CustomerPayBillOnline",
+			Amount:            1,
+			PartyA:            "254708374149",
+			PartyB:            testShortcode,
+			PhoneNumber:       "254708374149",
+			CallBackURL:       "https://example.com/callback",
+			AccountReference:  "ref-1",
+			TransactionDesc:   "test",
+		},
+		Password:  b64Leaked,
+		Timestamp: "20260101150000",
+	}
+	renderings := map[string]string{
+		"value %v":   fmt.Sprintf("%v", p),
+		"value %+v":  fmt.Sprintf("%+v", p),
+		"value %#v":  fmt.Sprintf("%#v", p),
+		"pointer %v": fmt.Sprintf("%v", &p),
+	}
+	for name, rendered := range renderings {
+		if strings.Contains(rendered, b64Leaked) {
+			t.Errorf("%s leaks the Password: %s", name, rendered)
+		}
+		if !strings.Contains(rendered, "[REDACTED]") {
+			t.Errorf("%s lost the redaction marker: %s", name, rendered)
+		}
+		// The non-secret wire fields must survive so a debug render stays
+		// useful: the shortcode identifies the paying business and the
+		// timestamp is what the Password was derived from.
+		if !strings.Contains(rendered, testShortcode) {
+			t.Errorf("%s lost BusinessShortCode: %s", name, rendered)
+		}
+		if !strings.Contains(rendered, "20260101150000") {
+			t.Errorf("%s lost Timestamp: %s", name, rendered)
+		}
+	}
+	if strings.Contains(p.GoString(), b64Leaked) {
+		t.Errorf("GoString leaks the Password: %s", p.GoString())
+	}
 }
 
 // A closed client must not issue ANOTHER OAuth round-trip.

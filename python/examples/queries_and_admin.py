@@ -61,14 +61,14 @@ def main() -> None:
         # 1. Transaction Status — EXACTLY ONE of transaction_id /
         #    original_conversation_id (CommandID/IdentifierType are defaulted).
         report("TransactionStatus", client.transaction_status(TransactionStatusRequest(
-            initiator=initiator, security_credential=cred, transaction_id="NLJ7RT61SV",
+            initiator=initiator, security_credential=cred, transaction_id="DEMO_TRANSACTION_01",
             party_a=shortcode, remarks="status check", result_url=result_url,
             queue_time_out_url=timeout_url,
         )))
 
         # 2. Reversal — C2B ONLY; reverse B2C payouts in the M-PESA portal.
         report("Reversal", client.reversal(ReversalRequest(
-            initiator=initiator, security_credential=cred, transaction_id="NLJ7RT61SV",
+            initiator=initiator, security_credential=cred, transaction_id="DEMO_TRANSACTION_01",
             amount=100, receiver_party=shortcode, remarks="duplicate charge",
             result_url=result_url, queue_time_out_url=timeout_url,
         )))

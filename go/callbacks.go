@@ -35,6 +35,22 @@ type STKCallbackBody struct {
 	STKCallback STKCallbackResult `json:"stkCallback"`
 }
 
+// String/GoString/Format on the two envelope wrappers delegate to the
+// whitelist render of the inner result, so formatting ANY level of a parsed
+// callback — value or pointer, %v/%+v/%#v — is PII-safe. Without these, the
+// outer structs would fall back to the default printer and expose the raw
+// inner fields under %+v.
+func (c STKCallback) String() string   { return c.Body.STKCallback.redactedCallback() }
+func (c STKCallback) GoString() string { return c.Body.STKCallback.redactedCallback() }
+func (c STKCallback) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, c.Body.STKCallback.redactedCallback())
+}
+func (b STKCallbackBody) String() string   { return b.STKCallback.redactedCallback() }
+func (b STKCallbackBody) GoString() string { return b.STKCallback.redactedCallback() }
+func (b STKCallbackBody) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, b.STKCallback.redactedCallback())
+}
+
 // STKCallbackResult is the transaction outcome. CallbackMetadata is absent on
 // failures — parse defensively via MetadataMap.
 type STKCallbackResult struct {
@@ -77,15 +93,63 @@ func buildSTKMetadataCache(items []MetadataItem) *stkMetadataCache {
 // UnmarshalJSON decodes the wire shape and eagerly builds the flattened
 // metadata view. The alias avoids recursion (and leaves metaCache unset until
 // we assign it here); FlexString still decodes through its own UnmarshalJSON.
+// Decoded scalars are capped at maxScalarLen bytes (Python coerce_str parity)
+// before the cache is built, so no oversized gateway string reaches a render.
 func (r *STKCallbackResult) UnmarshalJSON(b []byte) error {
 	type plain STKCallbackResult
 	var p plain
 	if err := json.Unmarshal(b, &p); err != nil {
 		return err
 	}
+	capWireStrings(&p)
 	*r = STKCallbackResult(p)
 	r.metaCache = buildSTKMetadataCache(r.metadataItems())
 	return nil
+}
+
+// redactedCallback is the whitelist render for a parsed callback. Only the
+// coarse outcome fields are shown: CallbackMetadata values (the customer
+// MSISDN and the M-Pesa receipt) are deliberately excluded, so no fmt verb on
+// a parsed callback can leak PII even if the gateway echoed hostile values.
+func (r STKCallbackResult) redactedCallback() string {
+	return fmt.Sprintf("STKCallbackResult{ResultCode:%q ResultDesc:%q MerchantRequestID:%q CheckoutRequestID:%q DuplicateKeys:%d HasMetadata:%t}",
+		scrubPII(r.ResultCode.String()), scrubPII(r.ResultDesc),
+		scrubPII(r.MerchantRequestID), scrubPII(r.CheckoutRequestID),
+		r.DuplicateKeys(), r.CallbackMetadata != nil)
+}
+
+// String/GoString/Format route EVERY fmt verb (%v, %+v, %#v, %s) through the
+// whitelist render. A bare struct without Format would print raw metadata
+// values under %+v, which is exactly the leak this closes.
+func (r STKCallbackResult) String() string   { return r.redactedCallback() }
+func (r STKCallbackResult) GoString() string { return r.redactedCallback() }
+func (r STKCallbackResult) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, r.redactedCallback())
+}
+
+// LogSafe returns a whitelist map safe for structured logging. It contains
+// no metadata values — use SafeMetadataMap when advisory values are needed.
+func (r STKCallbackResult) LogSafe() map[string]any {
+	return map[string]any{
+		"ResultCode":        scrubPII(r.ResultCode.String()),
+		"ResultDesc":        scrubPII(r.ResultDesc),
+		"MerchantRequestID": scrubPII(r.MerchantRequestID),
+		"CheckoutRequestID": scrubPII(r.CheckoutRequestID),
+		"DuplicateKeys":     r.DuplicateKeys(),
+		"HasMetadata":       r.CallbackMetadata != nil,
+	}
+}
+
+// SafeMetadataMap is the log-safe form of MetadataMap: the same flattened,
+// first-wins values with every MSISDN and receipt-like token replaced by
+// [REDACTED]. MetadataMap itself stays raw for callers that display wire
+// values to an authorised operator; this is the form for logs and errors.
+func (r STKCallbackResult) SafeMetadataMap() map[string]any {
+	md := r.MetadataMap()
+	for k, v := range md {
+		md[k] = scrubPIIValue(v)
+	}
+	return md
 }
 
 func (r STKCallbackResult) metadataItems() []MetadataItem {
@@ -257,6 +321,9 @@ func ParseSTKCallback(body []byte) (*STKCallbackResult, error) {
 		ResultDesc:        union.ResultDesc,
 		CallbackMetadata:  union.CallbackMetadata,
 	}
+	// The bare-shape path does not go through STKCallbackResult.UnmarshalJSON,
+	// so cap its scalars here to keep the two paths identical.
+	capWireStrings(res)
 	res.metaCache = buildSTKMetadataCache(res.metadataItems())
 	return res, nil
 }
@@ -293,6 +360,19 @@ type MetadataItem struct {
 	Value json.RawMessage `json:"Value,omitempty"`
 }
 
+// GoString/Format render a metadata item with its NAME and a scrubbed value,
+// never the raw MSISDN or receipt. decodedValue is what MetadataMap exposes;
+// this render is for the fmt path, which otherwise prints Value verbatim.
+func (m MetadataItem) GoString() string {
+	return fmt.Sprintf("MetadataItem{Name:%q Value:%q}", scrubPII(m.Name), scrubPII(string(m.Value)))
+}
+
+// String matches GoString for %v/%s.
+func (m MetadataItem) String() string { return m.GoString() }
+
+// Format routes every fmt verb through the scrubbed render.
+func (m MetadataItem) Format(f fmt.State, verb rune) { _, _ = fmt.Fprint(f, m.GoString()) }
+
 // decodedValue coerces raw JSON leniently: empty/null → nil (explicit absence,
 // never a fake zero); integers without ./e/E → int64 (preserves
 // TransactionDate/PhoneNumber magnitudes); then float64, string, bool, and
@@ -324,7 +404,8 @@ func (m MetadataItem) decodedValue() any {
 	}
 	var s string
 	if err := json.Unmarshal(m.Value, &s); err == nil {
-		return s
+		// Python coerce_str caps string metadata at 4096; do the same here.
+		return capScalar(s)
 	}
 	var b bool
 	if err := json.Unmarshal(m.Value, &b); err == nil {
