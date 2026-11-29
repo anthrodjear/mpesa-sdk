@@ -1,7 +1,7 @@
 # M-Pesa Daraja SDK
 
 [![Go](https://img.shields.io/badge/Go-1.26.11+-00ADD8?logo=go&logoColor=white)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
-[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://pypi.org/project/mpesa-sdk/)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://pypi.org/project/mpesa-daraja-core/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9+-3178C6?logo=typescript&logoColor=white)](https://www.npmjs.com/package/@mpesa-sdk/core)
 [![npm](https://img.shields.io/npm/v/@mpesa-sdk/core?label=npm)](https://www.npmjs.com/package/@mpesa-sdk/core)
 [![CI](https://github.com/anthrodjear/mpesa-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/anthrodjear/mpesa-sdk/actions/workflows/ci.yml)
@@ -15,7 +15,7 @@ All twelve business endpoint families — fifteen calls — are covered (STK Pus
 | Language   | Version  | Install                        | Import                                  | Runtime deps                          |
 |------------|----------|--------------------------------|-----------------------------------------|---------------------------------------|
 | Go         | 1.26.11+ | `go get github.com/anthrodjear/mpesa-sdk/go` | `import mpesa "github.com/anthrodjear/mpesa-sdk/go"` | none (stdlib only)                    |
-| Python     | 3.11+    | `pip install mpesa-sdk`        | `import mpesa`                           | `requests`, `cryptography`            |
+| Python     | 3.11+    | `pip install mpesa-daraja-core` | `import mpesa`                           | `requests`, `cryptography`            |
 | TypeScript | Node ≥20 | `npm install @mpesa-sdk/core`  | `import { ... } from "@mpesa-sdk/core"`  | none (native `fetch` + `node:crypto`) |
 
 ## Getting credentials
@@ -495,7 +495,7 @@ Listed so log inspection doesn't panic you; the SDKs emit/accept these verbatim:
 ```
 .
 ├── go/                     # Go engine (module github.com/anthrodjear/mpesa-sdk/go) — version.go, examples/stk_push/, testdata/
-├── python/                 # PyPI mpesa-sdk — mpesa/ package, examples/, tests/
+├── python/                 # PyPI mpesa-daraja-core — mpesa/ package, examples/, tests/
 ├── typescript/             # npm @mpesa-sdk/core (published 0.8.1) — src/, examples/, test/
 ├── docs/apis/              # per-endpoint reference — source of truth for wire contracts
 ├── docs/security-audit-0.8.0.md # fresh 0.8.0 Capslock run (fixes shipped 0.8.1)

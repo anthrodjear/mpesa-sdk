@@ -16,7 +16,7 @@ from setuptools import find_packages, setup
 LONG_DESCRIPTION = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
 
 setup(
-    name="mpesa-sdk",
+    name="mpesa-daraja-core",
     version="0.8.1",
     description=("M-Pesa Daraja SDK for Python — one hardened core shared with Go "
                  "and TypeScript under a single executable wire contract."),

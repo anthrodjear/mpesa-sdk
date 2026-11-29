@@ -11,7 +11,7 @@ single-flight token refresh, 401-retry once, SSRF-hardened callback URLs,
 redacted credential rendering, and fail-safe result classification.
 
 This is the Go engine of a three-engine SDK; the wire contract is shared with
-the [Python](https://pypi.org/project/mpesa-sdk/) and
+the [Python](https://pypi.org/project/mpesa-daraja-core/) and
 [TypeScript](https://www.npmjs.com/package/@mpesa-sdk/core) engines.
 
 ## Install

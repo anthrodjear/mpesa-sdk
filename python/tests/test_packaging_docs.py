@@ -5,7 +5,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_pypi_readme_is_a_self_contained_quickstart():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert "pip install mpesa-sdk" in readme
+    assert "pip install mpesa-daraja-core" in readme
     assert "MpesaClient.from_env()" in readme
     assert "MPESA_CONSUMER_KEY" in readme
     assert "stk_push(" in readme

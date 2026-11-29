@@ -1,0 +1,54 @@
+name: Publish to PyPI
+
+# Trusted publishing: no PyPI API token is stored in this repository.
+# Register this workflow at pypi.org with owner=anthrodjear,
+# repository=mpesa-sdk, workflow=publish-pypi.yml, environment=pypi.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Build and publish mpesa-daraja-core
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out the tagged revision
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify tag matches the distribution version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version="$(cd python && python setup.py --version)"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$version" != "$tag" ]; then
+            echo "Tag $tag does not match setup.py version $version" >&2
+            exit 1
+          fi
+
+      - name: Build sdist and wheel
+        shell: bash
+        run: |
+          python -m pip install --upgrade build
+          cd python
+          python -m build
+
+      - name: Publish with trusted publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: python/dist/

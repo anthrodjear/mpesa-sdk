@@ -1,13 +1,13 @@
-# mpesa-sdk
+# mpesa-daraja-core
 
-[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python)](https://pypi.org/project/mpesa-sdk/)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python)](https://pypi.org/project/mpesa-daraja-core/)
 
 Python SDK for the Safaricom M-Pesa Daraja API. Zero-config first call: four environment variables and one client.
 
 ## Install
 
 ```sh
-pip install mpesa-sdk
+pip install mpesa-daraja-core
 ```
 
 ## Quick start

@@ -71,3 +71,13 @@ Don't:
 ## Dependency updates
 
 Dependabot targets `develop`, never `main`. Only patch bumps of development dependencies auto-merge; production patches, all minor/major bumps and GitHub Actions bumps need owner review. Policy and schedule: [SECURITY.md](SECURITY.md#dependency-update-automation) and [`.github/dependabot.yml`](.github/dependabot.yml).
+
+## Publishing to PyPI
+
+The Python distribution is `mpesa-daraja-core`; its import package is `mpesa`. Publishing uses PyPI Trusted Publishing (OIDC), so no PyPI API token is stored in this repository.
+
+- Bump all six version literals together and commit to `develop`; promotion to `main` stays automated.
+- Once the release is on `main`, push the matching `vX.Y.Z` tag. `.github/workflows/publish-pypi.yml` verifies the tag equals `setup.py --version`, builds the sdist and wheel, and publishes with `pypa/gh-action-pypi-publish@release/v1`.
+- The job runs in the `pypi` GitHub environment. Configure that environment in repository settings with required reviewers; only maintainers who should be able to publish may approve it.
+- The PyPI trusted publisher is registered with owner `anthrodjear`, repository `mpesa-sdk`, workflow `publish-pypi.yml`, environment `pypi`, project `mpesa-daraja-core`.
+- `workflow_dispatch` allows an owner-triggered publish of the current checkout and skips the tag/version check.
