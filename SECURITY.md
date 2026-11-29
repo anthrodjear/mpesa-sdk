@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-The source tree tracks `0.10.0` in all three engines; the last published release is `0.9.0` (npm/Go publication of `0.10.0` is a separate, explicitly authorised owner action). Security fixes are applied to the **latest line only** — older patch lines do not receive backports.
+The source tree tracks `0.10.1` in all three engines; the last published release is `0.9.0` (npm/Go publication of `0.10.1` is a separate, explicitly authorised owner action). Security fixes are applied to the **latest line only** — older patch lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|

@@ -1,13 +1,13 @@
 # M-Pesa Daraja SDK — Re-Review Report (2026-11-02 · 0.5.1 → 0.6.0)
 
 > **⚠️ HISTORICAL / SUPERSEDED — this report describes the 0.5.1 → 0.6.0
-> review, not the current release.** The current source version is **0.10.0** (last published release: 0.9.0);
+> review, not the current release.** The current source version is **0.10.1** (last published release: 0.9.0);
 > **B2B Express Checkout, Tax Remittance and Bill Manager shipped in 0.7.0**
 > (see `CHANGES.md:53-77`). Every verdict, scorecard and "remaining gap"
 > below reflects the older 0.6.0 state and is preserved for the record only.
 > Where this report says those endpoint families were still planned or
 > absent, that was true **at the time of this review** and is no longer true
-> in 0.7.x. Do not use this document as a status report for 0.10.0.
+> in 0.7.x. Do not use this document as a status report for 0.10.1.
 
 **Version reviewed:** 0.5.1 as shipped, then 0.6.0 with the fixes below applied.
 **Scope:** `go/`, `python/mpesa/`, `typescript/src/`, `contract/`, `docs/`, `.github/`, packaging manifests.

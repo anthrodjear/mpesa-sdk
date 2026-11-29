@@ -4,14 +4,14 @@
 > Capslock capability analysis of the Go SDK **as shipped at v0.5.1**. Every
 > count, control statement and assessment below describes that release only.
 > **B2B Express Checkout, Tax Remittance and Bill Manager shipped in 0.7.0**
-> (see `CHANGES.md`) and the current source version is **0.10.0** (last published release: 0.9.0); those code paths
+> (see `CHANGES.md`) and the current source version is **0.10.1** (last published release: 0.9.0); those code paths
 > did not exist when these numbers were measured and have **not** been
 > re-measured by Capslock here. A fresh 0.8.0 capability run is recorded in
 > `docs/security-audit-0.8.0.md`. The 2026-11-02 addendum records a
 > subsequent source review, but it is not a fresh capability run. Do not
-> read the counts here as a statement about the 0.10.0 capability footprint.
+> read the counts here as a statement about the 0.10.1 capability footprint.
 
-**Version:** v0.5.1 (historical — superseded by 0.10.0)\
+**Version:** v0.5.1 (historical — superseded by 0.10.1)\
 **Date:** 2026-10-22  
 **Module:** `github.com/anthrodjear/mpesa-sdk/go`  
 **Analysis Tool:** [Google Capslock](https://github.com/google/capslock) v0.3.4
