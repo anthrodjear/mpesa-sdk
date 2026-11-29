@@ -3,65 +3,208 @@ name: Publish to PyPI
 # Trusted publishing: no PyPI API token is stored in this repository.
 # Register this workflow at pypi.org with owner=anthrodjear,
 # repository=mpesa-sdk, workflow=publish-pypi.yml, environment=pypi.
+# Only the `publish` job receives id-token: write; build steps never see OIDC.
 
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release to publish, e.g. 0.9.0 (must equal setup.py --version and have a vX.Y.Z tag)"
+        required: true
+        type: string
 
 permissions:
   contents: read
 
+# Serialize runs for the same version so a second run cannot race the first
+# into a duplicate (immutable) PyPI upload.
+concurrency:
+  group: pypi-publish-${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
+  build:
+    name: Build and verify distributions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+    steps:
+      - name: Resolve and validate release version
+        id: validate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            version="$INPUT_VERSION"
+          else
+            case "$REF_NAME" in
+              v*) version="${REF_NAME#v}" ;;
+              *) echo "Only vX.Y.Z tag pushes trigger a publish" >&2; exit 1 ;;
+            esac
+          fi
+
+          # Strict X.Y.Z only. Rejects v/0.9.0, v0.9, v1.0.0rc1, spaces, etc.
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version '$version': expected X.Y.Z" >&2
+            exit 1
+          fi
+
+          tag="v${version}"
+          # The tag must exist in the remote for EVERY trigger, including manual.
+          if ! remote_refs="$(git ls-remote --exit-code --refs \
+              "${SERVER_URL}/${REPOSITORY}.git" "refs/tags/${tag}")"; then
+            echo "Missing tag refs/tags/${tag}" >&2
+            exit 1
+          fi
+          if [ -z "$remote_refs" ] || \
+             [ "$(printf '%s\n' "$remote_refs" | awk 'NR == 1 { print $2 }')" != "refs/tags/${tag}" ]; then
+            echo "Tag refs/tags/${tag} could not be verified" >&2
+            exit 1
+          fi
+
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "ref=refs/tags/${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the validated tag
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ steps.validate.outputs.ref }}
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Assert distribution version
+        shell: bash
+        env:
+          VERSION: ${{ steps.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          actual="$(cd python && python setup.py --version)"
+          if [ "$actual" != "$VERSION" ]; then
+            echo "setup.py version '$actual' does not match release '$VERSION'" >&2
+            exit 1
+          fi
+
+      - name: Install pinned build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install "build==1.6.1" "twine==7.0.0"
+
+      - name: Build sdist and wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd python
+          python -m build
+
+      - name: Validate distributions with twine
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m twine check python/dist/*
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: python-dist
+          path: python/dist/
+          if-no-files-found: error
+
   publish:
-    name: Build and publish mpesa-daraja-core
+    name: Publish to PyPI
+    needs: build
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
       contents: read
       id-token: write
     steps:
-      - name: Check out the tagged revision
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Download verified distributions
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          python-version: "3.11"
+          name: python-dist
+          path: python/dist
 
-      - name: Verify tag matches the distribution version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Skip upload only when PyPI artifacts are byte-identical
+        id: pypi_check
         shell: bash
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
-          version="$(cd python && python setup.py --version)"
-          tag="${GITHUB_REF_NAME#v}"
-          if [ "$version" != "$tag" ]; then
-            echo "Tag $tag does not match setup.py version $version" >&2
+          set -euo pipefail
+          metadata="$(mktemp)"
+          status="$(curl -sS -o "$metadata" -w '%{http_code}' \
+            "https://pypi.org/pypi/mpesa-daraja-core/${VERSION}/json")"
+
+          if [ "$status" = "404" ]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Version ${VERSION} is not on PyPI yet."
+            exit 0
+          fi
+          if [ "$status" != "200" ]; then
+            echo "PyPI metadata lookup returned HTTP ${status}" >&2
             exit 1
           fi
 
-      - name: Build sdist and wheel
-        shell: bash
-        run: |
-          python -m pip install --upgrade build
-          cd python
-          python -m build
+          python3 - "$metadata" <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import sys
 
-      - name: Skip upload when this version is already on PyPI
-        id: pypi_check
-        shell: bash
-        run: |
-          version="$(cd python && python setup.py --version)"
-          if curl -fsS "https://pypi.org/pypi/mpesa-daraja-core/${version}/json" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Version ${version} is already on PyPI; skipping upload (filenames are immutable)."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+          metadata = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          remote = {
+              item["filename"]: item["digests"]["sha256"]
+              for item in metadata["urls"]
+          }
+          dist = pathlib.Path("python/dist")
+          local = {
+              path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in sorted(dist.iterdir())
+              if path.is_file()
+          }
+          if not local:
+              sys.exit("No distributions found in python/dist; refusing to skip.")
+
+          problems = []
+          for filename in sorted(local):
+              if filename not in remote:
+                  problems.append(f"{filename}: absent from this PyPI release")
+              elif remote[filename] != local[filename]:
+                  problems.append(
+                      f"{filename}: local sha256 {local[filename]} != PyPI sha256 {remote[filename]}"
+                  )
+          for filename in sorted(set(remote) - set(local)):
+              problems.append(f"{filename}: on PyPI but missing locally")
+
+          if problems:
+              sys.exit(
+                  "Artifacts differ from the immutable PyPI release; refusing to skip:\n  "
+                  + "\n  ".join(problems)
+              )
+          print("All distributions match PyPI byte-for-byte; skipping upload.")
+          PY
+
+          echo "exists=true" >> "$GITHUB_OUTPUT"
 
       - name: Publish with trusted publishing
         if: steps.pypi_check.outputs.exists != 'true'
-        uses: pypa/gh-action-pypi-publish@release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: python/dist/
