@@ -1,72 +1,61 @@
-"""Packaging manifest for mpesa-sdk (Python engine of the M-Pesa Daraja SDK monorepo).
+"""Backwards-compatibility shim. The authoritative metadata is ``pyproject.toml``.
 
-Import package: ``mpesa`` (source at python/mpesa/).
-Runtime dependencies:
-    requests     -- HTTP transport for Daraja REST endpoints.
-    cryptography -- RSA PKCS#1 v1.5 encryption for SecurityCredential
-                    generation (stdlib cannot do this safely).
+Every field (name, version, classifiers, dependencies, license expression and
+license files) is declared statically in ``pyproject.toml`` so the sdist and
+the wheel are identical whichever front end builds them. This file exists only
+so that:
 
-Go reference implementation lives in go/ ; API contracts live in docs/apis/.
+* ``python setup.py --version`` and other legacy distutils-style invocations
+  keep working — ``.github/workflows/publish-pypi.yml`` asserts the release
+  version that way, and contributors reach for the muscle-memory command;
+* ``pip install -e .[dev]`` on pip versions that still shell out to
+  ``setup.py`` behaves exactly like ``pip install .``;
+* contributors do not maintain a second, drifting copy of the metadata.
+
+It must stay small. setuptools gives ``setup()`` arguments precedence over the
+``[project]`` table and warns for each field declared in both places
+("``license`` overwritten by ``pyproject.toml``", "``install_requires``
+overwritten in ``pyproject.toml``"), and ignores arguments that
+``pyproject.toml`` has no equivalent for ("``keywords`` defined outside of
+``pyproject.toml`` is ignored"). A metadata argument here would either shadow
+the static declaration or add a second source of truth.
+
+The one deliberate exception is ``version`` (see ``setup()`` at the bottom).
 """
 
 from pathlib import Path
 
-from setuptools import find_packages, setup
+from setuptools import setup
 
+# pyproject.toml declares `readme = "README.md"`. Reading the same file here is
+# a smoke test, not a second declaration: a missing or empty README fails the
+# build loudly instead of quietly publishing an empty PyPI long description.
 LONG_DESCRIPTION = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
 
-setup(
-    name="mpesa-daraja-core",
-    version="0.9.0",
-    description=("M-Pesa Daraja SDK for Python — one hardened core shared with Go "
-                 "and TypeScript under a single executable wire contract."),
-    long_description=LONG_DESCRIPTION,
-    long_description_content_type="text/markdown",
-    author="mpesa-sdk maintainers",
-    url="https://github.com/anthrodjear/mpesa-sdk",
-    project_urls={
-        "Source": "https://github.com/anthrodjear/mpesa-sdk",
-        "Issues": "https://github.com/anthrodjear/mpesa-sdk/issues",
-        "Changelog": "https://github.com/anthrodjear/mpesa-sdk/blob/main/CHANGES.md",
-    },
-    license="MIT",
-    packages=find_packages(exclude=["tests", "tests.*"]),
-    # PEP 561 marker: the package ships inline annotations, so downstream
-    # type checkers must find mpesa/py.typed inside the installed wheel.
-    package_data={"mpesa": ["py.typed"]},
-    include_package_data=True,
-    python_requires=">=3.11",
-    install_requires=[
-        # >=2.32.4 fixes CVE-2024-35195 (verify=False persistence) and
-        # CVE-2024-47081 (netrc credential leak).
-        "requests>=2.32.4,<3",
-        # Minimum floor for the bundled-OpenSSL advisory lineage; bounded
-        # before the next major line. (An earlier revision cited
-        # CVE-2026-34181/12797 here; 12797 is a litellm advisory and
-        # 34181 is a PKCS#12 PBMAC1 issue this SDK never exercises — the
-        # SDK only parses public DER/PEM X.509 certificates.)
-        "cryptography>=48.0.1,<51",
-    ],
-    extras_require={
-        "dev": [
-            "pytest>=8",
-            # Coverage measurement (the 0.4.0 review's open item: Python
-            # statement coverage was unmeasurable, so a regression in test
-            # depth was invisible to CI). Run with
-            #   python -m pytest tests --cov=mpesa --cov-report=term-missing
-            "pytest-cov>=6",
-        ],
-    },
-    classifiers=[
-        "Development Status :: 4 - Beta",
-        "Intended Audience :: Developers",
-        "License :: OSI Approved :: MIT License",
-        "Operating System :: OS Independent",
-        "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.11",
-        "Programming Language :: Python :: 3.12",
-        "Topic :: Office/Business :: Financial",
-        "Topic :: Software Development :: Libraries :: Python Modules",
-    ],
-    keywords=["mpesa", "daraja", "safaricom", "stk-push", "payments", "mobile-money", "kenya"],
-)
+if not LONG_DESCRIPTION.strip():
+    raise SystemExit(
+        "python/README.md is empty or whitespace-only; the published long "
+        "description would be empty. Write the README pyproject.toml points at."
+    )
+
+# `version` is mirrored rather than delegated because two other gates read
+# this literal, and neither of them can follow it into pyproject.toml:
+#
+#   * ci.yml's "Version parity" step greps the quoted version literal out of every
+#     language binding's manifest (go/version.go, python/setup.py,
+#     python/mpesa/__init__.py, typescript/package.json,
+#     typescript/src/index.ts, package-lock.json) and fails on drift;
+#   * the release ritual in CONTRIBUTING.md names python/setup.py as one of
+#     the literals a version bump must move.
+#
+# pyproject.toml remains authoritative — setuptools applies `[project]` after
+# these arguments, so a disagreement resolves to pyproject and prints a
+# warning instead of silently producing a differently-versioned artifact.
+# Drift in either direction is caught before it ships:
+#
+#   pyproject bumped, setup.py forgotten -> tests/test_packaging.py compares
+#       [project].version against mpesa.__version__ and fails;
+#   setup.py bumped, pyproject forgotten -> the same parity gate fails on the
+#       go/version.go and mpesa/__init__.py literals, and publish-pypi.yml's
+#       "Assert distribution version" (this very call) fails against the tag.
+setup(version="0.9.0")

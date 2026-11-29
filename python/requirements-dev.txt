@@ -1,3 +1,0 @@
-# Developer install; keep the pin in sync with [project.optional-dependencies].dev
-# in pyproject.toml and setup.py's extras_require.
--e .[dev]

@@ -1,12 +1,13 @@
 # Ruff configuration for the Python binding.
 #
 # This file IS the Python lint gate. `ruff check .` runs from this directory in
-# CI (`.github/workflows/ci.yml`, python job, ruff pinned to 0.16.9). There is
-# no `pyproject.toml` or `setup.cfg` anywhere in the repository, so before this
-# existed ruff fell back to its built-in defaults -- which are far broader than
-# the classic set and have shifted between minor releases. An unpinned tool
-# changing its defaults turns a green job red with no commit here, and a
+# CI (`.github/workflows/ci.yml`, python job, ruff pinned to 0.16.9). Before
+# this existed ruff fell back to its built-in defaults -- far broader than the
+# classic set and shifting between minor releases. An unpinned tool changing
+# its defaults turns a green job red with no commit here, and a
 # narrower-than-documented selection silently stops catching real defects.
+# `python/pyproject.toml` now exists for packaging, but ruff resolves this
+# `ruff.toml` first, so this file remains the authoritative lint config.
 #
 # Rule selection principle: correctness first, then the defect classes that
 # actually apply to a payments SDK. Nothing is selected for style.
