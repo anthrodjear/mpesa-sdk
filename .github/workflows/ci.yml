@@ -26,6 +26,12 @@ on:
 #                                   not GITHUB_TOKEN, so they are unaffected
 #   golangci-lint-action ........... read (annotations); pull-requests: read is
 #                                   only needed for `only-new-issues`, unused here
+#   gitleaks CLI ................... no token at all: the full-history scan runs
+#                                   locally on the checkout (see `security` job)
+#   codeql-action .................. no code-scanning upload, so it needs no
+#                                   `security-events: write`; SARIF is gated
+#                                   locally instead (fork PRs hold a read-only
+#                                   token, so an upload gate would fail them)
 #
 # Nothing in this workflow writes to the repository, opens a PR, or publishes a
 # package, so no write scope is granted anywhere.
@@ -173,9 +179,89 @@ jobs:
     # Consequence, intended: hitting this timeout is now itself a failure. A
     # scanner that hangs (network stall, module proxy hang, a pathological
     # analysis blow-up) fails the merge rather than silently reporting success.
-    timeout-minutes: 10
+    #
+    # Raised from 10 to 15 minutes when the full-history gitleaks scan and the
+    # three-language CodeQL analysis were added to this job. The `required` gate
+    # in required-checks.yml still waits 25 minutes, so this leaves 10 minutes
+    # of scheduling slack; the timeout itself remains a hard failure.
+    timeout-minutes: 15
     steps:
+      # `gitleaks git` walks every commit reachable from HEAD, not just the
+      # commits in this push/PR. A shallow checkout would make the full-history
+      # claim false and hide anything committed earlier in the repository.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      # -------------------------------------------------------------------
+      # Secret scan: gitleaks CLI, pinned by release version AND by the SHA-256
+      # of the downloaded archive. Nothing is installed into an engine; this is
+      # an ephemeral CI-runner tool only. The config is generated in RUNNER_TEMP
+      # (outside the checkout) so the scanner cannot flag its own regexes.
+      # -------------------------------------------------------------------
+      - name: Install gitleaks 8.30.1 (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 "https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz" -o gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  gitleaks_8.30.1_linux_x64.tar.gz" | sha256sum --check --strict
+          tar -xzf gitleaks_8.30.1_linux_x64.tar.gz gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Write gitleaks config (MPESA_* patterns + fixture allowlist)
+        run: |
+          cat > "$RUNNER_TEMP/gitleaks-ci.toml" <<'EOF'
+          title = "mpesa-sdk CI secret scan"
+
+          # Keep upstream detectors (PEM keys, provider tokens, ...) alongside
+          # the SDK-specific rules below.
+          [extend]
+          useDefault = true
+
+          [[rules]]
+          id = "mpesa-credential-value"
+          description = "Hardcoded MPESA_* credential value"
+          regex = '''(?i)\b(MPESA_(?:CONSUMER_SECRET|CONSUMER_KEY|PASSKEY|INITIATOR_PASSWORD|TAX_PIN))\b\s*(?:=|:|=>)\s*["'`]?([A-Za-z0-9_/+=-]{12,120})["'`]?'''
+          secretGroup = 2
+          keywords = ["MPESA_"]
+          tags = ["mpesa", "key"]
+
+          # v8.21+ syntax. regexes target the captured secret by default.
+          [[rules.allowlists]]
+          # Docs and examples spell these as placeholders, not credentials.
+          # Narrow on purpose: a broad `test.*` would also mask a real secret
+          # that happens to start with "test".
+          regexes = [
+            '''(?i)^(?:your[-_].*|example[-_].*|placeholder[-_].*|sample[-_].*|changeme|dummy|fake|redacted|xxx+|\$\{.*\}|<[^>]+>|\.\.\.)$''',
+          ]
+
+          # v8.25+ global allowlist syntax.
+          [[allowlists]]
+          description = "Public fixtures, docs and test scaffolding hold intentionally fake values"
+          paths = [
+            '''(^|/)contract/fixtures/''',
+            '''(^|/)go/testdata/''',
+            '''(^|/)python/tests/''',
+            '''(^|/)typescript/test/''',
+            '''(^|/)docs/''',
+            '''(^|/)examples/''',
+            '''(^|/)(README|SECURITY)\.md$''',
+          ]
+          EOF
+
+      - name: Gitleaks full-history scan (hard gate)
+        # `gitleaks git` (the current form of the deprecated `detect`) walks all
+        # commits reachable from HEAD with no --log-opts range, which is why
+        # checkout above uses fetch-depth: 0. --redact keeps any matched value
+        # out of the log. Exit code 2 means leaks were found.
+        run: |
+          gitleaks git \
+            --config "$RUNNER_TEMP/gitleaks-ci.toml" \
+            --redact \
+            --exit-code 2 \
+            --verbose \
+            .
 
       # One toolchain for the whole job, pinned to the exact patch that the `go`
       # job builds and tests with. govulncheck derives the standard-library
@@ -204,6 +290,28 @@ jobs:
           node-version: '20'
           cache: 'npm'
           cache-dependency-path: typescript/package-lock.json
+
+      # -------------------------------------------------------------------
+      # SAST: CodeQL across all three engines. All toolchains are installed
+      # BEFORE init (CodeQL warns when Go reaches PATH after init). Results are
+      # deliberately NOT uploaded to Code Scanning: that would need
+      # `security-events: write` on a job that executes untrusted PR code, and
+      # fork PRs hold a read-only token regardless. The SARIF is gated locally
+      # at the end of this job instead, keeping the token least-privilege.
+      # -------------------------------------------------------------------
+      - name: Initialize CodeQL (Go, Python, TypeScript)
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          # Comma-separated languages run sequentially in this single job:
+          # adding a matrix would duplicate every other gate in `security`.
+          languages: go,python,javascript-typescript
+
+      - name: Build for CodeQL (Go module lives in go/)
+        # An explicit autobuild is required for the compiled Go language;
+        # Python and TypeScript use their extraction-only default mode.
+        uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          working-directory: go
 
       - name: Install govulncheck
         # Pinned, not `@latest`. `@latest` resolved mutable upstream content at
@@ -259,3 +367,83 @@ jobs:
         # the log for triage instead of blocking every PR.
         run: npm audit --audit-level=high
         working-directory: typescript
+
+      - name: Analyze with CodeQL (SARIF only, no upload)
+        # `upload: never` + `upload-database: false` keep this job on the same
+        # read-only token as every other job: no SARIF/database upload, hence no
+        # `security-events: write`. Findings are enforced by the next step.
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          upload: never
+          upload-database: 'false'
+          output: ${{ runner.temp }}/codeql-results
+          post-processed-sarif-path: ${{ runner.temp }}/codeql-postprocessed
+
+      - name: Enforce CodeQL High/Critical findings (hard gate)
+        # CodeQL's `analyze` step does not fail on findings by itself when
+        # uploads are disabled, so the gate is explicit. Threshold matches the
+        # npm audit gate: >= 7.0 is High/Critical on the SARIF
+        # `security-severity` scale; lower severities are triage-only. Only IDs
+        # and locations are printed - never result snippets or secrets.
+        run: |
+          python - <<'PY'
+          import glob, json, os, sys
+
+          roots = [os.path.join(os.environ["RUNNER_TEMP"], d)
+                   for d in ("codeql-results", "codeql-postprocessed")]
+          paths = sorted(p for root in roots for p in glob.glob(os.path.join(root, "*.sarif")))
+          if not paths:
+              print("::error::CodeQL produced no SARIF results - refusing to pass the gate")
+              sys.exit(1)
+
+          seen = set()
+          blocking = []
+          for path in paths:
+              with open(path, encoding="utf-8") as fh:
+                  doc = json.load(fh)
+              for run in doc.get("runs", []):
+                  rules = {r.get("id", ""): r
+                           for r in run.get("tool", {}).get("driver", {}).get("rules", [])}
+                  for result in run.get("results", []):
+                      rule_id = result.get("ruleId", "?")
+                      rule = rules.get(rule_id, {})
+                      raw = rule.get("properties", {}).get("security-severity")
+                      try:
+                          severity = float(raw) if raw is not None else 0.0
+                      except (TypeError, ValueError):
+                          severity = 0.0
+                      if severity < 7.0:
+                          continue
+                      location = ""
+                      try:
+                          location = result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                      except (KeyError, IndexError, TypeError):
+                          pass
+                      key = (rule_id, location)
+                      if key in seen:
+                          continue
+                      seen.add(key)
+                      blocking.append((rule_id, location))
+
+          if blocking:
+              for rule_id, location in blocking[:50]:
+                  print(f"::error::CodeQL {rule_id} (High/Critical) at {location or 'unknown location'}")
+              if len(blocking) > 50:
+                  print(f"::error::... and {len(blocking) - 50} more High/Critical CodeQL findings")
+              sys.exit(1)
+          print(f"CodeQL gate passed: {len(paths)} SARIF file(s), no High/Critical findings")
+          PY
+
+      - name: Coverage baseline report (non-blocking)
+        # Coverage IS measured by the three engine jobs (`go test -cover`,
+        # `pytest --cov-report=term-missing`, vitest `--coverage`), but there is
+        # no reliable baseline yet: no threshold exists in the vitest config,
+        # pytest config or setup.cfg, and the jobs report independently. A floor
+        # added now would fail CI on normal fluctuation rather than on a real
+        # regression. Follow-up: capture 5-10 green runs, take the lowest total
+        # per engine as the baseline, then add `--cov-fail-under`, a vitest
+        # `coverage.thresholds` block and a `go test -coverprofile` parser with a
+        # 1-2 point margin. Deliberately non-blocking until that baseline exists.
+        continue-on-error: true
+        run: |
+          echo "::notice::Coverage is reported, not gated, by the go/python/typescript jobs. No reliable baseline yet; floor deferred (see step comment)."
