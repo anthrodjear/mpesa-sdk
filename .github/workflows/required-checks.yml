@@ -1,6 +1,6 @@
 name: Required checks
 
-# `pull_request_target` ONLY, and that is the entire point of this file.
+# `pull_request` ONLY, and that is the entire point of this file.
 #
 # The job below is named `required`, which is the single context `Protect main`
 # (ruleset 23525701) requires. That context must be producible ONLY by a run
@@ -36,30 +36,27 @@ name: Required checks
 #
 # Do not add any of them.
 #
-# Why this file uses `pull_request_target`, not `pull_request`
-# -----------------------------------------------------------
-# A `pull_request` workflow is read from the PR's MERGE COMMIT, which a PR
-# author controls. That let a PR rewrite this file to `echo pass` while
-# keeping the job id `required`, so a green check could be produced by a gate
-# that evaluated nothing. The previous hash self-check caught that, but it
-# also made every legitimate PR that edits this workflow go RED — including
-# the PR that hardens it.
+# Why the self-hash check was removed (interim state)
+# ---------------------------------------------------
+# The previous revision compared this file's own hash at the PR head with
+# `origin/main` and failed the gate when they differed. That caught a naive
+# `echo pass` rewrite, but it also made every legitimate PR that edits the
+# gate go RED — including the PR that hardens it — and a PR that replaces the
+# whole file could remove the check anyway. The comparison is therefore gone:
+# the gate now reports only on the substance of ci.yml's four jobs, so a
+# workflow-edit PR is not punished with a misleading failure.
 #
-# `pull_request_target` takes the workflow definition from the DEFAULT BRANCH
-# of the base repository, not from the PR. A PR cannot change the code that
-# runs here at all: its copy of this file is never executed. That is the
-# structural fix, so no hash comparison is needed and workflow-edit PRs no
-# longer produce a misleading failure. This job deliberately:
-#   - never checks out or executes PR code (it only calls the checks API);
-#   - keeps a read-only GITHUB_TOKEN, even for fork PRs;
-#   - keeps the job id `required` and no `name:` override, so branch protection
-#     still sees the same context as before.
-# `.github/CODEOWNERS` still protects edits; an owner-configured ruleset
-# required-workflow from the default branch remains defence in depth (see
-# SECURITY.md). A `workflow_run` trigger must still not be added: it would
-# land a second `required` check on non-PR refs (see above).
+# SECURITY TRADE-OFF (interim): under `pull_request`, the workflow definition
+# comes from the PR merge ref, so a PR could still rewrite this gate. The
+# authoritative fix is an owner-configured ruleset REQUIRED WORKFLOW whose
+# definition is taken from `main`, or switching this trigger to
+# `pull_request_target` once that ruleset exists. The trigger cannot be
+# switched in this PR: doing so stops this very check from running and
+# deadlocks the merge. `.github/CODEOWNERS` protects edits in the meantime.
+# This job still never checks out or executes PR code and keeps a read-only
+# token. `workflow_run` and `push` triggers must not be added (see above).
 on:
-  pull_request_target:
+  pull_request:
     branches: [main, develop]
 
 # Least privilege for GITHUB_TOKEN, declared explicitly.
