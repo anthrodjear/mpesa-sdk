@@ -224,8 +224,11 @@ jobs:
               exit 1
             fi
           done
-          if [ ! -f "typescript/${tarball}" ]; then
-            echo "expected tarball typescript/${tarball} was not produced" >&2
+          # This step already cd'd into typescript/, so the pack output is
+          # a bare filename here. The GITHUB_OUTPUT value keeps the repo-
+          # relative `typescript/...` path for the upload step below.
+          if [ ! -f "$tarball" ]; then
+            echo "expected tarball ${tarball} was not produced in typescript/" >&2
             exit 1
           fi
 
