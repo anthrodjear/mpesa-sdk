@@ -793,27 +793,38 @@ export interface AsyncResultEnvelope {
 /**
  * Parse and validate the raw async result callback body.
  *
- * Accepts either:
- * - **Flat**: `{ ResultCode, ResultDesc, ... }`
- * - **Wrapped** (Daraja wire shape): `{ "Result": { ResultCode, ResultDesc, ... } }`
+ * Requires the Daraja wire wrapper:
+ * `{ "Result": { ResultCode, ResultDesc, ... } }`.
+ *
+ * A **flat** two-field body (`{ ResultCode, ResultDesc }`) is REJECTED.
+ * Callbacks are unsigned, so a forged two-field JSON must never survive
+ * structural validation and reach a settlement decision. For the full
+ * envelope (parameters, receipt, bind ID), use {@link ParsedAsyncResult.parse}
+ * / {@link parseAsyncResultBody} — it enforces the same wrapper.
  *
  * `ResultCode`/`ResultDesc` accept `string` OR `number` and are
  * coerced via `String()` — the gateway emits both shapes depending on
  * endpoint/version. `ResultCode` is always `string` after coercion for
  * cross-language parity (Go `FlexString`, Python normalizes to `str`).
  *
- * @throws {TypeError} If the body is not an object or is missing required
- *   fields (`ResultCode`, `ResultDesc` as string or number).
+ * @throws {TypeError} If the body is not an object, the `Result` wrapper is
+ *   missing/malformed, or `ResultCode`/`ResultDesc` are absent or not
+ *   string/number.
  */
 export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
   if (typeof body !== "object" || body === null) {
     throw new TypeError("mpesa: invalid async result envelope");
   }
   const outer = body as Record<string, unknown>;
-  const inner: Record<string, unknown> =
-    typeof outer.Result === "object" && outer.Result !== null
-      ? (outer.Result as Record<string, unknown>)
-      : outer;
+  const innerRaw = outer["Result"];
+  // SECURITY: the wrapper is mandatory. Without it any attacker who learns
+  // the callback URL could POST two fields and pass validation (ADR-010).
+  if (!isPlainObject(innerRaw)) {
+    throw new TypeError(
+      "mpesa: invalid async result envelope: missing Result wrapper",
+    );
+  }
+  const inner: Record<string, unknown> = innerRaw;
   const rawCode = inner.ResultCode;
   const rawDesc = inner.ResultDesc;
   if (
@@ -861,16 +872,18 @@ export const MAX_ASYNC_RESULT_BYTES = 1 << 20;
  *   (Content-Length: <byteLen>)`).
  * @throws {MpesaDecodeError} When the body is not valid JSON or not a JSON
  *   object (via {@link decodeJsonObject} — never a raw `SyntaxError`).
- * @throws {TypeError} When the parsed JSON is not a valid envelope
- *   (from {@link parseAsyncResult}).
+ * @throws {TypeError} When the parsed JSON is not a valid envelope — including
+ *   a flat, unwrapped body (from {@link parseAsyncResult}). Never treat a
+ *   parsed envelope alone as proof of payment: see the pull-verification
+ *   hierarchy in SECURITY.md.
  *
  * @example
  * ```ts
  * import { parseAsyncResultJson } from "@mpesa-sdk/core";
  *
- * // In an HTTP handler (Express-style):
- * const envelope = parseAsyncResultJson(reqBodyText);
- * if (envelope.ResultCode === "0") markSettled(order);
+ * // In an HTTP handler (Express-style). The `Result` wrapper is mandatory:
+ * const envelope = parseAsyncResultJson(reqBodyText); // {"Result":{"ResultCode":...}}
+ * console.log(`Advisory code: ${envelope.ResultCode}`); // NEVER settle from this
  * ```
  */
 export function parseAsyncResultJson(raw: string | Uint8Array): AsyncResultEnvelope {
@@ -923,11 +936,23 @@ const ASYNC_RESULT_REQUIRED_KEYS = ["ResultCode", "ResultDesc"] as const;
  * @example
  * ```ts
  * const result = parseAsyncResultBody(reqBodyText);
- * if (result.classify() === ResultClass.SUCCESS) {
- *   const receipt = result.transactionReceipt();          // typed accessor
- *   const params = result.parameters();                   // first-wins map
- *   const receipt2 = params.get("TransactionReceipt");
- * }
+ *
+ * // UNSIGNED callback — every field is advisory. Bind on the
+ * // OriginatorConversationID persisted when WE sent the request:
+ * const order = repo.byOriginator(result.OriginatorConversationID);
+ * if (!order) return;                               // unknown id ⇒ stop
+ * if (!result.amountMatches(order.amount)) return;  // stored-amount gate
+ *
+ * // `result.classify()` is advisory and NEVER a settlement decision. The
+ * // authoritative verdict is the Result of a transactionStatus query WE
+ * // initiated (its ACK only QUEUES the query). Settle only from THAT Result,
+ * // through a CAS-gated helper that re-runs the bind + amount gate:
+ * settleFromAuthoritativeStatus(parseAsyncResultBody(statusResultBodyText), order);
+ *
+ * // Display-grade accessors on `result` (never settlement inputs):
+ * const receipt = result.transactionReceipt();          // typed accessor
+ * const params = result.parameters();                   // first-wins map
+ * const receipt2 = params.get("TransactionReceipt");
  * ```
  */
 export class ParsedAsyncResult {
@@ -977,10 +1002,10 @@ export class ParsedAsyncResult {
   }
 
   /**
-   * Parse an already-decoded async-result JSON body. Accepts the wire
-   * shape `{"Result": {...}}` (a bare inner object is tolerated); the
+   * Parse an already-decoded async-result JSON body. Requires the wire
+   * shape `{"Result": {...}}` — a bare inner object is REJECTED; the
    * `Result` wrapper and the `ResultCode`/`ResultDesc` scalars are
-   * required, every other field is coerced leniently.
+   * mandatory, every other field is coerced leniently.
    *
    * @param body - Decoded JSON value (object expected).
    * @returns The parsed envelope.
@@ -1168,8 +1193,19 @@ export class ParsedAsyncResult {
  *
  * @example
  * ```ts
- * const result = parseAsyncResultBody(reqBodyText);
- * if (result.classify() === ResultClass.SUCCESS) settle(order, result.transactionReceipt());
+ * const result = parseAsyncResultBody(reqBodyText); // 1 MiB-capped, typed failure
+ *
+ * // Settlement chain for an UNSIGNED async Result:
+ * // 1. BIND its OriginatorConversationID to the order stored on our side.
+ * if (result.OriginatorConversationID !== order.originatorConversationID) return;
+ * // 2. REQUIRE a strict, duplicate-free match against OUR stored amount.
+ * if (!result.amountMatches(order.amount)) return;
+ * // 3. SETTLE only from the authoritative transactionStatus Result (a separate
+ * //    callback from the query WE initiated — its ACK merely queues it). The
+ * //    CAS-gated helper re-checks 1+2, then does a conditional UPDATE that
+ * //    settles only if exactly one row changes; never settle from `result`
+ * //    or from its advisory classify() code.
+ * settleFromAuthoritativeStatus(parseAsyncResultBody(statusResultBodyText), order);
  * ```
  */
 export function parseAsyncResultBody(raw: string | Uint8Array): ParsedAsyncResult {

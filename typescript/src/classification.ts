@@ -76,7 +76,12 @@ const ASCII_GATE = /^[+\-.\d]*$/;
  * non-ASCII garbage before numeric parsing. Integral floats (e.g. `"0.0"`)
  * are accepted via lenient `Number()` conversion with `Math.trunc` check —
  * matching Go's `strconv.ParseFloat` and Python's `float()` fallback.
- * Non-integral floats (e.g. `"1.5"`) land in INCONCLUSIVE.
+ * Non-integral floats (e.g. `"1.5"`) land in INDETERMINATE.
+ *
+ * SAFE DIRECTION (cross-engine parity): inner padding left after the quote
+ * strip is NOT trimmed a second time. `'" 0 "'` and `' " 0 " '` therefore
+ * stay INDETERMINATE, unlike Go/Python which re-trim and would settle. A
+ * quote-wrapped code with no inner padding (`'"0"'`) keeps its normal bucket.
  *
  * @param code - Raw ResultCode from callback or sync response.
  * @returns The classified {@link ResultClass}.
@@ -87,6 +92,8 @@ const ASCII_GATE = /^[+\-.\d]*$/;
  * classifyResultCode('"0"');    // ResultClass.SUCCESS (quote-wrapped)
  * classifyResultCode("0.0");    // ResultClass.SUCCESS (lenient float)
  * classifyResultCode(0);        // ResultClass.SUCCESS
+ * classifyResultCode('" 0 "');  // ResultClass.INDETERMINATE (inner padding)
+ * classifyResultCode(' " 0 " '); // ResultClass.INDETERMINATE (inner padding)
  * classifyResultCode('"1032"'); // ResultClass.FAILURE (quote-wrapped)
  * classifyResultCode("1");      // ResultClass.FAILURE
  * classifyResultCode("٠١");    // ResultClass.INDETERMINATE (Unicode-ND)
@@ -107,7 +114,17 @@ export function classifyResultCode(
   let end = raw.length;
   while (start < end && raw.charCodeAt(start) === 34) start++;
   while (end > start && raw.charCodeAt(end - 1) === 34) end--;
+  const hadQuotes = start > 0;
   raw = raw.slice(start, end);
+
+  // SAFE DIRECTION (cross-engine audit): a quote-wrapped code whose inner
+  // padding survived the quote strip (' " 0 " ', '" 0 "') is NOT trimmed a
+  // second time. Go/Python re-trim and settle; here the residual whitespace
+  // fails the ASCII gate below, so these stay INDETERMINATE. Quotes WITHOUT
+  // inner padding ('"0"', '""2001""') keep their SUCCESS/FAILURE buckets.
+  if (hadQuotes && raw !== raw.trim()) {
+    return ResultClass.INDETERMINATE;
+  }
 
   // ASCII gate: reject non-ASCII characters (Unicode-ND "٠١", etc.).
   if (!ASCII_GATE.test(raw) || raw === "") return ResultClass.INDETERMINATE;
