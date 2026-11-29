@@ -479,3 +479,34 @@ TypeScript's are process-wide. Consumers must not use `sequence` as a global
 ordering key across clients in the latter two engines. Sink registration is
 process-wide in Python/TypeScript, so the last explicit registration wins;
 constructing a client without a sink never clears another client's sink.
+
+## PII redaction and URL policy differences (Phase 5.2 / 6.4)
+
+All three engines now block the same five address ranges **before** DNS/network
+use (`64:ff9b::/96`, `64:ff9b:1::/48`, `fec0::/10`, `100.64.0.0/10`,
+`240.0.0.0/4`), require HTTPS for callback URLs in `PRODUCTION`, enforce a
+whitespace gate on URLs, cap callback scalars at 4096, and scrub MSISDN /
+receipt-shaped values from safe renders and error messages. Differences that
+remain are presentational, not policy gaps:
+
+- **Cap units / wording.** Go reports lengths in **bytes**; Python reports
+  **characters** (its URL cap still measures UTF-8 bytes, so ASCII inputs
+  agree). TypeScript's URL error reports **bytes**, while its simplified
+  `parseAsyncResult` envelope caps scalars in UTF-16 code units.
+- **MSISDN shapes.** Go and Python scrub `2547…`, `2541…` and `07…` spellings;
+  TypeScript scrubs canonical `2547…` and `+2547…`. Receipt-token regexes also
+  differ in breadth (Go `[A-Z]{2,4}[0-9A-Z]{5,10}`, Python uppercase
+  letters+digit tokens, TypeScript 7–20 character letters+digit tokens).
+- **Safe-render field visibility.** TypeScript redacts `PartyA`/`PartyB` by
+  field name unconditionally; Go and Python keep shortcode-bearing join keys
+  visible in some request renders while scrubbing the values. Correlation keys
+  (`TransactionID`, `CheckoutRequestID`, `MerchantRequestID`,
+  `OriginatorConversationID`, `ConversationID`, `RequestID`) are intentionally
+  preserved in request renders across engines — they are operational join keys,
+  not PII; whitelist callback renders omit them.
+- **Reason labels.** Go emits distinct labels (`nat64-well-known`,
+  `nat64-local-use`, `cgnat`, `site-local`, `reserved`); Python/TS use a coarser
+  label or boolean. The blocked sets are identical.
+- **Pre-existing, unchanged.** Python still accepts a signed numeric host
+  (e.g. `-1`) as a DNS name where Go/TS fail closed. DNS rebinding at connect
+  time is an application/egress-proxy control in all three engines.
