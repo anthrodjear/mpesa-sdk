@@ -54,15 +54,25 @@ The one knob whose accepted values differ per engine — check your language bef
 |--------|-------------------------------------|------------------|
 | Go | `sandbox` · `production` · `prod`, read by `NewClientFromEnv()`; manual `Config.Environment` still works | `Config.Environment` |
 | Python | `sandbox` · `production` · `prod` (any case, trimmed) | `Environment.from_config` |
-| TypeScript | exactly `sandbox` or `production`; anything else throws `ConfigError`. Unset = sandbox. The **code** call `MpesaClient.fromEnv("prod")` also accepts `"prod"` — the *env var* does not | `MpesaClient.fromEnv()` |
+| TypeScript | `sandbox` · `production` · `prod` (trimmed, lowercased); anything else throws `ConfigError`. Unset (or blank) env var = sandbox; an explicit blank **argument** is rejected | `MpesaClient.fromEnv()` |
 
 Request timeouts are owned by the client object, not by an environment variable: Go sets
 `Config.Timeout` (default 30 s) and Python `Config.timeout_seconds` (default 30.0). TypeScript keeps
 its only knob on `MpesaClientOptions` as `timeoutMs`, set with `new MpesaClient({ config, timeoutMs })`.
-All three clamp a value ≤ 0 back to 30 s, and Python additionally rejects a non-numeric
-`timeout_seconds` when the client is built.
+Go and TypeScript **clamp** a value ≤ 0 back to 30 s (TypeScript also treats a non-finite
+`timeoutMs` as "use the default"), so a mis-typed config never becomes a zero-timeout client.
+Python instead **fails fast at build time**: a non-numeric, non-finite or non-positive
+`timeout_seconds` raises `ValueError`
+(`mpesa: Config.timeout_seconds must be a finite positive number of seconds, got …`).
+An empty `MPESA_ENVIRONMENT` (unset, or set to `""`) means **sandbox** in all three engines:
+Go `ConfigFromEnv` maps `""` to `Sandbox`, Python `MpesaClient.from_env` maps an empty
+variable to unset before `Environment.from_config`, and TypeScript `MpesaClient.fromEnv`
+treats a blank value as sandbox. Anything else must name a real environment — Go does not
+trim the variable (a whitespace-only value is an error), Python's `from_env` maps only the
+exact empty string to unset, and TypeScript trims. Explicit **arguments** are never
+defaulted: Python `Environment.from_config("")` and TypeScript `fromEnv("")` both raise.
 
-Credentials never leak through text rendering: `repr()`/`log_safe()` (Python), `GoString`/`Format` (Go), and `toString()`/`toJSON()`/`logSafe()` (TypeScript) all redact secrets — `consumerKey` is masked to first-4/last-4 in all three engines, and `consumerSecret`/`passkey` are omitted entirely. Log configs freely — but only via those accessors. All three engines now ship a one-call env loader: `MpesaClient.fromEnv()` (TypeScript), `MpesaClient.from_env()` (Python) and `mpesa.NewClientFromEnv()` (Go). Each reads the four `MPESA_*` variables and names a missing variable in its error. The manual `Config` path remains available in every engine.
+Credentials never leak through text rendering: `repr()`/`log_safe()` (Python), `GoString`/`Format` (Go), and `toString()`/`toJSON()`/`logSafe()` (TypeScript) all redact secrets — `consumerSecret`/`passkey` are omitted entirely in all three engines. The `consumerKey` mask keeps first-4/last-4 **anchors** for long keys, but short values render differently per engine: Go emits `""` for an empty value, a fixed `"****"` for 1–8 runes and `first4…last4` (U+2026) for 9+ (`go/config.go` `maskCredential`); Python keeps a same-length `"*"` run for 1–7 characters, `"****"` at exactly 8 and `first4…last4` for 9+ (`python/mpesa/config.py` `_mask_credential`); TypeScript emits a fixed `"****"` for ≤ 8 characters and ASCII `first4...last4` for 9+ (`typescript/src/config.ts`). No engine ever renders the raw key. Log configs freely — but only via those accessors. All three engines now ship a one-call env loader: `MpesaClient.fromEnv()` (TypeScript), `MpesaClient.from_env()` (Python) and `mpesa.NewClientFromEnv()` (Go). Each hard-requires only `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET`, naming a missing (or whitespace-only) variable in its error; `MPESA_SHORTCODE` and `MPESA_PASSKEY` are optional and are enforced lazily by the endpoints that need them (field-specific errors). The manual `Config` path remains available in every engine.
 
 ### Transaction limits
 
@@ -398,7 +408,9 @@ function settle(order: Order, receipt: string, amount: number): boolean {
 
 ### Async results (B2C / Transaction Status / Reversal / Account Balance)
 
-The sync reply is only a **queue ack**. The verdict arrives later as a `{"Result": {…}}` envelope on your `ResultURL`; `QueueTimeOutURL` gets a timeout *notice* (not a failure receipt — treat it as indeterminate and reconcile). Parse it with `AsyncResult.Parameters()` / `parse_balance_segments` equivalents:
+The sync reply is only a **queue ack**. The verdict arrives later as a `{"Result": {…}}` envelope on your `ResultURL`; `QueueTimeOutURL` gets a timeout *notice* (not a failure receipt — treat it as indeterminate and reconcile). Parse it with `AsyncResult.Parameters()` / `parse_balance_segments` equivalents.
+
+**The `{"Result": {…}}` wrapper is mandatory.** TypeScript (`parseAsyncResultBody` / `parseAsyncResult` / `parseAsyncResultJson`, `typescript/src/types.ts`) and Python (`AsyncResult.from_json`, `python/mpesa/results.py`) reject a **flat, unwrapped** `{ResultCode, ResultDesc}` body outright — a forged two-field POST never survives structural validation. Go's entry point is the 1 MiB-capped `mpesa.ParseAsyncResultBody` (`go/results.go`), which decodes the wrapper into `AsyncResult.Result`; a flat body leaves that zero-valued, so `ResultCode` is empty and `Classify()` is INDETERMINATE, never SUCCESS:
 
 ```python
 result = AsyncResult.from_json(raw_body)
@@ -434,9 +446,14 @@ if (result.classify() === ResultClass.SUCCESS) {
 }
 ```
 
-Malformed bodies raise a typed `MpesaDecodeError` (never a raw `SyntaxError`/`TypeError`). For the light-weight envelope only, `parseAsyncResult(body)` (already-decoded JSON) or `parseAsyncResultJson(raw)` (capped raw body) return the 4-field `AsyncResultEnvelope`.
+Malformed bodies raise a typed `MpesaDecodeError` (never a raw `SyntaxError`/`TypeError`). Raw-body entry points cap the POST at **1 MiB (UTF-8 bytes) before any parsing** — TypeScript `parseAsyncResultBody` / `parseAsyncResultJson`, Python `AsyncResult.from_json` and Go `mpesa.ParseAsyncResultBody` — so an oversize callback never materialises in memory. For the light-weight envelope only, `parseAsyncResult(body)` (already-decoded JSON) or `parseAsyncResultJson(raw)` (capped raw body) return the 4-field `AsyncResultEnvelope`.
 
-Bind on `OriginatorConversationID` (echoed back in the result) before acting — these pushes are unsigned like everything else.
+These pushes are **unsigned** like every other callback, so a parsed envelope is never proof of payment. Settlement needs four things (the pattern behind `settleFromAuthoritativeStatus` in `typescript/examples/callbacks.ts`):
+
+1. **Bind on `OriginatorConversationID`** — match the value echoed in the result against the operation **you** persisted when you sent the request; an unknown ID stops there.
+2. **Amount gate** — require a strict, duplicate-free match against **your** stored amount (`amountMatches` TypeScript / `AmountMatches` Go / `verify_amount` Python). Absent, duplicated, non-positive or mismatched amounts refuse.
+3. **Authoritative `transactionStatus`** — settle only from the Result of a `transaction_status` query **you** initiated (its ACK merely queues it). The push's own `ResultCode` and `classify()` are advisory.
+4. **CAS** — the settle helper re-checks 1+2, then performs a conditional UPDATE that settles **only from pending states** and only if exactly one row changes, plus an outbox write. Dedup and CAS are application-side (ADR-010), not SDK behaviour.
 
 Per-endpoint specifics on the async result:
 
@@ -593,7 +610,7 @@ catch (err) {
 | Response cap         | Bodies larger than **1 MiB** are rejected before any parsing                                 |
 | Redirect refusal     | 307/308-style redirects are never followed (they would replay bodies at an arbitrary host)   |
 | Token caching        | Cached bearer refreshed eagerly and single-flight; a generation guard resolves `401.003.01` across replicas without stampedes, and the failed call is retried once with the fresh token — transparently |
-| Refresh rate limit   | After **3 consecutive** OAuth refresh failures within **5 s**, further (unforced) refreshes are refused with `mpesa: refresh rate limited ...` — this breaks a crash-loop rather than hammering the token endpoint. The counter resets on the first success, and a 401-triggered forced refresh always bypasses it. All three engines. Rendering differs per engine: Go and Python emit the bare prefix (`mpesa: refresh rate limited after N consecutive failures ...`, Python as the typed `RefreshRateLimitedError`), while TypeScript raises a `MpesaError` rendered as `mpesa: HTTP 429 refresh rate limited ...`. Details: [docs/apis/oauth.md](docs/apis/oauth.md#refresh-rate-limiting--mpesa-refresh-rate-limited-) |
+| Refresh rate limit   | After **3 consecutive** OAuth refresh failures, further **unforced** refreshes are refused for **5 s** with `mpesa: refresh rate limited ...` — this breaks a crash-loop rather than hammering the token endpoint. The window is measured from the last **failure instant** on a **monotonic clock** (`go/client.go` `lastRefreshFailureMono`, Python `_last_attempt_mono`), never on the wall clock, so an NTP step backwards cannot spuriously trip it or re-arm it; the wall clock is still what drives token expiry. A refused (gated) attempt is not an attempt: it neither counts as a failure nor extends the window. The counter resets on the first successful refresh, and a 401-triggered **forced** refresh always bypasses the gate while still advancing its failure clock, so an all-forced crash loop cannot leave the gate stale. All three engines. Rendering differs per engine: Go and Python emit the bare prefix (`mpesa: refresh rate limited after N consecutive failures ...`, Python as the typed `RefreshRateLimitedError`), while TypeScript raises a `MpesaError` rendered as `mpesa: HTTP 429 refresh rate limited ...`. Details: [docs/apis/oauth.md](docs/apis/oauth.md#refresh-rate-limiting--mpesa-refresh-rate-limited-) |
 | Concurrency          | Go `Client` is safe to share across goroutines; Python `TokenManager` is lock-synchronized; TypeScript dedups refreshes via a shared in-flight promise |
 | Value semantics      | Request objects are copied, never mutated — injected defaults stay local to the call            |
 | Secret hygiene       | `Config`/request reprs redact `consumerSecret`, `passkey`, `securityCredential`, tokens      |
@@ -635,7 +652,9 @@ Runnable examples for every flow live under each engine's `examples/` directory
 (plus the original STK Push example). Fill the `MPESA_*` env vars first; run from
 the engine directory, e.g. `cd go/examples/b2c_payout && go run .`,
 `cd python && python examples/b2c_payout.py`, or
-`cd typescript && npx tsx examples/b2c_payout.ts`.
+`cd typescript && npm run build && npx tsx examples/b2c_payout.ts` — every
+TypeScript example imports `@mpesa-sdk/core`, whose package `exports` resolve to
+`dist/index.js`, so the `tsc` build (`npm run build`) must run before `npx tsx`.
 
 | Flow | Go | Python | TypeScript |
 |------|----|--------|------------|

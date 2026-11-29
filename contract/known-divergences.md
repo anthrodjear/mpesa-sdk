@@ -65,6 +65,18 @@ this is a per-engine *policy* difference, not a wire value.
 it as an ordinary request-rejection fixture. Until then the divergences are
 pinned by each engine's own validation tests.
 
+## Request timeout configuration: clamp vs fail-fast
+
+**The divergence.** `Config.Timeout <= 0` is clamped back to 30 s in Go
+(`go/client.go`) and a non-finite or `<= 0` `timeoutMs` is treated as the default
+in TypeScript (`typescript/src/client.ts`). Python instead rejects a
+non-numeric, non-finite or non-positive `Config.timeout_seconds` with a
+`ValueError` **at client construction** (`python/mpesa/client.py`), before any
+request or token mint. The wire timeout sent to Daraja is unaffected; this is a
+configuration-validation difference, not a parity claim that all three clamp.
+Application code that wants identical startup behaviour should validate its
+timeout explicitly before building the client.
+
 ## Typed error surface: transport/timeout/throttle paths are not typed
 
 **The divergence.** The documented contract — *one typed error carrying
@@ -73,7 +85,8 @@ non-2xx gateway response in all three engines. It does NOT hold for:
 
 - **Transport failures / timeouts** — Go wraps (`fmt.Errorf(... %w)`,
   `go/client.go` `post`), Python lets `requests.exceptions.RequestException`
-  propagate untouched, TypeScript throws a plain `Error`. None is an
+  propagate untouched, TypeScript throws a typed `NotDispatchedError` carrying
+  the underlying failure in `{ cause }` (`typescript/src/auth.ts`). None is an
   `MpesaError`/`*MpesaError`/`MpesaError` subclass, so `errors.As` /
   `except MpesaError` / `instanceof MpesaError` cannot classify a
   `context.DeadlineExceeded` or a `Timeout` as an SDK error.
@@ -316,10 +329,14 @@ done via the M1 review finding (`typescript/src/client.ts` `_post`).
 
 ## Rate-limit attempt clock and free-text length units
 
-- **Attempt clock:** Go advances `lastRefreshAttempt` only on refresh failure,
-  Python and TypeScript stamp at attempt start and again on failure. During a
-  slow/hung OAuth attempt the 3-failures/5 s gate measures from a different
-  instant; all settle to the failure instant once the attempt completes.
+- **Attempt clock (aligned):** all three now measure the 3-failures/5 s gate
+  from the **last refresh failure instant on a monotonic clock** — Go
+  `lastRefreshFailureMono` (`go/client.go`), Python `_last_attempt_mono`
+  (`python/mpesa/auth.py`), TypeScript `_lastAttemptMs`
+  (`typescript/src/auth.ts`). A backward wall-clock step can no longer spuriously
+  trip or re-arm the gate; wall time remains only for token expiry. A refused
+  (gated) attempt advances neither failure count nor the window stamp; a forced
+  (401-triggered) refresh bypasses the gate but still advances both.
 - **Free-text cap units:** Go measures with `len(v)` (bytes), Python with
   `len(text)` (characters), TypeScript with `[...value].length` (code points).
   A 64-character multibyte `PayerName` is accepted by Python/TS and rejected

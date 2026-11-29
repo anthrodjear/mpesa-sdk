@@ -14,7 +14,16 @@ only moves validation earlier, closer to your code.
 | `b2c` | B2C payout | 250,000 KES | 500,000 KES |
 | `reversal` | Reversal | 250,000 KES | 500,000 KES |
 | `qr` | Dynamic QR | 250,000 KES | 500,000 KES |
+| `b2b` | B2B Express Checkout | 250,000 KES | 500,000 KES |
+| `tax` | Tax Remittance | 250,000 KES | 500,000 KES |
+| `bill` | Bill Manager register / update (the amount-bearing Bill operations) | 250,000 KES | 500,000 KES |
 | `default` | Transaction Status, anything unspecialized | 250,000 KES | 500,000 KES |
+
+`b2b`, `tax` and `bill` carry the **same** default pair (250,000 / 500,000 KES) the shared
+`default` bucket always had — they exist so a merchant on an approved higher tier for one
+service cannot move another's ceiling, exactly like `reversal` and `qr`. Raise them with
+`Config.Limits.B2B` / `.Tax` / `.Bill` (Go), `TransactionLimits(b2b=…, tax=…, bill=…)`
+(Python) or `limits: { b2b: …, tax: …, bill: … }` (TypeScript).
 
 Per-day ceilings apply **only** when daily tracking is switched on (below).
 Defaults follow the published Safaricom caps; B2C details in [b2c.md](b2c.md).
@@ -60,9 +69,10 @@ single worst-case process, not as a control. Check-and-increment is atomic in
 all three engines, and the day rolls at Africa/Nairobi (UTC+3, no DST)
 midnight — the merchant-reporting day. Quota is consumed **on attempt**: a
 request rejected before dispatch consumes nothing, one that fails afterwards
-was already consumed. Reversal and Dynamic QR each have their own `reversal` /
-`qr` bucket — for the per-transaction ceiling AND the per-day ceiling — so
-raising one service's tier never moves another's.
+was already consumed. Reversal, Dynamic QR, B2B Express Checkout, Tax Remittance and
+the amount-bearing Bill Manager operations each have their own
+`reversal` / `qr` / `b2b` / `tax` / `bill` bucket — for the per-transaction ceiling
+AND the per-day ceiling — so raising one service's tier never moves another's.
 
 ## Error shapes
 
