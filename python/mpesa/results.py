@@ -33,6 +33,7 @@ from typing import Any
 # the F401 suppression on the next line is scoped to it deliberately.
 from ._limits import MAX_BODY_BYTES as _MAX_BODY_BYTES  # noqa: F401
 from ._limits import check_body_size as _check_body_size
+from ._redaction import safe_repr, scrub_text
 from .classification import ResultClass, classify_result_code
 from .coercion import coerce_amount, coerce_int, coerce_str, first_wins, safe_json_int
 from .config import emit_security_event as _emit_security_event
@@ -49,6 +50,18 @@ _BALANCE_NUM_RE = re.compile(r"[+-]?[0-9]{1,18}(\.[0-9]{1,6})?", re.ASCII)
 #: Decimal rendering of 2**53 for the TEXTUAL magnitude compare below (Go
 #: ``maxSafeBalanceStr`` parity).
 _MAX_SAFE_BALANCE_STR = "9007199254740992"
+#: Per-scalar diagnostic cap, matching ``coercion._MAX_STR_LEN`` (4096).
+#: Applies to advisory ResultParameter/ReferenceData strings; the whole
+#: body is already bounded at 1 MiB, but one huge scalar must not survive
+#: into a parsed object (Phase 6.4 parity with the sibling engines).
+_MAX_SCALAR_CHARS = 4096
+
+
+def _scalar(value: Any) -> Any:
+    """Cap an advisory scalar string at 4096 chars; other types unchanged."""
+    if isinstance(value, str) and len(value) > _MAX_SCALAR_CHARS:
+        return value[:_MAX_SCALAR_CHARS]
+    return value
 
 
 def _exceeds_safe_balance(text: str) -> bool:
@@ -81,10 +94,23 @@ def _exceeds_safe_balance(text: str) -> bool:
 
 @dataclass(frozen=True)
 class Parameter:
-    """One async-result Key/Value pair; Value kept as decoded JSON."""
+    """One async-result Key/Value pair; Value kept as decoded JSON.
+
+    The raw value stays available to callers; only its RENDERED forms are
+    scrubbed (``repr``/``log_safe``), so a receipt token or MSISDN cannot
+    reach a log through an item dump.
+    """
 
     key: str
     value_raw: Any = None
+
+    def __repr__(self) -> str:
+        return (f"Parameter(key={safe_repr(self.key)}, "
+                f"value_raw={safe_repr(self.value_raw)})")
+
+    def log_safe(self) -> dict[str, Any]:
+        return {"key": scrub_text(self.key),
+                "value_raw": scrub_text(self.value_raw)}
 
 
 @dataclass(frozen=True)
@@ -93,6 +119,13 @@ class ReferenceItem:
 
     key: str
     value: str = ""
+
+    def __repr__(self) -> str:
+        return (f"ReferenceItem(key={safe_repr(self.key)}, "
+                f"value={safe_repr(self.value)})")
+
+    def log_safe(self) -> dict[str, Any]:
+        return {"key": scrub_text(self.key), "value": scrub_text(self.value)}
 
 
 @dataclass(frozen=True)
@@ -107,6 +140,22 @@ class BalanceSegment:
     reserved: float = 0.0
     min_amount: float = 0.0
     raw: str = ""
+
+    def __repr__(self) -> str:
+        return (f"BalanceSegment(account_name={safe_repr(self.account_name)}, "
+                f"currency={safe_repr(self.currency)}, "
+                f"available={self.available!r}, uncleared={self.uncleared!r}, "
+                f"reserved={self.reserved!r}, min_amount={self.min_amount!r}, "
+                f"raw={safe_repr(self.raw)})")
+
+    def log_safe(self) -> dict[str, Any]:
+        return {"account_name": scrub_text(self.account_name),
+                "currency": scrub_text(self.currency),
+                "available": self.available,
+                "uncleared": self.uncleared,
+                "reserved": self.reserved,
+                "min_amount": self.min_amount,
+                "raw": scrub_text(self.raw)}
 
 
 def parse_balance_segments(
@@ -229,7 +278,7 @@ class AsyncResult:
         params = inner.get("ResultParameters") or {}
         plist = params.get("ResultParameter") if isinstance(params, dict) else None
         items = tuple(Parameter(key=str(p.get("Key", "")),
-                                value_raw=p.get("Value"))
+                                value_raw=_scalar(p.get("Value")))
                       for p in (plist or []) if isinstance(p, dict))
         ref = inner.get("ReferenceData") or {}
         rlist = ref.get("ReferenceItem") if isinstance(ref, dict) else None
@@ -239,6 +288,26 @@ class AsyncResult:
                                    value=coerce_str(r.get("Value")) or "")
                      for r in (rlist or []) if isinstance(r, dict))
         return cls(_parameters=items, _reference_items=refs, **kwargs)
+
+    def __repr__(self) -> str:
+        """PII-safe: scalars only (scrubbed) plus item counts."""
+        body = ", ".join(
+            f"{name}={safe_repr(getattr(self, name))}"
+            for name in ("result_type", "result_code", "result_desc",
+                         "originator_conversation_id", "conversation_id",
+                         "transaction_id"))
+        return (f"AsyncResult({body}, parameters={len(self._parameters)}, "
+                f"references={len(self._reference_items)})")
+
+    def log_safe(self) -> dict[str, Any]:
+        """PII-scrubbed dict for structured logging; no parameter values."""
+        out = {name: scrub_text(getattr(self, name))
+               for name in ("result_type", "result_code", "result_desc",
+                            "originator_conversation_id", "conversation_id",
+                            "transaction_id")}
+        out["parameters"] = len(self._parameters)
+        out["references"] = len(self._reference_items)
+        return out
 
     @cached_property
     def _parameter_map(self) -> dict[str, Any]:

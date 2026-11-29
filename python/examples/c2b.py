@@ -2,7 +2,8 @@
 
 Run:
 
-    export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=...
+    export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=... \
+           MPESA_TEST_MSISDN=<dummy sandbox payer number>
     # optional: MPESA_ENVIRONMENT=sandbox|production
     python examples/c2b.py
 """
@@ -51,11 +52,12 @@ def main() -> None:
         print(f"registered: code={reg_ack.response_code} {reg_ack.response_description}")
 
         # 2. SANDBOX ONLY: simulate an inbound PayBill payment. PayBill
-        #    REQUIRES bill_ref_number (the account being paid).
+        #    REQUIRES bill_ref_number (the account being paid). The payer
+        #    number is PII -- supply a DUMMY sandbox value via env.
         ack = client.c2b_simulate(C2BSimulateRequest(
             command_id=CommandID.C2B_PAYBILL_ONLINE,
             amount=100,
-            msisdn="254712345678",
+            msisdn=os.environ["MPESA_TEST_MSISDN"],
             bill_ref_number="ACCOUNT-42",
         ))
         # The ACK is NOT settlement: settle from the CONFIRMATION callback.
@@ -67,7 +69,7 @@ def main() -> None:
         #
         #   client.c2b_simulate(C2BSimulateRequest(
         #       command_id=CommandID.C2B_BUY_GOODS_ONLINE,
-        #       amount=100, msisdn="254712345678"))
+        #       amount=100, msisdn=os.environ["MPESA_TEST_MSISDN"]))
         print("\n✓ ACK only — settle from the confirmation callback, never this ACK.")
 
     except (MpesaError, ValueError, KeyError) as exc:

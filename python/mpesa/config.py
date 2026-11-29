@@ -33,6 +33,7 @@ from typing import Callable, Optional
 
 import requests
 
+from ._redaction import scrub_text
 from .enums import Environment
 from .limits import TransactionLimits
 
@@ -294,6 +295,15 @@ class Config:
             raise ValueError(
                 "mpesa: Config.consumer_key and Config.consumer_secret "
                 "must be ASCII")
+        # A duck-typed environment is a production-HTTPS bypass: the client
+        # gates callbacks on `environment is Environment.PRODUCTION`, which a
+        # look-alike with `.name`/`.base_url` never satisfies. Only genuine
+        # members may enter Config; use Environment.from_config(raw) for env
+        # vars/strings (its None/sandbox/production/prod semantics are intact).
+        if not isinstance(self.environment, Environment):
+            raise TypeError(
+                "mpesa: Config.environment must be an Environment member "
+                "(use Environment.from_config(raw) for env vars/strings)")
         if self.now is not None and not callable(self.now):
             raise TypeError("mpesa: Config.now must be callable or None")
         if self.limits is not None and not isinstance(self.limits,
@@ -337,9 +347,9 @@ class Config:
         return self.environment.base_url
 
     def log_safe(self) -> dict:
-        """Secret-free dict for structured logging: shortcode/environment/timeout."""
+        """Secret-free, PII-scrubbed dict for structured logging."""
         return {
-            "shortcode": self.shortcode,
+            "shortcode": scrub_text(self.shortcode),
             "environment": self.environment.name,
             "timeout_seconds": self.timeout_seconds,
         }
@@ -353,7 +363,10 @@ class Config:
         it authenticates every OAuth token request, so cleartext in logs,
         APM traces or crash dumps outlives the process.
         """
-        return (
+        # Final scrub covers every interpolated value, including the masked
+        # key anchors and a hostile shortcode: PII hygiene is the LAST step
+        # before text leaves the SDK.
+        return scrub_text(
             f"mpesa.Config(consumer_key={_mask_credential(self.consumer_key)!r}, "
             f"shortcode={self.shortcode!r}, "
             f"environment=Environment.{self.environment.name}, "

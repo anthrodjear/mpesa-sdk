@@ -462,7 +462,13 @@ class MpesaClient:
         errors: the exact phrase is emitted only by that ceiling helper.
         """
         try:
-            req.validate(self._limits)
+            # PRODUCTION callbacks must be TLS; sandbox keeps the historical
+            # http(s) policy. The flag is keyword-only on every model, so
+            # direct/offline validate() calls stay sandbox-compatible.
+            req.validate(
+                self._limits,
+                require_https=self._cfg.environment is Environment.PRODUCTION,
+            )
         except ValueError as exc:
             if "per-transaction ceiling" in str(exc):
                 _emit_security_event(

@@ -27,6 +27,7 @@ from typing import Any, ClassVar, TypeVar
 # the F401 suppression on the next line is scoped to it deliberately.
 from ._limits import MAX_BODY_BYTES as _MAX_BODY_BYTES  # noqa: F401
 from ._limits import check_body_size as _check_body_size
+from ._redaction import safe_repr, scrub_text
 from .coercion import (
     coerce_int,
     coerce_opaque_str,
@@ -57,12 +58,27 @@ def _reject_json_constant(token: str) -> None:
     raise ValueError(f"mpesa: non-standard JSON literal {token!r} in response")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class _Response:
-    """Shared fail-safe decoder; subclasses declare ``_WIRE``/``_COERCE``."""
+    """Shared fail-safe decoder; subclasses declare ``_WIRE``/``_COERCE``.
+
+    Every model renders through :meth:`__repr__` and :meth:`log_safe`, so a
+    gateway echo carrying a payer MSISDN or receipt token cannot travel into
+    a log just because someone printed an ACK. The raw attributes remain
+    available to callers (no wire-shape change).
+    """
 
     _WIRE: ClassVar[dict[str, str]] = {}
     _COERCE: ClassVar[dict[str, Any]] = {}
+
+    def __repr__(self) -> str:
+        body = ", ".join(
+            f"{attr}={safe_repr(getattr(self, attr))}" for attr in self._WIRE)
+        return f"{type(self).__name__}({body})"
+
+    def log_safe(self) -> dict[str, Any]:
+        """PII-scrubbed dict for structured logging."""
+        return {attr: scrub_text(getattr(self, attr)) for attr in self._WIRE}
 
     @classmethod
     def from_json(cls: type[_R], data: "dict | bytes | str") -> _R:
@@ -100,7 +116,7 @@ class _Response:
         return cls(**kwargs)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class STKPushResponse(_Response):
     """Sync ack of POST /mpesa/stkpush/v1/processrequest.
 
@@ -137,7 +153,7 @@ class STKPushResponse(_Response):
         return self.response_code == "0"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class STKQueryResponse(_Response):
     """Reply of POST /mpesa/stkpushquery/v1/query (docs/apis/stk-query.md):
     carries ack AND outcome; ``result_code`` is normalized to str
@@ -167,7 +183,7 @@ class STKQueryResponse(_Response):
     _COERCE = {"result_code": lambda v: coerce_str(v) or ""}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class ConversationResponse(_Response):
     """Shared sync ACK of the async APIs -- B2C/TxStatus/Reversal/Balance
     (docs/apis/b2c.md et al.). Usage::
@@ -199,7 +215,7 @@ See docs/apis/b2c.md for the full payout flow.
 """
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class C2BAckResponse(_Response):
     """ACK of C2B URL registration (docs/apis/c2b.md).
 
@@ -224,7 +240,7 @@ class C2BAckResponse(_Response):
     }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class BillAckResponse(_Response):
     """ACK of the Bill Manager endpoints (docs/apis/bill-manager.md):
     ``POST /mpesa/billmanager/v1/{register,query,update,delete}`` all
@@ -295,7 +311,7 @@ class BillAckResponse(_Response):
                 {**payload, "BillRefNumber": None})
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class QRCodeResponse(_Response):
     """Dynamic-QR generation reply (docs/apis/dynamic-qr.md).
 
@@ -323,7 +339,7 @@ class QRCodeResponse(_Response):
     _COERCE = {"qr_code": lambda v: coerce_opaque_str(v) or ""}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class OAuthToken(_Response):
     """Payload of GET /oauth/v1/generate (docs/apis/oauth.md);
     ``expires_in_seconds`` coerces the observed "3599"/3599 shapes --
@@ -386,3 +402,10 @@ class OAuthToken(_Response):
         token = f"<redacted {len(self.access_token or '')}ch>"
         return (f"OAuthToken(access_token={token}, "
                 f"expires_in_seconds={self.expires_in_seconds!r})")
+
+    def log_safe(self) -> dict[str, Any]:
+        """Credential-safe dict: length only, never the bearer value."""
+        return {
+            "access_token": f"<redacted {len(self.access_token or '')}ch>",
+            "expires_in_seconds": self.expires_in_seconds,
+        }
