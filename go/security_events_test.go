@@ -400,7 +400,11 @@ func TestSecurityEventTriggers(t *testing.T) {
 		if forced.Service != "OAuth" || forced.GatewayErrorCode != errCodeInvalidToken {
 			t.Errorf("forced event = %+v", forced)
 		}
-		if !((retry.Sequence == 1 && forced.Sequence == 2) || (retry.Sequence == 2 && forced.Sequence == 1)) {
+		lo, hi := retry.Sequence, forced.Sequence
+		if lo > hi {
+			lo, hi = hi, lo
+		}
+		if lo != 1 || hi != 2 {
 			t.Errorf("sequences = %d/%d, want {1,2}", retry.Sequence, forced.Sequence)
 		}
 		if retry.Generation == 0 || retry.Generation != forced.Generation {
