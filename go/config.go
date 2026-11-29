@@ -88,6 +88,71 @@ type Config struct {
 	// to surface the 401 immediately without a refresh round-trip — useful for
 	// observability or when the caller wants to manage refresh explicitly.
 	DisableRetryOnUnauthorized bool
+	// SecurityEventSink is an OPT-IN observer for non-secret security events
+	// (refusals and recoveries). Nil — the default — means no event is built
+	// and no goroutine is started; there is no hidden default side channel.
+	//
+	// The sink receives a SecurityEvent whose field set is CLOSED and contains
+	// no body, URL (with or without query), token, key, MSISDN, receipt or
+	// exact amount. Implementations must be safe for concurrent use; the SDK
+	// calls them on a separate goroutine and recovers their panics, so a
+	// broken sink can never fail a request or crash the process. It is a func
+	// field and is excluded from GoString/Format/MarshalJSON by construction.
+	SecurityEventSink SecurityEventSink
+}
+
+// SecurityEvent is the complete, fixed payload delivered to a
+// SecurityEventSink. The field list is deliberately closed: every value is a
+// coarse operational fact, never raw request/response data. AmountBucket is a
+// power-of-ten range ("1e5" = 100000..999999), not a transaction value, and
+// Service is a named Daraja service rather than a customer identifier.
+//
+// Adding a field is a reviewable API change: a future field must be proven
+// non-secret before it joins this struct, because sinks commonly forward the
+// whole value to logs, metrics or APM systems.
+type SecurityEvent struct {
+	Event            string
+	SDK              string
+	SDKVersion       string
+	TimestampUTC     string
+	Sequence         uint64
+	Service          string
+	Outcome          string
+	StatusCode       int
+	GatewayErrorCode string
+	Generation       uint64
+	AmountBucket     string
+}
+
+// SecurityEventSink receives non-secret security events. Implementations must
+// be safe for concurrent use and must not depend on being called inline: the
+// SDK invokes them concurrently with request handling and recovers panics.
+// There are no credentials in a SecurityEvent, so formatting one with any fmt
+// verb cannot disclose a token, key, MSISDN, receipt or exact amount.
+type SecurityEventSink func(SecurityEvent)
+
+// amountBucket renders a COARSE power-of-ten range for an amount:
+// 1..9 -> "1e0", 250000 -> "1e5", 1000000000 -> "1e9". Zero and negative
+// amounts render "0". The exact value is never returned, so two events for
+// different customers paying the same order of magnitude are indistinguishable
+// by amount and a sink cannot reconstruct a transaction value.
+func amountBucket(amount int64) string {
+	if amount <= 0 {
+		return "0"
+	}
+	power := 0
+	for v := amount; v >= 10; v /= 10 {
+		power++
+	}
+	return fmt.Sprintf("1e%d", power)
+}
+
+// untrustedBaseURL reports whether cfg's environment base URL is outside the
+// trusted allowlist enforced by Validate. Factored out so NewClient can emit
+// url_rejected at the exact point of rejection without restating (and drifting
+// from) the normalisation rule in Validate.
+func untrustedBaseURL(cfg Config) bool {
+	return !trustedBaseURLs[strings.TrimRight(cfg.Environment.BaseURL(), "/")]
 }
 
 // resolvedLimits merges Config.Limits over the Safaricom baseline and returns
@@ -257,7 +322,7 @@ func (c Config) Validate() error {
 	// Environment enum, so this is a defense-in-depth guard against future
 	// enum modifications or custom Environment values.
 	baseURL := strings.TrimRight(c.Environment.BaseURL(), "/")
-	if !trustedBaseURLs[baseURL] {
+	if untrustedBaseURL(c) {
 		return fmt.Errorf("mpesa: refusing untrusted base_url %q (want https://sandbox.safaricom.co.ke or https://api.safaricom.co.ke)", baseURL)
 	}
 	return nil

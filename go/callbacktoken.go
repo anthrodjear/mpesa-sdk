@@ -83,3 +83,17 @@ func CallbackTokenEqual(expected, provided string) bool {
 	}
 	return subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
 }
+
+// VerifyCallbackToken is the Client-scoped form of CallbackTokenEqual: it
+// emits callback_token_mismatch when the URL capability on an inbound hit is
+// rejected. Neither the expected token nor the provided one is ever placed in
+// the event — they are bearer capabilities for the endpoint and would hand an
+// attacker a valid callback path if they reached a log or APM sink. The
+// constant-time comparison and the returned verdict are unchanged.
+func (c *Client) VerifyCallbackToken(expected, provided string) bool {
+	ok := CallbackTokenEqual(expected, provided)
+	if !ok {
+		c.events.emit("callback_token_mismatch", "Callback", "mismatch", 0, "", 0, 0)
+	}
+	return ok
+}

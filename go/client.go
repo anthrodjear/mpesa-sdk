@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -198,6 +199,24 @@ func SPKIVerifier(hostname string, pins [][]byte) func(rawCerts [][]byte, verifi
 	}
 }
 
+// SPKIVerifierWithEvents is the Client-scoped form of SPKIVerifier. The
+// package-level verifier is a pure function with no Client and therefore no
+// sink; this wrapper emits tls_pin_failed at the SAME mismatch decision the
+// package verifier already makes. It is for callers who install a verifier on
+// their own *http.Transport (the only supported path for custom transports)
+// and still want the refusal to be observable. The decision and error are the
+// verifier's own — observability never turns a rejection into an allow.
+func (c *Client) SPKIVerifierWithEvents(hostname string, pins [][]byte) func([][]byte, [][]*x509.Certificate) error {
+	verify := SPKIVerifier(hostname, pins)
+	return func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
+		err := verify(rawCerts, verifiedChains)
+		if err != nil {
+			c.events.emit("tls_pin_failed", "TLS", "spki_mismatch", 0, "", 0, 0)
+		}
+		return err
+	}
+}
+
 // hostnameFromURL extracts the hostname from a URL string.
 func hostnameFromURL(rawURL string) string {
 	u, err := url.Parse(rawURL)
@@ -256,6 +275,76 @@ type Client struct {
 	daily dailyLedger
 	// closed is set by Close(). When true, all operations return ErrClientClosed.
 	closed bool
+
+	// events is the opt-in security event sink plus its sequence counter.
+	// A nil sink makes emit a single branch — no clock read, no atomic bump,
+	// no goroutine — so an unconfigured client pays nothing for this feature.
+	events securityEventEmitter
+}
+
+// securityEventEmitter owns the sink and the atomic, per-client sequence. It
+// is deliberately tiny: the whole object is two words, copied never (Client
+// is always used through a pointer).
+type securityEventEmitter struct {
+	sink SecurityEventSink
+	seq  uint64
+}
+
+// emit publishes one fixed-field event. The sink is invoked on a separate
+// goroutine so even a blocking sink cannot delay the request that detected
+// the condition. The panic is recovered INSIDE that goroutine — an unrecovered
+// panic in any goroutine kills the process — and the panic value is discarded
+// without formatting or logging: it is arbitrary caller data and must never
+// reach a log stream. Only the value-typed SecurityEvent crosses the boundary.
+func (e *securityEventEmitter) emit(event, service, outcome string, statusCode int, gatewayErrorCode string, generation uint64, amount int64) {
+	sink := e.sink
+	if sink == nil {
+		return
+	}
+	ev := SecurityEvent{
+		Event:            event,
+		SDK:              "go",
+		SDKVersion:       Version,
+		TimestampUTC:     time.Now().UTC().Format(time.RFC3339),
+		Sequence:         atomic.AddUint64(&e.seq, 1),
+		Service:          service,
+		Outcome:          outcome,
+		StatusCode:       statusCode,
+		GatewayErrorCode: gatewayErrorCode,
+		Generation:       generation,
+		AmountBucket:     amountBucket(amount),
+	}
+	go func() {
+		defer func() { _ = recover() }()
+		sink(ev)
+	}()
+}
+
+// serviceForPath maps a documented endpoint path to a coarse service name.
+// The path itself is never stored in an event: endpoint paths are public, but
+// "no URL in an event" is a simpler invariant to audit than "no URL with a
+// query string in an event".
+func serviceForPath(path string) string {
+	switch path {
+	case stkPushPath, stkQueryPath:
+		return string(ServiceSTK)
+	case b2cPath:
+		return string(ServiceB2C)
+	case c2bRegisterPath, c2bSimulatePath:
+		return string(ServiceC2B)
+	case reversalPath:
+		return string(ServiceReversal)
+	case qrCodePath:
+		return string(ServiceQR)
+	case b2bPaymentPath:
+		return string(ServiceB2B)
+	case taxRemittancePath:
+		return string(ServiceTax)
+	case billRegisterPath, billQueryPath, billUpdatePath, billDeletePath:
+		return string(ServiceBill)
+	default:
+		return string(ServiceDefault)
+	}
 }
 
 // GoString renders a credential-free summary of the client.
@@ -793,7 +882,15 @@ func readCapped(r io.Reader, limit int) ([]byte, error) {
 // silently disable pinning — so NewClient returns an actionable error and
 // tells the caller to install the verifier themselves (see SPKIVerifier).
 func NewClient(cfg Config) (*Client, error) {
+	// Build the emitter BEFORE validation: the trusted-base-URL and pinning
+	// gates below reject the config, so no Client survives to carry the sink.
+	// Emission stays per-attempt (atomic sequence starts at 1), which is the
+	// only meaningful scope for a client that was never returned.
+	c := &Client{events: securityEventEmitter{sink: cfg.SecurityEventSink}}
 	if err := cfg.Validate(); err != nil {
+		if untrustedBaseURL(cfg) {
+			c.events.emit("url_rejected", "", "rejected", 0, "", 0, 0)
+		}
 		return nil, err
 	}
 	if cfg.Timeout <= 0 {
@@ -872,6 +969,7 @@ func NewClient(cfg Config) (*Client, error) {
 		// error rather than "allow everything".
 		pins := pinnedPinsSnapshot(hostname)
 		if len(pins) == 0 {
+			c.events.emit("tls_pin_failed", "TLS", "no_pins_registered", 0, "", 0, 0)
 			return nil, fmt.Errorf("mpesa: TLSPinningEnabled for %s but PinSPKI registered no pin; refusing to build an unpinned client (fail closed): register the SPKI SHA-256 before NewClient", hostname)
 		}
 		verify := SPKIVerifier(hostname, pins)
@@ -919,18 +1017,18 @@ func NewClient(cfg Config) (*Client, error) {
 			// discarding the caller's middleware or silently skipping the
 			// check — both are security failures, so refuse and point at
 			// SPKIVerifier, which lets callers pin their own transport.
+			c.events.emit("tls_pin_failed", "TLS", "custom_transport", 0, "", 0, 0)
 			return nil, fmt.Errorf("mpesa: TLSPinningEnabled cannot be enforced on a custom/wrapped RoundTripper (%T): set VerifyPeerCertificate via mpesa.SPKIVerifier(hostname, pins) on your own *http.Transport instead of letting the SDK silently skip pinning", hc.Transport)
 		}
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
-	return &Client{
-		cfg:     cfg,
-		baseURL: cfg.Environment.BaseURL(),
-		http:    hc,
-		limits:  cfg.resolvedLimits(),
-	}, nil
+	c.cfg = cfg
+	c.baseURL = cfg.Environment.BaseURL()
+	c.http = hc
+	c.limits = cfg.resolvedLimits()
+	return c, nil
 }
 
 // checkDaily records amount against service's daily ceiling and reports
@@ -945,7 +1043,48 @@ func (c *Client) checkDaily(service Service, amount int64) (string, error) {
 	if !c.cfg.TrackDaily {
 		return "", nil
 	}
-	return c.daily.consume(service, amount, c.limits, nairobiDay(c.cfg.Now()))
+	day, err := c.daily.consume(service, amount, c.limits, nairobiDay(c.cfg.Now()))
+	if err != nil {
+		// The ledger already identified the exact ceiling; emit only its KIND,
+		// never the amount or the cumulative total. A nil sink skips the
+		// errors.As entirely on the failure path.
+		kind := ""
+		if c.events.sink != nil {
+			var le *LimitError
+			if errors.As(err, &le) {
+				kind = le.Kind
+			}
+		}
+		c.events.emit("daily_limit_rejected", string(service), "rejected", 0, kind, 0, amount)
+	}
+	return day, err
+}
+
+// checkRequestLimits emits transaction_limit_rejected when a request's
+// client-side per-transaction ceiling refused it. The error is returned
+// unchanged — observability never alters the decision or the caller's error.
+func (c *Client) checkRequestLimits(service Service, amount int64, err error) error {
+	if err != nil && c.events.sink != nil {
+		var le *LimitError
+		if errors.As(err, &le) && le.Kind == "MaxPerTransaction" {
+			c.events.emit("transaction_limit_rejected", string(service), "rejected", 0, le.Kind, 0, amount)
+		}
+	}
+	return err
+}
+
+// ValidateCallbackURL is the Client-scoped form of the package's requireURL
+// gate (requests.go). It emits url_rejected on the exact condition the gate
+// already refuses — SSRF shapes, embedded credentials, bad schemes/ports —
+// without carrying the URL text into the event. Automatic request validation
+// still calls requireURL directly; this wrapper is the opt-in observable
+// entry point for callers constructing callback URLs themselves.
+func (c *Client) ValidateCallbackURL(field, value string) error {
+	err := requireURL(field, value)
+	if err != nil && c.events.sink != nil {
+		c.events.emit("url_rejected", "", "rejected", 0, "", 0, 0)
+	}
+	return err
 }
 
 // rollbackDaily returns amount to the daily accumulator after a transport-
@@ -1279,6 +1418,7 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 		return "", ErrClientClosed
 	}
 	if limited {
+		c.events.emit("refresh_rate_limited", "OAuth", "limited", 0, "", 0, 0)
 		return "", fmt.Errorf("mpesa: refresh rate limited after %d consecutive failures (last attempt %v ago, need %v)",
 			failures, since.Round(time.Millisecond), refreshRateLimit)
 	}
@@ -1333,6 +1473,7 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 		// idle pool instead of being dropped (#13). The size cap and the
 		// error the caller sees are unchanged.
 		drainOversize(resp.Body)
+		c.events.emit("oversize_rejected", "OAuth", "rejected", resp.StatusCode, "", 0, 0)
 		err := &OversizeError{Path: oauthPath}
 		c.recordRefreshFailure()
 		return fail(err)
@@ -1418,6 +1559,11 @@ func (c *Client) forceRefresh(ctx context.Context) (string, error) {
 // lock in leadForcedRefreshAfterGen, so a peer commit that lands between our
 // 401 and the leadership claim cannot cause a redundant third OAuth fetch.
 func (c *Client) refreshAfterInvalidToken(ctx context.Context, myGen uint64) (string, error) {
+	// The 401.003.01 detection happened in post(). Emit at the decision to
+	// force-refresh; the GENERATION is the rejected token's generation, never
+	// a token value. The gateway error code is the fixed constant, not wire
+	// text, so a hostile gateway cannot inject data into the event.
+	c.events.emit("refresh_forced", "OAuth", "invalid_token", http.StatusUnauthorized, errCodeInvalidToken, myGen, 0)
 	return c.leadForcedRefreshAfterGen(ctx, myGen)
 }
 
@@ -1450,6 +1596,7 @@ func (c *Client) attempt(ctx context.Context, token, path string, payload any) (
 		// idle pool instead of being dropped (#13). The size cap and the
 		// error the caller sees are unchanged.
 		drainOversize(resp.Body)
+		c.events.emit("oversize_rejected", serviceForPath(path), "rejected", resp.StatusCode, "", 0, 0)
 		return 0, ct, nil, &OversizeError{Path: path}
 	}
 	return resp.StatusCode, ct, body, nil
@@ -1472,6 +1619,7 @@ func (c *Client) post(ctx context.Context, path string, payload any, out any) er
 	if status == http.StatusUnauthorized {
 		var probe errorEnvelope
 		if json.Unmarshal(body, &probe) == nil && probe.ErrorCode == errCodeInvalidToken && !c.cfg.DisableRetryOnUnauthorized {
+			c.events.emit("unauthorized_retry", serviceForPath(path), "retry", status, errCodeInvalidToken, gen, 0)
 			freshTok, ferr := c.refreshAfterInvalidToken(ctx, gen)
 			if ferr != nil {
 				return ferr
@@ -1516,7 +1664,7 @@ func (c *Client) STKPush(ctx context.Context, r STKPushRequest) (*STKPushRespons
 	if r.PartyB == "" {
 		r.PartyB = r.BusinessShortCode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceSTK, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	// Daily ceiling is checked LAST, immediately before dispatch: it must run
@@ -1670,7 +1818,7 @@ func (c *Client) B2CPayout(ctx context.Context, r B2CPayoutRequest) (*B2CRespons
 	if r.PartyA == "" {
 		r.PartyA = c.cfg.Shortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceB2C, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceB2C, r.Amount)
@@ -1698,7 +1846,7 @@ func (c *Client) TransactionStatus(ctx context.Context, r TransactionStatusReque
 	if r.IdentifierType == "" {
 		r.IdentifierType = IdentifierOrgShortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceDefault, 0, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	var out ConversationResponse
@@ -1720,7 +1868,7 @@ func (c *Client) Reversal(ctx context.Context, r ReversalRequest) (*Conversation
 	if r.ReceiverIdentifierType == "" {
 		r.ReceiverIdentifierType = ReceiverIdentifierOrg
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceReversal, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceReversal, r.Amount)
@@ -1780,7 +1928,7 @@ func (c *Client) C2BSimulate(ctx context.Context, r C2BSimulateRequest) (*C2BAck
 	if r.ShortCode == "" {
 		r.ShortCode = c.cfg.Shortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceC2B, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceC2B, r.Amount)
@@ -1800,7 +1948,7 @@ func (c *Client) C2BSimulate(ctx context.Context, r C2BSimulateRequest) (*C2BAck
 // GenerateQRCode creates a dynamic M-PESA QR image payload (fully
 // synchronous). See docs/apis/dynamic-qr.md.
 func (c *Client) GenerateQRCode(ctx context.Context, r QRCodeRequest) (*QRCodeResponse, error) {
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceQR, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceQR, r.Amount)
@@ -1843,7 +1991,7 @@ func (c *Client) B2BPayment(ctx context.Context, r B2BRequest) (*ConversationRes
 	if r.ReceiverIdentifierType == "" {
 		r.ReceiverIdentifierType = IdentifierOrgShortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceB2B, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceB2B, r.Amount)
@@ -1881,7 +2029,7 @@ func (c *Client) TaxRemittance(ctx context.Context, r TaxRemittanceRequest) (*Co
 	if r.ReceiverIdentifierType == "" {
 		r.ReceiverIdentifierType = IdentifierOrgShortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceTax, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceTax, r.Amount)
@@ -1908,7 +2056,7 @@ func (c *Client) BillRegister(ctx context.Context, r BillRegisterRequest) (*Bill
 	if r.ShortCode == "" {
 		r.ShortCode = c.cfg.Shortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceBill, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceBill, r.Amount)
@@ -1951,7 +2099,7 @@ func (c *Client) BillUpdate(ctx context.Context, r BillUpdateRequest) (*BillAckR
 	if r.ShortCode == "" {
 		r.ShortCode = c.cfg.Shortcode
 	}
-	if err := r.ValidateWithLimits(c.limits); err != nil {
+	if err := c.checkRequestLimits(ServiceBill, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
 	var accrualDay string

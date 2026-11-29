@@ -296,6 +296,32 @@ func ParseAsyncResultBody(body []byte) (*AsyncResult, error) {
 	return &res, nil
 }
 
+// ParseAsyncResultBody is the Client-scoped form of the package parser: it
+// emits callback_parse_rejected at the exact point the parser already refuses
+// a body (oversize or undecodable). The body is NEVER forwarded to the event —
+// it is attacker-controlled and can carry a callback capability token in the
+// URL path or PII in its fields. Returns the parser's result and error
+// unchanged.
+func (c *Client) ParseAsyncResultBody(body []byte) (*AsyncResult, error) {
+	res, err := ParseAsyncResultBody(body)
+	if err != nil {
+		c.events.emit("callback_parse_rejected", "Callback", "parse_failed", 0, "", 0, 0)
+	}
+	return res, err
+}
+
+// ParseSTKCallback is the Client-scoped form of the package callback parser
+// (callbacks.go). The parse decision stays in that file; this wrapper only
+// makes an existing rejection observable through the configured sink. It is
+// the opt-in entry point for ingestion handlers that already hold a Client.
+func (c *Client) ParseSTKCallback(body []byte) (*STKCallbackResult, error) {
+	res, err := ParseSTKCallback(body)
+	if err != nil {
+		c.events.emit("callback_parse_rejected", "Callback", "parse_failed", 0, "", 0, 0)
+	}
+	return res, err
+}
+
 // BalanceSegment is one parsed account row of an Account Balance result.
 // The floats are display-only conveniences — Raw preserves the authoritative
 // source segment verbatim.
