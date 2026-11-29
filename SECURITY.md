@@ -132,7 +132,7 @@ Brief guidance when integrating this SDK:
 > statement about the current release's capability footprint, and no new
 > audit result is asserted here.
 
-A static capability analysis using [Google Capslock](https://github.com/google/capslock) was performed on the Go SDK (`go/`). See [docs/security-audit.md](docs/security-audit.md) for the full report.
+The current 0.8.0 capability run and CodeQL triage are in [docs/security-audit-0.8.0.md](docs/security-audit-0.8.0.md); [docs/security-audit.md](docs/security-audit.md) is the historical v0.5.1 measurement, preserved for the record.
 
 **Summary (v0.5.1 report):** All capabilities are expected and justified for a payment SDK. No capabilities indicate vulnerabilities or over-privilege.
 

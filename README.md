@@ -519,6 +519,7 @@ Listed so log inspection doesn't panic you; the SDKs emit/accept these verbatim:
 ├── python/                 # PyPI mpesa-sdk — mpesa/ package, examples/, tests/
 ├── typescript/             # npm @mpesa-sdk/core (published 0.8.0) — src/, examples/, test/
 ├── docs/apis/              # per-endpoint reference — source of truth for wire contracts
+├── docs/security-audit-0.8.0.md # fresh 0.8.0 Capslock capability run + CodeQL triage
 ├── contract/               # shared cross-engine fixtures + known divergences — the executable form of the "one contract" claim
 ├── assets/certs/           # SandboxCertificate.cer · ProductionCertificate.cer
 ├── .github/

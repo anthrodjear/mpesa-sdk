@@ -46,7 +46,7 @@ verdict arrives on your callback URL — settle only via `stkQuery` bound to
 the `CheckoutRequestID` you stored when you fired the push, and require
 `callback.amountMatches(order.amount)` as well (STK Query does not echo an
 amount). `amount()` is display-grade; `amountMatches()` fails closed on
-missing, duplicated-key, non-positive and mismatched amounts.
+missing, duplicated-key, non-positive, fractional, whitespace-padded, above-10^12 and mismatched amounts.
 
 ## Endpoints
 
