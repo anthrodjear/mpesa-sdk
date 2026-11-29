@@ -231,8 +231,12 @@ type Client struct {
 	tokenExpiry time.Time // now + eager refresh cadence (see refreshCadence); zero until first fetch
 	gen         uint64    // bumped on every successful refresh
 
-	lastRefreshAttempt time.Time // wall-clock of last refresh attempt (for rate limiting)
-	refreshFailures    int       // consecutive refresh failures; reset on success
+	// lastRefreshFailureMono is a time.Now() reading — with its MONOTONIC
+	// component — stamped at the instant a refresh FAILS. It drives ONLY the
+	// 3-failures/5s gate: an NTP step must not re-arm or extend that gate.
+	// Token expiry deliberately stays on the wall clock (cfg.Now, below).
+	lastRefreshFailureMono time.Time
+	refreshFailures        int // consecutive refresh failures; reset on success
 
 	// refreshing is true while a refresh leader is performing its OAuth
 	// round-trip WITHOUT holding mu; refreshDone is closed when that leader
@@ -1243,18 +1247,27 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 	// 401-triggered refreshes (force=true) bypass the rate limit entirely —
 	// they are expected behavior when tokens are invalidated.
 	//
-	// lastRefreshAttempt is advanced ONLY by recordRefreshFailure, so the
-	// window is measured from the last attempt's FAILURE instant, not its
+	// The gate reads MONOTONIC time (time.Since of a time.Now() reading),
+	// never cfg.Now(): an NTP step backwards must not make an old failure
+	// look recent again and spuriously throttle callers. Token expiry below
+	// deliberately stays on the wall clock (cfg.Now).
+	//
+	// lastRefreshFailureMono is advanced ONLY by recordRefreshFailure, so the
+	// window is measured from the last FAILURE instant, not an attempt's
 	// start: a slow in-flight refresh no longer extends the gate past the
 	// 5s window (a caller checking while it hangs sees the previous failure
 	// timestamp, not the hung attempt's start). Forced failures still
 	// count through recordRefreshFailure, so a burst of consecutive forced
 	// failures gates the next non-forced refresh as before.
-	now := c.cfg.Now()
 	c.mu.Lock()
 	closed := c.closed
-	limited := !force && c.refreshFailures >= 3 && !c.lastRefreshAttempt.IsZero() && now.Sub(c.lastRefreshAttempt) < refreshRateLimit
-	failures, since := c.refreshFailures, now.Sub(c.lastRefreshAttempt)
+	failures := c.refreshFailures
+	var since time.Duration
+	limited := !force && failures >= 3 && !c.lastRefreshFailureMono.IsZero()
+	if limited {
+		since = time.Since(c.lastRefreshFailureMono)
+		limited = since < refreshRateLimit
+	}
 	c.mu.Unlock()
 	// A closed client must not reach the OAuth endpoint. This is a PRE-FLIGHT
 	// snapshot, not an atomic "last gate": the network leg below is
@@ -1356,7 +1369,7 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 		c.tokenExpiry = time.Time{}
 		return "", ErrClientClosed
 	}
-	now = c.cfg.Now()
+	now := c.cfg.Now() // wall clock: token expiry, NOT the rate-limit gate
 	c.setTokenLocked(tok.AccessToken)
 	c.tokenExpiry = now.Add(refreshCadence(tok.ExpiresIn))
 	c.gen++
@@ -1365,16 +1378,20 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 }
 
 // recordRefreshFailure counts a failed refresh attempt (drives the rate
-// limiter) under the lock. It also advances lastRefreshAttempt to the failure
-// instant, so consecutive forced (401-triggered) failures — which bypass the
-// gate check but still fail — keep the clock fresh; otherwise a following
-// non-forced refresh would escape the "3 failures within 5s" gate on a stale
-// timestamp. Denied (rate-limited) attempts return before any failure is
-// recorded, so they never extend the window.
+// limiter) under the lock. It also advances lastRefreshFailureMono to the
+// monotonic failure instant, so consecutive forced (401-triggered) failures —
+// which bypass the gate check but still fail — keep the clock fresh; otherwise
+// a following non-forced refresh would escape the "3 failures within 5s" gate
+// on a stale timestamp. Denied (rate-limited) attempts return before any
+// failure is recorded, so they never extend the window.
+//
+// This MUST be a time.Now() reading, not cfg.Now(): the latter is the
+// injectable wall clock used for token expiry, and a backward step of it
+// (NTP correction) would spuriously re-arm the gate.
 func (c *Client) recordRefreshFailure() {
 	c.mu.Lock()
 	c.refreshFailures++
-	c.lastRefreshAttempt = c.cfg.Now()
+	c.lastRefreshFailureMono = time.Now() // monotonic reading; never cfg.Now()
 	c.mu.Unlock()
 }
 
