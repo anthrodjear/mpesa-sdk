@@ -278,13 +278,15 @@ def coerce_amount(value: Any) -> Decimal | None:
         except (InvalidOperation, ValueError, OverflowError):
             return None
     if isinstance(value, float):
-        # repr() is the shortest round-trip form, so a whole-KES value on the
-        # wire re-appears as exactly that decimal text ("10.0" -> "10.0").
-        # A non-zero fraction ("10.1" -> "10.1") and noisy binary tails
-        # ("0.30000000000000004") fail the shape gate instead of being
-        # silently rounded.
+        # Integral floats go through the numeric path: a 13-digit repr at the
+        # cap (1e12 -> "1000000000000.0") must not be rejected by the 12-digit
+        # wire-shape gate. A non-zero fraction ("10.1" -> "10.1") and noisy
+        # binary tails ("0.30000000000000004") still fail that shape gate
+        # instead of being silently rounded.
         if not math.isfinite(value) or abs(value) > _MAX_AMOUNT:
             return None
+        if value.is_integer():
+            return _quantize_money(Decimal(int(value)))
         return _coerce_amount_text(repr(value))
     if isinstance(value, str):
         return _coerce_amount_text(value)

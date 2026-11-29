@@ -138,6 +138,7 @@ def test_coerce_amount_refuses_subcent_decimal():
     (Decimal("1.00"), Decimal("1.00")),
     ("1.0", Decimal("1.00")),
     ("100.00", Decimal("100.00")),
+    (1e12, Decimal("1000000000000.00")),
 ])
 def test_coerce_amount_accepts_whole_kes_decimal_forms(raw, want):
     assert coerce_amount(raw) == want

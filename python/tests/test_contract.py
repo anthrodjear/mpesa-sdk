@@ -44,6 +44,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -229,6 +230,10 @@ def test_contract_fixture(case: dict[str, Any]) -> None:
             else:
                 assert str(got).strip() == str(want).strip(), (
                     f"metadata[{key!r}] = {got!r}, want {want!r}")
+        if "amount" in expect:
+            want = Decimal(str(expect["amount"]))
+            got = result.amount()
+            assert got == want, f"amount() = {got!r}, want {want!r}"
 
     elif kind == "balance_segment":
         segments, skipped = parse_balance_segments(_balance_text(case))

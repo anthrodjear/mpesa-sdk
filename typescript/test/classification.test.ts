@@ -73,6 +73,18 @@ describe("classifyResultCode", () => {
       expect(classifyResultCode('""2001""')).toBe(ResultClass.FAILURE);
     });
 
+    it("classifies triple-quoted success/failure codes", () => {
+      expect(classifyResultCode('"""0"""')).toBe(ResultClass.SUCCESS);
+      expect(classifyResultCode('""1032""')).toBe(ResultClass.FAILURE);
+    });
+
+    it("classifies a long run of leading quotes", () => {
+      // Behaviour pin: all quotes are stripped, leaving a non-numeric "x".
+      expect(classifyResultCode('"'.repeat(10000) + "x")).toBe(
+        ResultClass.INDETERMINATE,
+      );
+    });
+
     it("quotes around non-ASCII stay INCONCLUSIVE (gate runs after strip)", () => {
       expect(classifyResultCode('"٠١"')).toBe(ResultClass.INCONCLUSIVE);
     });

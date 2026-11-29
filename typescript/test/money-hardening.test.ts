@@ -255,12 +255,15 @@ describe("coerceAmount refuses zero and negative money", () => {
     expect(coerceAmount("0.00")).toBeNull();
   });
 
-  it("still accepts canonical positive amounts", () => {
+  it("accepts whole-KES amounts, refuses fractional KES", () => {
     expect(coerceAmount("10.50")).toBeNull();
     expect(coerceAmount("0.01")).toBeNull();
     expect(coerceAmount("100.00")).toBe(100);
     expect(coerceAmount(100.00)).toBe(100);
     expect(coerceAmount(250_000)).toBe(250_000);
+    expect(coerceAmount(1_000_000_000_000)).toBe(1_000_000_000_000);
+    expect(coerceAmount(1_000_000_000_001)).toBeNull();
+    expect(coerceAmount(1e3)).toBe(1000);
   });
 
   it("refuses surrounding whitespace", () => {

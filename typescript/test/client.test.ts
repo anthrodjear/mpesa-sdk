@@ -2879,6 +2879,17 @@ describe("Callback URL host blocklist (SSRF table)", () => {
     }
   });
 
+  it("rejects a long trailing-dot run at the host guard", async () => {
+    const client = ssrfClient();
+    // ~8,027-byte URL: stays under the 8192-byte cap so validation reaches
+    // the trailing-dot trim instead of failing on length.
+    const host = "127.0.0.1." + ".".repeat(8_000);
+    await expect(
+      client.stkPush({ ...validSTKPushRequest(), callBackURL: urlFor(host) }),
+    ).rejects.toThrow(/must not point to an internal or private IP address/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("rejects embedded credentials in the callback authority", async () => {
     const client = ssrfClient();
     await expect(

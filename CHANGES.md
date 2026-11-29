@@ -1,3 +1,12 @@
+# Changes — 0.8.1 (2026-11-29)
+
+- **Security hardening from CodeQL triage.** Replaced quadratic backtracking regexes with linear parsing in TypeScript (`classification.ts`, `config.ts`, `auth.ts`, `client.ts`). The worst shape — trailing dots in a caller-supplied callback host — took ~20 s at 100 KB; it is now O(n). No suppression or CodeQL config change was used.
+- **Inbound amount cap parity at 10^12.** Numeric `1000000000000` now verifies identically in Go, Python and TypeScript; Python also accepts the integral float `1e12`. Digit strings remain capped at 12 integer digits in all three. The shared corpus now asserts the typed accessor (`expect.amount`) so this cannot silently regress.
+- **Developer diagnostics in TypeScript examples.** All seven examples now call one bounded `reportAndExit` helper: sanitized gateway fields (`errorMessage`, `errorCode`, `requestId`) plus bounded SDK/runtime-authored messages, so decode failures and transport errors remain diagnosable without logging raw gateway bodies.
+- **Documentation.** Added `docs/security-audit-0.8.0.md` (fresh Capslock capability run + CodeQL triage), linked from `SECURITY.md`; corrected stale current-release pointers. No new dependency or privileged capability.
+
+---
+
 # Changes — 0.8.0 (2026-11-29)
 
 - **Canonical whole-KES inbound amount grammar (all three engines, minor version).** Go now accepts `"100.00"` / `"1.0"` (all-zero fractions) in callback `Amount()`; Python and TypeScript now REJECT fractional amounts such as `"10.50"`, `0.01` and `Decimal("10.50")` and cap inbound money at 10^12 (was 2^53). No rounding, no outbound wire change, no public signature change. Calls that previously verified a fractional amount now fail closed; settle via STK Query and reconcile against the statement. All three engines also refuse surrounding whitespace in money strings. Requested and approved by Anthrodjear (Security Reviewer).

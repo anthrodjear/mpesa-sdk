@@ -11,12 +11,12 @@
 import {
   Config,
   MpesaClient,
-  MpesaError,
   ResultClass,
   parseAsyncResultBody,
   parseSTKCallback,
 } from "@mpesa-sdk/core";
 import { requiredEnv } from "./_env.js";
+import { reportAndExit } from "./_report_error.js";
 
 // Illustrative captures. In a real handler, cap the POST body at >= 1 MiB
 // BEFORE parsing; both parsers enforce their own 1 MiB cap as well.
@@ -77,12 +77,7 @@ async function main(): Promise<void> {
       console.log("INDETERMINATE — keep reconciling; never auto-refund.");
     }
   } catch (err) {
-    if (err instanceof MpesaError) {
-      console.error(`\n✗ Daraja error: ${err.message}`);
-    } else {
-      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.message : "unknown error"}`);
-    }
-    process.exit(1);
+    reportAndExit(err);
   }
 }
 

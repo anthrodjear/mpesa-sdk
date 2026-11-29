@@ -62,6 +62,7 @@ interface ContractCase {
   expect: {
     class?: string;
     resultCode?: string;
+    amount?: number;
     metadata?: Record<string, unknown>;
     errorCode?: string | null;
     errorMessage?: string | null;
@@ -228,6 +229,9 @@ describe("contract fixtures", () => {
             } else {
               expect(String(got).trim()).toBe(String(want).trim());
             }
+          }
+          if (c.expect.amount !== undefined) {
+            expect(res.amount(), "Amount()").toBe(c.expect.amount);
           }
           break;
         }

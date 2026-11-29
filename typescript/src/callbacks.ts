@@ -255,9 +255,9 @@ export class StkCallback {
   }
 
   /**
-   * @returns `Amount` metadata as a number, or null when absent or
-   *   hostile (booleans, beyond-±2^53 magnitudes, non-finite floats and
-   *   non-decimal strings all yield null).
+   * @returns `Amount` metadata as a number, or null when absent or hostile
+   *   (booleans, values above 10^12, non-finite floats, non-zero fractions,
+   *   surrounding whitespace and non-decimal strings all yield null).
    */
   amount(): number | null {
     return coerceAmount(this.metadata().get("Amount"));

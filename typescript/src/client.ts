@@ -41,7 +41,7 @@
 
 import { createHash } from "node:crypto";
 
-import { Config, ConfigError, Environment } from "./config.js";
+import { Config, ConfigError, Environment, normalizeBaseUrl } from "./config.js";
 import {
   MpesaError,
   decodeJsonObject,
@@ -422,7 +422,9 @@ function requireURL(field: string, value: string): void {
   // appended. Go (strings.TrimRight(host, ".")) and Python
   // (host.rstrip(".")) both strip before all checks — this restores
   // that ordering. Go/Python parity.
-  host = host.replace(/\.+$/, "");
+  let hostEnd = host.length;
+  while (hostEnd > 0 && host.charCodeAt(hostEnd - 1) === 46 /* '.' */) hostEnd--;
+  host = host.slice(0, hostEnd);
   if (host === "") {
     throw new Error(`mpesa: ${field} must have a valid host`);
   }
@@ -788,7 +790,7 @@ export class MpesaClient {
     // selected — covers default AND injected-fetch clients alike.
     assertTLSVerificationEnabled();
     this._config = opts.config;
-    this._baseUrl = opts.config.environment.baseUrl.replace(/\/+$/, "");
+    this._baseUrl = normalizeBaseUrl(opts.config.environment.baseUrl);
     this._timeoutMs = Number.isFinite(opts.timeoutMs) && (opts.timeoutMs ?? 0) > 0
       ? opts.timeoutMs!
       : DEFAULT_TIMEOUT_MS;

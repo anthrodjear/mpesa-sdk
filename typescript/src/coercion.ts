@@ -172,7 +172,7 @@ const MAX_WIRE_STR_LEN = 4096;
  * coerceAmount("0");       // null (not positive)
  * coerceAmount("-500000"); // null (never negative money)
  * coerceAmount(1.123456);  // null (fractional KES refused)
- * coerceAmount(1e21);      // null (exponent form refused)
+ * coerceAmount(1e21);      // null (above the 10^12 cap)
  * coerceAmount(true);      // null
  * coerceAmount(9e999);     // null (non-finite)
  * ```
@@ -181,7 +181,8 @@ export function coerceAmount(value: unknown): number | null {
   if (typeof value === "boolean") return null;
   if (typeof value === "number") {
     if (!Number.isFinite(value) || Math.abs(value) > MAX_AMOUNT) return null;
-    if (!AMOUNT_RE.test(String(value))) return null;
+    // AMOUNT_RE gates wire STRINGS; numeric values are bounded by MAX_AMOUNT
+    // here, so 1e12 (whose String form has 13 digits) is accepted at the cap.
     return Number.isInteger(value) && value > 0 ? value : null;
   }
   if (typeof value === "string") {

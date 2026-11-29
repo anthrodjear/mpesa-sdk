@@ -50,6 +50,7 @@ type contractCase struct {
 		// would let the case pass while asserting nothing.
 		Class        *string         `json:"class"`
 		ResultCode   *string         `json:"resultCode"`
+		Amount       *int64          `json:"amount"`
 		Metadata     map[string]any  `json:"metadata"`
 		ErrorCode    json.RawMessage `json:"errorCode"`
 		ErrorMessage json.RawMessage `json:"errorMessage"`
@@ -325,6 +326,12 @@ func TestContractFixtures(t *testing.T) {
 					if !contractMetadataEqual(got, want) {
 						t.Errorf("metadata[%q] = %v (%T), want %v (%T)",
 							k, got, got, want, want)
+					}
+				}
+				if c.Expect.Amount != nil {
+					got, ok := res.Amount()
+					if !ok || got != *c.Expect.Amount {
+						t.Errorf("Amount() = (%d, %t), want (%d, true)", got, ok, *c.Expect.Amount)
 					}
 				}
 			case "balance_segment":

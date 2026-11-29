@@ -11,10 +11,10 @@
 import {
   Config,
   MpesaClient,
-  MpesaError,
   logSafeRequest,
 } from "@mpesa-sdk/core";
 import { requiredEnv } from "./_env.js";
+import { reportAndExit } from "./_report_error.js";
 
 async function main(): Promise<void> {
   const cfg = new Config({
@@ -62,12 +62,7 @@ async function main(): Promise<void> {
     // moved. Settlement is exclusively via the OperationResult callback
     // (unsigned — gate it and reconcile externally).
   } catch (err) {
-    if (err instanceof MpesaError) {
-      console.error(`\n✗ Daraja error: ${err.message}`);
-    } else {
-      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.message : "unknown error"}`);
-    }
-    process.exit(1);
+    reportAndExit(err);
   }
 }
 

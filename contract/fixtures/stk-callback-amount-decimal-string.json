@@ -21,6 +21,7 @@
   "expect": {
     "class": "success",
     "resultCode": "0",
+    "amount": 100,
     "metadata": {
       "Amount": 100,
       "MpesaReceiptNumber": "QJG7X2K0QI",

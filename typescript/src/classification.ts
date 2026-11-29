@@ -100,9 +100,14 @@ export function classifyResultCode(
 
   let raw = typeof code === "string" ? code.trim() : String(code);
 
-  // Cutset-trim surrounding double quotes (Go strings.Trim / Py strip('"')
-  // parity): strips every leading/trailing '"' regardless of pairing.
-  raw = raw.replace(/^"+|"+$/g, "");
+  // Linear trim of surrounding double quotes (Go strings.Trim / Py strip('"')
+  // parity). The old ^"+|"+$ regex backtracked quadratically on callback
+  // ResultCode values made of repeated quotes; callbacks are unsigned.
+  let start = 0;
+  let end = raw.length;
+  while (start < end && raw.charCodeAt(start) === 34) start++;
+  while (end > start && raw.charCodeAt(end - 1) === 34) end--;
+  raw = raw.slice(start, end);
 
   // ASCII gate: reject non-ASCII characters (Unicode-ND "٠١", etc.).
   if (!ASCII_GATE.test(raw) || raw === "") return ResultClass.INDETERMINATE;

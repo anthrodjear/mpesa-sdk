@@ -13,11 +13,11 @@ import {
   CommandID,
   Config,
   MpesaClient,
-  MpesaError,
   logSafeRequest,
   securityCredential,
 } from "@mpesa-sdk/core";
 import { requiredEnv } from "./_env.js";
+import { reportAndExit } from "./_report_error.js";
 
 async function main(): Promise<void> {
   // 1. Config from environment (sandbox by default).
@@ -63,12 +63,7 @@ async function main(): Promise<void> {
     //    bound to YOUR OriginatorConversationID record — callbacks unsigned.
     console.log("\n✓ Payout queued — settle ONLY from the async Result envelope.");
   } catch (err) {
-    if (err instanceof MpesaError) {
-      console.error(`\n✗ Daraja error: ${err.message}`);
-    } else {
-      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.message : "unknown error"}`);
-    }
-    process.exit(1);
+    reportAndExit(err);
   }
 }
 

@@ -10,10 +10,10 @@
 import {
   Config,
   MpesaClient,
-  MpesaError,
   TransactionType,
 } from "@mpesa-sdk/core";
 import { requiredEnv } from "./_env.js";
+import { reportAndExit } from "./_report_error.js";
 
 async function main(): Promise<void> {
   // 1. Build config from environment variables. requiredEnv() names the
@@ -56,14 +56,7 @@ async function main(): Promise<void> {
       );
     }
   } catch (err) {
-    if (err instanceof MpesaError) {
-      console.error(`\n✗ Daraja error: ${err.message}`);
-      if (err.errorCode) console.error(`  errorCode:    ${err.errorCode}`);
-      if (err.requestId) console.error(`  requestId:    ${err.requestId}`);
-    } else {
-      console.error(`\n✗ Unexpected error: ${err}`);
-    }
-    process.exit(1);
+    reportAndExit(err);
   }
 }
 
