@@ -26,7 +26,9 @@ digits, so a 13-digit numeric string is rejected everywhere. All three accept
 the `.0`/`.00` spellings and reject every non-zero fraction and surrounding
 whitespace. Exponent strings remain refused. Pinned by `go/money_hardening_test.go`,
 `python/tests/test_coercion.py`, `typescript/test/money-hardening.test.ts` and
-the shared fixture `stk-callback-amount-decimal-string.json`.
+the shared fixture `stk-callback-amount-decimal-string.json`, which now asserts
+the typed accessor (`Amount()` / `amount()` / `amount()`), not just the wire
+shape.
 
 **Why it is still here.** The body now has one outcome in all three engines,
 so it could be an ordinary corpus case; the fixture pins the wire shape while
