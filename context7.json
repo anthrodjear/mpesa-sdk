@@ -1,0 +1,26 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "M-Pesa Daraja SDK (Go, Python, TypeScript)",
+  "description": "M-Pesa Daraja SDK for Go, Python and TypeScript. All three engines share one wire contract and test vectors. Go and TypeScript have no runtime dependencies; Python uses requests and cryptography.",
+  "folders": ["docs/apis", "go", "python", "typescript"],
+  "excludeFolders": [
+    "docs/superpowers",
+    "docs/superpowers-optimized",
+    "contract",
+    "assets",
+    "node_modules",
+    "dist",
+    "coverage",
+    "typescript/coverage",
+    "typescript/dist",
+    "python/tests",
+    "typescript/test"
+  ],
+  "rules": [
+    "Callbacks are unsigned: settle only via STK Query bound to a stored CheckoutRequestID and verify the amount against the stored order.",
+    "ResponseCode 0 is an acceptance ack, not a payment.",
+    "Never auto-fail INDETERMINATE results; reconcile them.",
+    "Never place Consumer Key, Consumer Secret, Passkey, Security Credential or callback URL tokens in code examples.",
+    "Security controls are NOT at parity across engines: SPKI pinning is Go-only, Python close() does not erase tokens, and Go has no SDK-side async-result cap. Do not claim identical safety controls."
+  ]
+}

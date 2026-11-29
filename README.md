@@ -1,19 +1,21 @@
 # M-Pesa Daraja SDK
 
 [![Go](https://img.shields.io/badge/Go-1.26.11+-00ADD8?logo=go&logoColor=white)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
-[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://pypi.org/project/mpesa-sdk/)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://pypi.org/project/mpesa-daraja-core/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9+-3178C6?logo=typescript&logoColor=white)](https://www.npmjs.com/package/@mpesa-sdk/core)
 [![npm](https://img.shields.io/npm/v/@mpesa-sdk/core?label=npm)](https://www.npmjs.com/package/@mpesa-sdk/core)
 [![CI](https://github.com/anthrodjear/mpesa-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/anthrodjear/mpesa-sdk/actions/workflows/ci.yml)
 
-A production-grade SDK for the Safaricom **M-Pesa Daraja API** in three languages — Go, Python, and TypeScript — sharing one contract: identical wire behaviour, identical test vectors, and identical safety rules. All twelve business endpoint families — fifteen calls — are covered (STK Push, STK Query, B2C payouts, C2B register/simulate, Transaction Status, Reversal, Account Balance, Dynamic QR, B2B Express Checkout, Tax Remittance and the four Bill Manager operations) plus OAuth token lifecycle management.
+A production-grade SDK for Safaricom's M-Pesa Daraja API in Go, Python and TypeScript. One wire contract, shared test vectors, and a documented per-engine security scope.
+
+All twelve business endpoint families — fifteen calls — are covered (STK Push, STK Query, B2C payouts, C2B register/simulate, Transaction Status, Reversal, Account Balance, Dynamic QR, B2B Express Checkout, Tax Remittance and the four Bill Manager operations) plus OAuth token lifecycle management.
 
 ## Requirements & installation
 
 | Language   | Version  | Install                        | Import                                  | Runtime deps                          |
 |------------|----------|--------------------------------|-----------------------------------------|---------------------------------------|
 | Go         | 1.26.11+ | `go get github.com/anthrodjear/mpesa-sdk/go` | `import mpesa "github.com/anthrodjear/mpesa-sdk/go"` | none (stdlib only)                    |
-| Python     | 3.11+    | `pip install mpesa-sdk`        | `import mpesa`                           | `requests`, `cryptography`            |
+| Python     | 3.11+    | `pip install mpesa-daraja-core` | `import mpesa`                           | `requests`, `cryptography`            |
 | TypeScript | Node ≥20 | `npm install @mpesa-sdk/core`  | `import { ... } from "@mpesa-sdk/core"`  | none (native `fetch` + `node:crypto`) |
 
 ## Getting credentials
@@ -50,7 +52,7 @@ The one knob whose accepted values differ per engine — check your language bef
 
 | Engine | Accepted `MPESA_ENVIRONMENT` values | Where it is read |
 |--------|-------------------------------------|------------------|
-| Go | none — set `Config.Environment` yourself (`mpesa.Sandbox` / `mpesa.Production`) | `Config.Environment` |
+| Go | `sandbox` · `production` · `prod`, read by `NewClientFromEnv()`; manual `Config.Environment` still works | `Config.Environment` |
 | Python | `sandbox` · `production` · `prod` (any case, trimmed) | `Environment.from_config` |
 | TypeScript | exactly `sandbox` or `production`; anything else throws `ConfigError`. Unset = sandbox. The **code** call `MpesaClient.fromEnv("prod")` also accepts `"prod"` — the *env var* does not | `MpesaClient.fromEnv()` |
 
@@ -60,7 +62,7 @@ its only knob on `MpesaClientOptions` as `timeoutMs`, set with `new MpesaClient(
 All three clamp a value ≤ 0 back to 30 s, and Python additionally rejects a non-numeric
 `timeout_seconds` when the client is built.
 
-Credentials never leak through text rendering: `repr()`/`log_safe()` (Python), `GoString`/`Format` (Go), and `toString()`/`toJSON()`/`logSafe()` (TypeScript) all redact secrets — `consumerKey` is masked to first-4/last-4 in all three engines, and `consumerSecret`/`passkey` are omitted entirely. Log configs freely — but only via those accessors. TypeScript additionally ships `MpesaClient.fromEnv()`, wired straight from these variables; Go has no env loader by design — fill `Config` yourself.
+Credentials never leak through text rendering: `repr()`/`log_safe()` (Python), `GoString`/`Format` (Go), and `toString()`/`toJSON()`/`logSafe()` (TypeScript) all redact secrets — `consumerKey` is masked to first-4/last-4 in all three engines, and `consumerSecret`/`passkey` are omitted entirely. Log configs freely — but only via those accessors. All three engines now ship a one-call env loader: `MpesaClient.fromEnv()` (TypeScript), `MpesaClient.from_env()` (Python) and `mpesa.NewClientFromEnv()` (Go). Each reads the four `MPESA_*` variables and names a missing variable in its error. The manual `Config` path remains available in every engine.
 
 ### Transaction limits
 
@@ -80,20 +82,16 @@ package main
 import (
 	"context"
 	"log"
-	"os"
 
 	mpesa "github.com/anthrodjear/mpesa-sdk/go"
 )
 
 func main() {
-	c, err := mpesa.NewClient(mpesa.Config{
-		ConsumerKey: os.Getenv("MPESA_CONSUMER_KEY"), ConsumerSecret: os.Getenv("MPESA_CONSUMER_SECRET"),
-		Shortcode: os.Getenv("MPESA_SHORTCODE"), Passkey: os.Getenv("MPESA_PASSKEY"),
-	}) // Environment zero value = mpesa.Sandbox
+	client, err := mpesa.NewClientFromEnv()
 	if err != nil {
 		log.Fatal(err)
 	}
-	resp, err := c.STKPush(context.Background(), mpesa.STKPushRequest{
+	resp, err := client.STKPush(context.Background(), mpesa.STKPushRequest{
 		TransactionType: mpesa.TransactionTypePayBillOnline, Amount: 100,
 		PartyA: "254712345678", PhoneNumber: "254712345678",
 		CallBackURL:      "https://example.com/stk/callback",
@@ -109,19 +107,9 @@ func main() {
 ### Python
 
 ```python
-import os
+from mpesa import MpesaClient, STKPushRequest, TransactionType
 
-from mpesa import Config, Environment, MpesaClient, STKPushRequest, TransactionType
-
-cfg = Config(
-    consumer_key=os.environ["MPESA_CONSUMER_KEY"],
-    consumer_secret=os.environ["MPESA_CONSUMER_SECRET"],
-    shortcode=os.environ["MPESA_SHORTCODE"],
-    passkey=os.environ["MPESA_PASSKEY"],
-    environment=Environment.from_config(
-        os.environ.get("MPESA_ENVIRONMENT")),  # sandbox default; "production"/"prod" when live
-)
-client = MpesaClient(cfg)
+client = MpesaClient.from_env()
 
 resp = client.stk_push(STKPushRequest(
     transaction_type=TransactionType.CUSTOMER_PAY_BILL_ONLINE,
@@ -140,20 +128,9 @@ print(resp.response_code, resp.checkout_request_id, resp.customer_message)
 > ⚠️ Enum member names differ across languages: TypeScript uses `TransactionType.PayBillOnline` (wire value `"CustomerPayBillOnline"`), Python `CUSTOMER_PAY_BILL_ONLINE`, Go `TransactionTypePayBillOnline`.
 
 ```ts
-import { Config, MpesaClient, TransactionType } from "@mpesa-sdk/core";
-// Repo helper (typescript/examples/_env.ts); copy it into your project as-is.
-// It names the missing variable in its error instead of passing undefined.
-import { requiredEnv } from "./examples/_env.js";
+import { MpesaClient, TransactionType } from "@mpesa-sdk/core";
 
-const client = new MpesaClient({
-  config: new Config({
-    consumerKey:    requiredEnv("MPESA_CONSUMER_KEY"),
-    consumerSecret: requiredEnv("MPESA_CONSUMER_SECRET"),
-    shortcode:      requiredEnv("MPESA_SHORTCODE"),
-    passkey:        requiredEnv("MPESA_PASSKEY"),
-    // environment: Environment.PRODUCTION, // sandbox is the default
-  }),
-});
+const client = MpesaClient.fromEnv();
 
 const resp = await client.stkPush({
   transactionType: TransactionType.PayBillOnline, // wire: "CustomerPayBillOnline"
@@ -174,7 +151,7 @@ console.log(resp.ResponseCode, resp.CheckoutRequestID, resp.CustomerMessage);
 | Environment | `mpesa.Production` | `Environment.PRODUCTION` | `Environment.PRODUCTION` |
 | Transaction type (paybill) | `mpesa.TransactionTypePayBillOnline` | `TransactionType.CUSTOMER_PAY_BILL_ONLINE` | `TransactionType.PayBillOnline` |
 | Transaction type (buy goods) | `mpesa.TransactionTypeBuyGoodsOnline` | `TransactionType.CUSTOMER_BUY_GOODS_ONLINE` | `TransactionType.BuyGoodsOnline` (canonical; `BillPayGoodsGoods` kept as deprecated alias) |
-| Result classification | `mpesa.ResultClassIndeterminate` | `ResultClass.INDETERMINATE` | `ResultClass.INCONCLUSIVE` |
+| Result classification | `mpesa.ResultClassIndeterminate` | `ResultClass.INDETERMINATE` | `ResultClass.INDETERMINATE` |
 | Response code (success) | `"0"` | `"0"` | `"0"` |
 | Command ID (business payment) | `mpesa.CommandBusinessPayment` | `CommandID.BUSINESS_PAYMENT` | `CommandID.BusinessPayment` |
 | Command ID (B2B pay bill) | `mpesa.CommandBusinessPayBill` | `CommandID.BUSINESS_PAY_BILL` | `CommandID.BusinessPayBill` |
@@ -187,6 +164,8 @@ console.log(resp.ResponseCode, resp.CheckoutRequestID, resp.CustomerMessage);
 > ⚠️ Enum member names differ across languages — the wire values are always identical. Use the tables above or your IDE's autocomplete to pick the right member; the name alone does not tell you the wire string.
 
 > TypeScript keeps deprecated aliases (`TransactionType.BillPayGoods`/`BillPayGoodsGoods`, `ResponseType.Success`/`Fail`) for back-compat — prefer the canonical names above; `c2bRegisterURL` rejects the deprecated `ResponseType` aliases outright.
+
+> `ResultClass.INCONCLUSIVE` is a deprecated alias for `ResultClass.INDETERMINATE` — prefer the canonical name.
 
 ### API surface at a glance
 
@@ -235,7 +214,7 @@ classify_result_code("1037") is ResultClass.INDETERMINATE
 ```
 
 ```ts
-classifyResultCode("1037") === ResultClass.INCONCLUSIVE // member name; serializes as "indeterminate"
+classifyResultCode("1037") === ResultClass.INDETERMINATE // canonical member name; serializes as "indeterminate"
 ```
 
 ## Usage guides
@@ -516,30 +495,21 @@ Listed so log inspection doesn't panic you; the SDKs emit/accept these verbatim:
 ```
 .
 ├── go/                     # Go engine (module github.com/anthrodjear/mpesa-sdk/go) — version.go, examples/stk_push/, testdata/
-├── python/                 # PyPI mpesa-sdk — mpesa/ package, examples/, tests/
-├── typescript/             # npm @mpesa-sdk/core (published 0.8.1) — src/, examples/, test/
+├── python/                 # PyPI mpesa-daraja-core — mpesa/ package, examples/, tests/
+├── typescript/             # npm @mpesa-sdk/core (published 0.9.0) — src/, examples/, test/
 ├── docs/apis/              # per-endpoint reference — source of truth for wire contracts
-├── docs/security-audit-0.8.0.md # fresh 0.8.0 Capslock run (fixes shipped 0.8.1)
+├── docs/security-audit-0.8.0.md # fresh 0.8.0 Capslock run (fixes shipped 0.9.0)
 ├── contract/               # shared cross-engine fixtures + known divergences — the executable form of the "one contract" claim
 ├── assets/certs/           # SandboxCertificate.cer · ProductionCertificate.cer
-├── .github/
-│   ├── dependabot.yml      # weekly updates for npm · pip · gomod · github-actions, all targeting `develop`
-│   └── workflows/          # ci.yml · promote.yml · required-checks.yml · dependabot-auto-merge.yml
-├── ADR-010-m-pesa-adapter.md
-├── CHANGES.md              # per-release changelog (0.8.1 is current)
+├── .github/                  # CI, promotion and dependency automation — see CONTRIBUTING.md
+├── CHANGES.md              # per-release changelog (0.9.0 is current)
 ├── SECURITY.md             # vulnerability reporting · supported versions · release automation · hardening notes
 └── LICENSE
 ```
 
 ## Development & testing
 
-Testing the SDK against a mock? The base URL is a two-entry allowlist by design (the OAuth leg ships your Basic credentials) — inject the transport/clock seams instead: [testing.md](docs/testing.md).
-
-| Engine     | Commands                                                              |
-|------------|-----------------------------------------------------------------------|
-| Go         | `cd go && go vet ./... && go test -race -v -count=1 ./...`             |
-| Python     | `cd python && pip install -e ".[dev]" && python -m pytest tests -v`    |
-| TypeScript | `cd typescript && npm ci && npm run typecheck && npm test`             |
+Setup, local checks, branch workflow, CI checks and code standards are documented in [CONTRIBUTING.md](CONTRIBUTING.md). To test against a mock without calling Daraja, see [testing.md](docs/testing.md). Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
 
 ### Examples
 
@@ -558,47 +528,6 @@ the engine directory, e.g. `cd go/examples/b2c_payout && go run .`,
 | Bill Manager | [`bill_manager`](go/examples/bill_manager/) | [`bill_manager.py`](python/examples/bill_manager.py) | [`bill_manager.ts`](typescript/examples/bill_manager.ts) |
 | Callbacks + settlement | [`callbacks`](go/examples/callbacks/) | [`callbacks.py`](python/examples/callbacks.py) | [`callbacks.ts`](typescript/examples/callbacks.ts) |
 | Queries + admin | [`queries_and_admin`](go/examples/queries_and_admin/) | [`queries_and_admin.py`](python/examples/queries_and_admin.py) | [`queries_and_admin.ts`](typescript/examples/queries_and_admin.ts) |
-
-Reproduce the exact commands CI runs, including the flags:
-
-- **`-race` on the Go suite is not optional.** CI runs `go test -race -v -count=1 ./...`, so a
-  data race fails the build even when the suite is otherwise green. Run it locally before pushing —
-  a race that only reproduces in CI is much more expensive to chase. The other two flags matter too:
-  `-v` because the failure you need is often in a subtest name, and `-count=1` because the Go test
-  cache will otherwise happily replay a green result instead of re-running.
-- **Lint and types are part of the gate**, not a separate chore: `golangci-lint` (Go), `ruff` (Python)
-  and `tsc`/ESLint (TypeScript) all run in CI.
-
-### Branch workflow: `develop` is where you push
-
-`develop` is the integration branch, not `main`. **Push to `develop`**; `main` is a release branch
-that only ever receives promoted, CI-green commits.
-
-- Owner review is required on every `develop` pull request — nothing merges without it.
-- On a green `develop` CI run, `.github/workflows/promote.yml` opens (or reuses) a `develop` → `main`
-  pull request and enables auto-merge, so `main` moves on its own once the required checks pass.
-- `.github/workflows/dependabot-auto-merge.yml` handles routine dependency patches; see
-  [SECURITY.md](SECURITY.md#dependency-update-automation) for exactly what auto-merges, what is
-  deliberately left for manual review, and the `PROMOTE_PAT` requirement both flows share.
-
-### The four CI jobs
-
-CI (GitHub Actions) runs **four jobs** in parallel on every push to **`develop`** and every pull
-request targeting **`main` or `develop`** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
-A push to `main` deliberately does **not** re-run CI: by the time a commit lands there it has
-already been tested on the develop push and on the promotion pull request.
-
-| Job | What it runs |
-|---|---|
-| `go` | `go vet`, `golangci-lint`, and `go test -race -v -count=1 ./...` on **Go 1.26.11** — the same toolchain `govulncheck` scans, so build and scan cannot drift |
-| `python` | `pytest` on Python 3.11, then `ruff check`, then a version-parity check that the five version literals (`go/version.go`, `python/setup.py`, `python/mpesa/__init__.py`, `typescript/package.json`, `typescript/src/index.ts`) agree |
-| `typescript` | `npm ci`, typecheck (including examples), `vitest`, then ESLint or `tsc --noEmit` |
-| `security` | `govulncheck ./...` (Go), `bandit -r mpesa/ -ll` (Python), `npm audit --audit-level=high` (TypeScript) — **a hard gate**, and a timeout here is itself a failure |
-
-A fifth job, `required`, is the one the `main` ruleset actually requires. It runs only on
-`pull_request` events and fails unless *all four* of the jobs above concluded `success` — including
-on `failure`, `skipped`, or `cancelled`. Because it never runs on a push, a `main` merge can no
-longer be satisfied by a push-run result that no PR ever evaluated.
 
 ## Documentation index
 
@@ -628,6 +557,18 @@ Create the test initiator in the Daraja portal, encrypt its password with `Sandb
 
 **Why did I get INDETERMINATE instead of a clean failure?**
 Because the truth is genuinely unknown: timeout-class codes can still settle minutes later, and auto-failing risks refunding money that actually moved. Persist the record and keep querying until a terminal code arrives.
+
+**Does `ResultCode "1037"` mean the payment failed?**
+
+No. It is a DS timeout-class result and is classified as **indeterminate**, not failed. Debits have been observed landing minutes after timeout-style codes, so auto-failing risks refunding an order that was actually paid. Persist the record and keep querying until a terminal code arrives. See [stk-query.md](docs/apis/stk-query.md).
+
+**Is the sandbox certificate the same as production?**
+
+No. Initiator-based APIs (B2C, Transaction Status, Reversal, Account Balance) encrypt the initiator password with the environment's X.509 certificate: `assets/certs/SandboxCertificate.cer` for sandbox and `assets/certs/ProductionCertificate.cer` for production. Using the wrong one produces an opaque gateway rejection. Certificate validity dates are deliberately ignored; Safaricom's published certs are long-expired.
+
+**Does `MPESA_ENVIRONMENT` behave identically in all three engines?**
+
+No. TypeScript accepts exactly `sandbox` or `production` in the environment variable (`prod` is accepted only as the `fromEnv("prod")` argument); Python accepts `sandbox`/`production`/`prod` after trimming and lowercasing; Go reads no environment variable at all unless you use `NewClientFromEnv()`, which accepts all three spellings. See [Configuration](README.md#configuration).
 
 ## License
 

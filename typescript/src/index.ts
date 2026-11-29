@@ -18,18 +18,9 @@
  *
  * Quick-start:
  * ```ts
- * import { Config, MpesaClient, TransactionType } from "@mpesa-sdk/core";
+ * import { MpesaClient, TransactionType } from "@mpesa-sdk/core";
  *
- * const config = new Config({
- *   consumerKey:    process.env.MPESA_CONSUMER_KEY   !,
- *   consumerSecret: process.env.MPESA_CONSUMER_SECRET!,
- *   shortcode:      process.env.MPESA_SHORTCODE      !,
- *   passkey:        process.env.MPESA_PASSKEY        !,
- * });
- * const client = new MpesaClient({
- *   config,
- *   timeoutMs: 15_000,
- * });
+ * const client = MpesaClient.fromEnv();
  *
  * const stkResp = await client.stkPush({
  *   phoneNumber: "+254712345678",
@@ -45,7 +36,7 @@
  * ## Safety notes
  *
  * - **Indeterminate results never auto-fail.** When Daraja returns a
- *   timeout, `ResultClass.INCONCLUSIVE`, or a callback status that is
+ *   timeout, `ResultClass.INDETERMINATE`, or a callback status that is
  *   neither success nor failure, the SDK surfaces the raw result
  *   verbatim — callers must reconcile externally.
  * - **Callbacks are unsigned.** Daraja sends NO signature to verify.
@@ -193,4 +184,4 @@ export type {
 
 // ── Version ─────────────────────────────────────────────────────────────
 /** SDK version — kept in sync with package.json. */
-export const VERSION = "0.8.1";
+export const VERSION = "0.9.0";
