@@ -1,6 +1,6 @@
 name: Required checks
 
-# `pull_request` ONLY, and that is the entire point of this file.
+# `pull_request_target` ONLY, and that is the entire point of this file.
 #
 # The job below is named `required`, which is the single context `Protect main`
 # (ruleset 23525701) requires. That context must be producible ONLY by a run
@@ -35,8 +35,31 @@ name: Required checks
 #                          branch protection
 #
 # Do not add any of them.
+#
+# Why this file uses `pull_request_target`, not `pull_request`
+# -----------------------------------------------------------
+# A `pull_request` workflow is read from the PR's MERGE COMMIT, which a PR
+# author controls. That let a PR rewrite this file to `echo pass` while
+# keeping the job id `required`, so a green check could be produced by a gate
+# that evaluated nothing. The previous hash self-check caught that, but it
+# also made every legitimate PR that edits this workflow go RED — including
+# the PR that hardens it.
+#
+# `pull_request_target` takes the workflow definition from the DEFAULT BRANCH
+# of the base repository, not from the PR. A PR cannot change the code that
+# runs here at all: its copy of this file is never executed. That is the
+# structural fix, so no hash comparison is needed and workflow-edit PRs no
+# longer produce a misleading failure. This job deliberately:
+#   - never checks out or executes PR code (it only calls the checks API);
+#   - keeps a read-only GITHUB_TOKEN, even for fork PRs;
+#   - keeps the job id `required` and no `name:` override, so branch protection
+#     still sees the same context as before.
+# `.github/CODEOWNERS` still protects edits; an owner-configured ruleset
+# required-workflow from the default branch remains defence in depth (see
+# SECURITY.md). A `workflow_run` trigger must still not be added: it would
+# land a second `required` check on non-PR refs (see above).
 on:
-  pull_request:
+  pull_request_target:
     branches: [main, develop]
 
 # Least privilege for GITHUB_TOKEN, declared explicitly.
@@ -47,9 +70,8 @@ on:
 #                  scope the API call returns 403 and this gate fails closed on
 #                  every pull request - a 403 here is a missing scope, not a
 #                  passing check.
-#   contents: read  Matched to ci.yml so both read-only workflows use the same
-#                  token shape. This job checks out no code, so nothing here
-#                  actually consumes it.
+#   contents: read  Read-only metadata access; no PR code is checked out or
+#                  executed. No write scope is required or granted.
 #
 # Everything not listed is implicitly `none`: no write scope is granted, so the
 # gate cannot rewrite the status it is judging.
@@ -84,7 +106,8 @@ jobs:
       GH_REPO: ${{ github.repository }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       # gh reads the runner's token from the environment; no credential is
-      # passed on a command line or written to a file.
+      # passed on a command line or written to a file. The token is read-only
+      # even for fork PRs, and no PR code is ever executed by this job.
       GH_TOKEN: ${{ github.token }}
 
       # The single source of truth for what this gate requires. ci.yml owns the
@@ -128,6 +151,12 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           }
+
+          # No self-hash check is needed: `pull_request_target` executes this
+          # workflow from the default branch, so a PR's copy of the file is
+          # never the definition that runs. PRs that edit the gate therefore
+          # pass or fail on the substance of their CI checks, not on a
+          # misleading "gate was edited" error.
 
           # Every page of the commit's check runs, 100 per page. `gh api
           # --paginate` prints one JSON object per page instead of merging them,
