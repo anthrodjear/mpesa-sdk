@@ -54,9 +54,11 @@ func main() {
 	//    The ACK is not proof of settlement: settle from the CONFIRMATION
 	//    callback, which is unsigned. Cap its body and gate the endpoint.
 	ack, err := client.C2BSimulate(ctx, mpesa.C2BSimulateRequest{
-		CommandID:     mpesa.TransactionTypePayBillOnline,
-		Amount:        100,
-		Msisdn:        "254712345678",
+		CommandID: mpesa.TransactionTypePayBillOnline,
+		Amount:    100,
+		// Dummy PII: supply a SANDBOX test number via the environment rather
+		// than embedding a real-looking MSISDN in source.
+		Msisdn:        os.Getenv("MPESA_TEST_MSISDN"),
 		BillRefNumber: "ACCOUNT-42",
 	})
 	if err != nil {
@@ -71,7 +73,7 @@ func main() {
 	//   _, err = client.C2BSimulate(ctx, mpesa.C2BSimulateRequest{
 	//       CommandID: mpesa.TransactionTypeBuyGoodsOnline,
 	//       Amount:    100,
-	//       Msisdn:    "254712345678",
+	//       Msisdn:    os.Getenv("MPESA_TEST_MSISDN"),
 	//   })
 	fmt.Println("\n✓ ACK only — settle from the confirmation callback, never from this ACK.")
 }

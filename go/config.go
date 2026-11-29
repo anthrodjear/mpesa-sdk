@@ -215,8 +215,10 @@ func maskCredential(s string) string {
 // the process. The masked form keeps enough of the value to correlate
 // "which app is this?" at a glance.
 func (c Config) GoString() string {
+	// Shortcode is normally a business identifier, but value-based scrubbing
+	// keeps a mistakenly supplied MSISDN out of any render.
 	return fmt.Sprintf("mpesa.Config{ConsumerKey:%q Shortcode:%q Environment:%d Timeout:%s secrets:redacted}",
-		maskCredential(c.ConsumerKey), c.Shortcode, int(c.Environment), c.Timeout)
+		maskCredential(c.ConsumerKey), scrubPII(c.Shortcode), int(c.Environment), c.Timeout)
 }
 
 // Format routes EVERY fmt verb (%v, %+v, %s, ...) through the redacted form;
@@ -261,7 +263,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(safeConfig{
 		ConsumerKey: maskCredential(c.ConsumerKey),
-		Shortcode:   c.Shortcode,
+		Shortcode:   scrubPII(c.Shortcode),
 		Environment: envName,
 		Timeout:     c.Timeout.String(),
 	})
@@ -329,24 +331,17 @@ func (c Config) Validate() error {
 }
 
 // redactCredentials renders r as JSON with the named secret fields replaced
-// by [REDACTED]. It operates on serialized bytes, so it cannot recurse into
-// the type's own Format/GoString hooks.
+// by [REDACTED], then applies the shared value-based PII scrubber so a real
+// MSISDN in an ambiguously-named field (PartyA/PartyB) is redacted even when
+// the field-name set does not list it. It operates on serialized bytes, so it
+// cannot recurse into the type's own Format/GoString hooks.
 //
 // Cost: a full marshal + unmarshal + re-marshal per render. Fine for logging;
 // avoid in tight loops or hot paths.
 func redactCredentials(r any, secretFields ...string) string {
-	b, err := json.Marshal(r)
-	if err != nil {
+	m := redactedWireMap(r, secretFields...)
+	if m == nil {
 		return "<unserializable>"
-	}
-	var m map[string]any
-	if err := json.Unmarshal(b, &m); err != nil {
-		return string(b)
-	}
-	for _, k := range secretFields {
-		if _, ok := m[k]; ok {
-			m[k] = "[REDACTED]"
-		}
 	}
 	out, err := json.Marshal(m)
 	if err != nil {

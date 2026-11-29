@@ -60,7 +60,7 @@ func main() {
 	status, err := client.TransactionStatus(ctx, mpesa.TransactionStatusRequest{
 		Initiator:          initiator,
 		SecurityCredential: cred,
-		TransactionID:      "NLJ7RT61SV",
+		TransactionID:      "RECEIPT_EXAMPLE",
 		PartyA:             shortcode,
 		Remarks:            "status check",
 		ResultURL:          resultURL,
@@ -72,7 +72,7 @@ func main() {
 	reversal, err := client.Reversal(ctx, mpesa.ReversalRequest{
 		Initiator:          initiator,
 		SecurityCredential: cred,
-		TransactionID:      "NLJ7RT61SV",
+		TransactionID:      "RECEIPT_EXAMPLE",
 		Amount:             100,
 		ReceiverParty:      shortcode,
 		Remarks:            "duplicate charge",

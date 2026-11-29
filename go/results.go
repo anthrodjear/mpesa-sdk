@@ -59,10 +59,64 @@ func (r *AsyncResultBody) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &p); err != nil {
 		return err
 	}
+	capWireStrings(&p)
 	*r = AsyncResultBody(p)
 	r.paramsCache = buildParamsCache(r.ResultParameters)
 	r.paramDupes = countParamDuplicates(r.ResultParameters)
 	return nil
+}
+
+// redactedResult is the whitelist render for an async Result envelope. The
+// TransactionID (a receipt) and both parameter lists (which carry the
+// customer MSISDN and receipt) are deliberately excluded: no fmt verb on a
+// parsed Result can leak them. Only coarse, non-PII outcome fields appear.
+func (r AsyncResultBody) redactedResult() string {
+	return fmt.Sprintf("AsyncResultBody{ResultType:%q ResultCode:%q ResultDesc:%q OriginatorConversationID:%q ConversationID:%q DuplicateKeys:%d HasParameters:%t}",
+		scrubPII(r.ResultType.String()), scrubPII(r.ResultCode.String()), scrubPII(r.ResultDesc),
+		scrubPII(r.OriginatorConversationID), scrubPII(r.ConversationID),
+		r.DuplicateKeys(), r.ResultParameters != nil)
+}
+
+// String/GoString/Format route EVERY fmt verb through the whitelist render.
+func (r AsyncResultBody) String() string   { return r.redactedResult() }
+func (r AsyncResultBody) GoString() string { return r.redactedResult() }
+func (r AsyncResultBody) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, r.redactedResult())
+}
+
+// LogSafe returns a whitelist map safe for structured logging (no receipt,
+// no parameters). SafeParameters is the log-safe form of the parameter view.
+func (r AsyncResultBody) LogSafe() map[string]any {
+	return map[string]any{
+		"ResultType":               scrubPII(r.ResultType.String()),
+		"ResultCode":               scrubPII(r.ResultCode.String()),
+		"ResultDesc":               scrubPII(r.ResultDesc),
+		"OriginatorConversationID": scrubPII(r.OriginatorConversationID),
+		"ConversationID":           scrubPII(r.ConversationID),
+		"DuplicateKeys":            r.DuplicateKeys(),
+		"HasParameters":            r.ResultParameters != nil,
+	}
+}
+
+// SafeParameters is Parameters() with every MSISDN and receipt-like token
+// replaced by [REDACTED]. Use it for logs/errors; Parameters() stays raw for
+// authorised settlement code.
+func (r AsyncResultBody) SafeParameters() map[string]string {
+	out := r.Parameters()
+	for k, v := range out {
+		if s, ok := scrubPIIValue(v).(string); ok {
+			out[k] = s
+		}
+	}
+	return out
+}
+
+// The outer envelope delegates to the body's whitelist render so %v/%+v/%#v
+// on AsyncResult (value or pointer) is PII-safe at every level.
+func (a AsyncResult) String() string   { return a.Result.redactedResult() }
+func (a AsyncResult) GoString() string { return a.Result.redactedResult() }
+func (a AsyncResult) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, a.Result.redactedResult())
 }
 
 // buildParamsCache flattens ResultParameter entries with first-wins semantics.
@@ -80,7 +134,7 @@ func buildParamsCache(params *ResultParameters) map[string]string {
 			out[p.Key] = string(p.Value)
 			continue
 		}
-		out[p.Key] = fs.String()
+		out[p.Key] = capScalar(fs.String())
 	}
 	return out
 }

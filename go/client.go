@@ -1080,11 +1080,31 @@ func (c *Client) checkRequestLimits(service Service, amount int64, err error) er
 // still calls requireURL directly; this wrapper is the opt-in observable
 // entry point for callers constructing callback URLs themselves.
 func (c *Client) ValidateCallbackURL(field, value string) error {
-	err := requireURL(field, value)
+	err := requireURLPolicy(field, value, c.cfg.Environment == Production)
 	if err != nil && c.events.sink != nil {
 		c.events.emit("url_rejected", "", "rejected", 0, "", 0, 0)
 	}
 	return err
+}
+
+// enforceProductionHTTPS applies the Production HTTPS callback policy at the
+// dispatch path, not just in the opt-in public gate above. A blank value is
+// skipped: optional callback fields are validated (or omitted) by the
+// request's own Validate method, and there is nothing to check when absent.
+// It runs BEFORE any network use, so a rejected URL never reaches a resolver.
+func (c *Client) enforceProductionHTTPS(fields ...[2]string) error {
+	if c.cfg.Environment != Production {
+		return nil
+	}
+	for _, f := range fields {
+		if f[1] == "" {
+			continue
+		}
+		if err := requireURLPolicy(f[0], f[1], true); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // rollbackDaily returns amount to the daily accumulator after a transport-
@@ -1640,6 +1660,10 @@ func (c *Client) post(ctx context.Context, path string, payload any, out any) er
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("mpesa: decode %s response: %w", path, err)
 	}
+	// Cap every decoded scalar at 4096 bytes before the value reaches a
+	// caller, a log line or an error. Python caps the same fields through
+	// coerce_str; Go previously returned them verbatim.
+	capWireStrings(out)
 	return nil
 }
 
@@ -1665,6 +1689,9 @@ func (c *Client) STKPush(ctx context.Context, r STKPushRequest) (*STKPushRespons
 		r.PartyB = r.BusinessShortCode
 	}
 	if err := c.checkRequestLimits(ServiceSTK, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"CallBackURL", r.CallBackURL}); err != nil {
 		return nil, err
 	}
 	// Daily ceiling is checked LAST, immediately before dispatch: it must run
@@ -1821,6 +1848,9 @@ func (c *Client) B2CPayout(ctx context.Context, r B2CPayoutRequest) (*B2CRespons
 	if err := c.checkRequestLimits(ServiceB2C, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
+		return nil, err
+	}
 	accrualDay, err := c.checkDaily(ServiceB2C, r.Amount)
 	if err != nil {
 		return nil, err
@@ -1849,6 +1879,9 @@ func (c *Client) TransactionStatus(ctx context.Context, r TransactionStatusReque
 	if err := c.checkRequestLimits(ServiceDefault, 0, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
+		return nil, err
+	}
 	var out ConversationResponse
 	if err := c.post(ctx, txStatusPath, r, &out); err != nil {
 		return nil, err
@@ -1869,6 +1902,9 @@ func (c *Client) Reversal(ctx context.Context, r ReversalRequest) (*Conversation
 		r.ReceiverIdentifierType = ReceiverIdentifierOrg
 	}
 	if err := c.checkRequestLimits(ServiceReversal, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceReversal, r.Amount)
@@ -1898,6 +1934,9 @@ func (c *Client) AccountBalance(ctx context.Context, r AccountBalanceRequest) (*
 	if err := r.Validate(); err != nil {
 		return nil, err
 	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
+		return nil, err
+	}
 	var out ConversationResponse
 	if err := c.post(ctx, accountBalancePath, r, &out); err != nil {
 		return nil, err
@@ -1913,6 +1952,9 @@ func (c *Client) C2BRegisterURL(ctx context.Context, r C2BRegisterRequest) (*C2B
 		r.ShortCode = c.cfg.Shortcode
 	}
 	if err := r.Validate(); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"ConfirmationURL", r.ConfirmationURL}, [2]string{"ValidationURL", r.ValidationURL}); err != nil {
 		return nil, err
 	}
 	var out C2BAckResponse
@@ -1994,6 +2036,9 @@ func (c *Client) B2BPayment(ctx context.Context, r B2BRequest) (*ConversationRes
 	if err := c.checkRequestLimits(ServiceB2B, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
+		return nil, err
+	}
 	accrualDay, err := c.checkDaily(ServiceB2B, r.Amount)
 	if err != nil {
 		return nil, err
@@ -2032,6 +2077,9 @@ func (c *Client) TaxRemittance(ctx context.Context, r TaxRemittanceRequest) (*Co
 	if err := c.checkRequestLimits(ServiceTax, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
 		return nil, err
 	}
+	if err := c.enforceProductionHTTPS([2]string{"ResultURL", r.ResultURL}, [2]string{"QueueTimeOutURL", r.QueueTimeOutURL}); err != nil {
+		return nil, err
+	}
 	accrualDay, err := c.checkDaily(ServiceTax, r.Amount)
 	if err != nil {
 		return nil, err
@@ -2057,6 +2105,9 @@ func (c *Client) BillRegister(ctx context.Context, r BillRegisterRequest) (*Bill
 		r.ShortCode = c.cfg.Shortcode
 	}
 	if err := c.checkRequestLimits(ServiceBill, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"CallBackURL", r.CallBackURL}); err != nil {
 		return nil, err
 	}
 	accrualDay, err := c.checkDaily(ServiceBill, r.Amount)
@@ -2100,6 +2151,9 @@ func (c *Client) BillUpdate(ctx context.Context, r BillUpdateRequest) (*BillAckR
 		r.ShortCode = c.cfg.Shortcode
 	}
 	if err := c.checkRequestLimits(ServiceBill, r.Amount, r.ValidateWithLimits(c.limits)); err != nil {
+		return nil, err
+	}
+	if err := c.enforceProductionHTTPS([2]string{"CallBackURL", r.CallBackURL}); err != nil {
 		return nil, err
 	}
 	var accrualDay string
