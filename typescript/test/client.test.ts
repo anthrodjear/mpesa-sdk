@@ -2835,7 +2835,6 @@ describe("Callback URL host blocklist (SSRF table)", () => {
     "224.0.0.1..",
     "2130706433.",
     "0x7f000001..",
-    "127.0.0.1." + ".".repeat(10_000), // long root-label run must not backtrack
     // Signed / malformed numeric host shapes: Go's normalizeNumericHost and
     // Python's _BadNumericHost both fail closed on these; TS used to hand
     // them to the resolver as DNS names ("http://0xzz/" reached fetch).
@@ -2878,6 +2877,17 @@ describe("Callback URL host blocklist (SSRF table)", () => {
       ).rejects.toThrow(/^mpesa: /);
       expect(fetchMock, `host ${host}`).not.toHaveBeenCalled();
     }
+  });
+
+  it("rejects a long trailing-dot run at the host guard (no backtracking)", async () => {
+    const client = ssrfClient();
+    // ~8,027-byte URL: stays under the 8192-byte cap so validation reaches
+    // the trailing-dot trim instead of failing on length.
+    const host = "127.0.0.1." + ".".repeat(8_000);
+    await expect(
+      client.stkPush({ ...validSTKPushRequest(), callBackURL: urlFor(host) }),
+    ).rejects.toThrow(/must not point to an internal or private IP address/);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("rejects embedded credentials in the callback authority", async () => {
