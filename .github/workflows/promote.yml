@@ -703,7 +703,7 @@ jobs:
   # workflow remains the pinned first-party action in `mint-token`. This job
   # has NO `uses:` steps, and the write-capable App token is injected into
   # this ONE step alone. All verification reads use the read-only
-  # GITHUB_TOKEN (`READ_TOKEN`), so a future third-party action inserted here
+  # GITHUB_TOKEN (the step's default GH_TOKEN), so a future third-party action inserted here
   # could not be handed the write credential by job-level `env:`.
   reverse-sync:
     needs: mint-token
@@ -715,19 +715,17 @@ jobs:
         env:
           GH_REPO: ${{ github.repository }}
           PUSH_SHA: ${{ github.sha }}
-          # Write-capable App token, scoped to THIS step. Used only for the
-          # ref PATCH and the sync PR creation.
-          GH_TOKEN: ${{ needs.mint-token.outputs.token }}
-          # Read-only automatic token for all verification queries. `gh`
-          # normally authenticates with GH_TOKEN, so reads pass an explicit
-          # Authorization header to use this one instead.
-          READ_TOKEN: ${{ github.token }}
+          # Default gh credential for this step is the read-only GITHUB_TOKEN:
+          # all verification reads use it directly, with no explicit header
+          # that could collide with GH_TOKEN. The write-capable token is
+          # injected separately and only attached to the two write calls.
+          GH_TOKEN: ${{ github.token }}
+          WRITE_TOKEN: ${{ needs.mint-token.outputs.token }}
         run: |
           set -euo pipefail
 
           api_read() {
             gh api \
-              -H "Authorization: Bearer $READ_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               -H "X-GitHub-Api-Version: 2022-11-28" \
               "$@"
@@ -751,7 +749,7 @@ jobs:
           # ~7 minutes (the `security` job takes ~4) instead of failing this
           # one-shot and never retrying. The job timeout is 10 minutes.
           for attempt in $(seq 1 14); do
-            if PAGES=$(api_read "repos/$GH_REPO/commits/$PUSH_SHA/check-runs?per_page=100" --paginate 2>/dev/null); then
+            if PAGES=$(api_read "repos/$GH_REPO/commits/$PUSH_SHA/check-runs?per_page=100" --paginate); then
               if VERDICT=$(printf '%s\n' "$PAGES" | jq -s -c --argjson want "$EXPECTED" '
                   (map(.check_runs // []) | add // []) as $runs
                   | [ $runs[] | select(.name as $n | $want | index($n)) ] as $mine
@@ -762,7 +760,7 @@ jobs:
                       pending: [ $mine[] | select(.status != "completed") | .name ],
                       failed:  [ $mine[] | select(.status == "completed"
                                                   and (.conclusion // "") != "success") | .name ]
-                    }' 2>/dev/null); then
+                    }'); then
                 MISSING=$(printf '%s' "$VERDICT" | jq -r '.missing | join(", ")')
                 PENDING=$(printf '%s' "$VERDICT" | jq -r '.pending | join(", ")')
                 FAILED=$(printf '%s' "$VERDICT" | jq -r '.failed | join(", ")')
@@ -771,7 +769,11 @@ jobs:
                   READY=1
                   break
                 fi
+              else
+                DETAIL="check-run response could not be parsed (attempt ${attempt})"
               fi
+            else
+              DETAIL="check-runs API read failed (attempt ${attempt}): ${PAGES:0:160}"
             fi
             if [ "$attempt" -lt 14 ]; then
               sleep 30
@@ -847,10 +849,13 @@ jobs:
               exit 0
             fi
 
-            # The write uses the App token (GH_TOKEN), not GITHUB_TOKEN: App
-            # ref updates generate the push event that fires CI on develop.
+            # The write uses the injected write token (WRITE_TOKEN), not the
+            # read-only GITHUB_TOKEN: a maintainer-grade ref update generates
+            # the push event that fires CI on develop. The explicit header
+            # overrides the step's read-only GH_TOKEN for this one call.
             # `force=false` makes the API itself refuse a non-fast-forward.
             if NEW_DEVELOP=$(gh api --method PATCH "repos/$GH_REPO/git/refs/heads/develop" \
+              -H "Authorization: Bearer $WRITE_TOKEN" \
               -F sha="$MAIN_SHA" -F force=false --jq '.object.sha' 2>&1); then
               if [ "$NEW_DEVELOP" != "$MAIN_SHA" ]; then
                 echo "::error::PATCH returned develop=${NEW_DEVELOP}, expected ${MAIN_SHA} - the ref did not move as intended."
@@ -925,6 +930,7 @@ jobs:
             "" \
             "Automation did not force-move any ref. Review and merge this PR by hand.")
           NEW_PR=$(gh api --method POST "repos/$GH_REPO/pulls" \
+            -H "Authorization: Bearer $WRITE_TOKEN" \
             -f title="sync: main -> develop (reverse sync)" \
             -f head="main" -f base="develop" -f body="$BODY" \
             --jq '.number')
