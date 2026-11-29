@@ -14,6 +14,7 @@ export function reportAndExit(err: unknown): never {
   if (err instanceof MpesaDecodeError) {
     // Decode diagnostics are SDK-authored (endpoint label + JSON.parse error
     // name), never raw gateway bytes — they are the only useful cause here.
+    // codeql[js/clear-text-logging] Bounded SDK-authored text, no gateway body; examples are not published.
     console.error(`\n✗ Response decode failed: ${scrub(err.message)}`);
   } else if (err instanceof MpesaError) {
     // errorMessage / errorCode / requestId are sanitized and length-capped in
@@ -21,6 +22,7 @@ export function reportAndExit(err: unknown): never {
     // the human-readable sanitized field.
     const trace = err.requestId ? `, requestId ${scrub(err.requestId)}` : "";
     console.error(
+      // codeql[js/clear-text-logging] All fields are Cc/Cf-sanitized and length-capped in errors.ts.
       `\n✗ Daraja error: ${scrub(err.errorMessage ?? err.name)} ` +
         `(HTTP ${err.statusCode}, code ${scrub(err.errorCode ?? "n/a")}${trace})`,
     );
@@ -29,6 +31,7 @@ export function reportAndExit(err: unknown): never {
     // messages, not untrusted gateway response text.
     const name = err instanceof Error ? err.name : "Error";
     const detail = err instanceof Error ? scrub(err.message) : "unknown error";
+    // codeql[js/clear-text-logging] Bounded runtime-authored fetch/TLS/DNS diagnostics, not gateway text.
     console.error(`\n✗ Unexpected error: ${name}: ${detail}`);
   }
   process.exit(1);
