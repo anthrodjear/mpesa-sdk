@@ -422,7 +422,9 @@ function requireURL(field: string, value: string): void {
   // appended. Go (strings.TrimRight(host, ".")) and Python
   // (host.rstrip(".")) both strip before all checks — this restores
   // that ordering. Go/Python parity.
-  host = host.replace(/\.+$/, "");
+  let hostEnd = host.length;
+  while (hostEnd > 0 && host.charCodeAt(hostEnd - 1) === 46 /* '.' */) hostEnd--;
+  host = host.slice(0, hostEnd);
   if (host === "") {
     throw new Error(`mpesa: ${field} must have a valid host`);
   }

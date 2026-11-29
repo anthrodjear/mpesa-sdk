@@ -2835,6 +2835,7 @@ describe("Callback URL host blocklist (SSRF table)", () => {
     "224.0.0.1..",
     "2130706433.",
     "0x7f000001..",
+    "127.0.0.1." + ".".repeat(10_000), // long root-label run must not backtrack
     // Signed / malformed numeric host shapes: Go's normalizeNumericHost and
     // Python's _BadNumericHost both fail closed on these; TS used to hand
     // them to the resolver as DNS names ("http://0xzz/" reached fetch).
