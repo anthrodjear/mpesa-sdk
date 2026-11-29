@@ -44,13 +44,13 @@ async function main(): Promise<void> {
     // 1. Transaction Status — exactly one of transactionID /
     //    originalConversationID (a TYPE-level XOR contract).
     report("TransactionStatus", await client.transactionStatus({
-      initiator, securityCredential: cred, transactionID: "NLJ7RT61SV",
+      initiator, securityCredential: cred, transactionID: "DEMO-RECEIPT",
       partyA: shortcode, remarks: "status check", resultURL, queueTimeOutURL,
     }));
 
     // 2. Reversal — C2B ONLY; reverse B2C payouts in the M-PESA portal.
     report("Reversal", await client.reversal({
-      initiator, securityCredential: cred, transactionID: "NLJ7RT61SV",
+      initiator, securityCredential: cred, transactionID: "DEMO-RECEIPT",
       amount: 100, receiverParty: shortcode, remarks: "duplicate charge",
       resultURL, queueTimeOutURL,
     }));

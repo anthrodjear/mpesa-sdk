@@ -455,9 +455,32 @@ function isBlockedIPv4(host: string): boolean {
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT (RFC 6598)
   if (a === 0) return true; // 0.0.0.0/8 this-network (whole range, not just 0.0.0.0)
   if (a >= 224 && a <= 239) return true; // 224.0.0.0/4 multicast
+  if (a >= 240) return true; // 240.0.0.0/4 reserved (incl. 255.255.255.255 broadcast)
   return false;
+}
+
+/** Expand a compressed IPv6 literal into eight 16-bit hextets. No new dependency. */
+function expandIPv6(host: string): number[] | null {
+  const halves = host.split("::");
+  if (halves.length > 2) return null;
+  const parse = (part: string): number[] | null => {
+    if (part === "") return [];
+    const groups: number[] = [];
+    for (const token of part.split(":")) {
+      if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+      groups.push(Number.parseInt(token, 16));
+    }
+    return groups;
+  };
+  const left = parse(halves[0] ?? "");
+  const right = halves.length === 2 ? parse(halves[1] ?? "") : [];
+  if (left === null || right === null) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 0) return null;
+  return [...left, ...Array<number>(missing).fill(0), ...right];
 }
 
 function isBlockedIP(host: string): boolean {
@@ -500,9 +523,24 @@ function isBlockedIP(host: string): boolean {
     if (Number.isInteger(v)) {
       if ((v & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
       if ((v & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+      if ((v & 0xffc0) === 0xfec0) return true; // fec0::/10 legacy site-local
       if ((v & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    } else if (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80") || h.startsWith("ff")) {
+    } else if (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80") || h.startsWith("fe") || h.startsWith("ff")) {
       return true; // conservative fallback for non-standard forms
+    }
+    // NAT64 translation prefixes embed an IPv4 destination and are a direct
+    // SSRF tunnel into that destination: 64:ff9b::/96 (RFC 6052, well-known)
+    // and 64:ff9b:1::/48 (RFC 8215, local-use). Match the CIDRs exactly —
+    // a string prefix would also block unrelated 64:ff9b:2::/32 addresses.
+    const groups = expandIPv6(h);
+    if (groups !== null) {
+      const [a, b, c, d, e, f] = groups;
+      if (a === 0x64 && b === 0xff9b && c === 0x00 && d === 0x00 && e === 0x00 && f === 0x00) {
+        return true; // 64:ff9b::/96
+      }
+      if (a === 0x64 && b === 0xff9b && c === 0x01) {
+        return true; // 64:ff9b:1::/48
+      }
     }
     return false;
   }
@@ -514,9 +552,9 @@ function isBlockedIP(host: string): boolean {
  * a real URL-detection site; the event carries only the fixed fact that a
  * URL was rejected — never the value, its path, query or capability token.
  */
-function requireURL(field: string, value: string): void {
+function requireURL(field: string, value: string, requireHttps = false): void {
   try {
-    requireURLInner(field, value);
+    requireURLInner(field, value, requireHttps);
   } catch (err) {
     emitSecurityEvent("url_rejected", {
       service: "callback", outcome: "rejected",
@@ -525,7 +563,7 @@ function requireURL(field: string, value: string): void {
   }
 }
 
-function requireURLInner(field: string, value: string): void {
+function requireURLInner(field: string, value: string, requireHttps = false): void {
   requireNonEmpty(field, value);
   // UTF-8 bytes, NOT UTF-16 code units — a multibyte URL must be measured
   // the same way as the 1 MiB body caps (Go `len([]byte)` parity).
@@ -548,6 +586,13 @@ function requireURLInner(field: string, value: string): void {
     throw new Error(
       `mpesa: ${field} must use http or https scheme, got ${JSON.stringify(u.protocol.slice(0, -1))}`,
     );
+  }
+  // PRODUCTION callbacks carry money-movement outcomes and capability
+  // tokens: plaintext http:// would expose both on the wire. Sandbox keeps
+  // http:// for local mock servers. This is a CALLBACK-URL rule only — the
+  // base-URL allowlist (TRUSTED_BASE_URLS) is untouched.
+  if (requireHttps && u.protocol !== "https:") {
+    throw new Error(`mpesa: ${field} must use https in production`);
   }
   // Port 0 is unusable as a dial target — Go/Python parity: Go rejects it
   // in `requireURL` (go/requests.go), Python in requests_sync._url.
@@ -596,7 +641,11 @@ function requireURLInner(field: string, value: string): void {
   if (looksNumericIPv4(host)) {
     const numeric = parseNumericIPv4(host);
     if (numeric === null) {
-      throw new Error(`mpesa: ${field} is not a valid IPv4 literal`);
+      // Length ONLY — a hostile numeric host may embed a capability token
+      // or control runes. "bytes" matches the MAX_URL_LEN cap wording above.
+      throw new Error(
+        `mpesa: ${field} is not a valid IPv4 literal (got ${Buffer.byteLength(host, "utf8")} bytes)`,
+      );
     }
     const octets = [
       (numeric >>> 24) & 0xff,
@@ -869,9 +918,9 @@ function sharedTokenManager(
  *
  * `signal` is an OPTIONAL `AbortSignal`, combined with the per-request
  * internal timeout via `AbortSignal.any([...])`. A pre-aborted caller
- * signal fails fast with `NotDispatchedError` (no fetch, no quota
- * refund); a caller abort mid-flight is classified as an abort (no
- * quota refund) and wrapped `NotDispatchedError` with `{ cause }`.
+ * signal fails fast with `NotDispatchedError` and refunds the daily
+ * reservation (no fetch); a caller abort mid-flight is classified as an
+ * abort (no quota refund) and wrapped `NotDispatchedError` with `{ cause }`.
  * Never serialized onto the wire.
  */
 export interface CallOptions {
@@ -1247,6 +1296,24 @@ export class MpesaClient {
     return `MpesaClient(${this._config.environment.name}, timeout=${this._timeoutMs})`;
   }
 
+  /**
+   * Instance-scoped callback URL gate. Production requires HTTPS; sandbox
+   * keeps http:// for local mock receivers. Every other rule (byte cap,
+   * whitespace, scheme allowlist, port 0, embedded credentials, host,
+   * localhost and the IP blocklists) lives in the shared `requireURL` and is
+   * unchanged. The trusted base-URL allowlist is NOT touched by this rule.
+   */
+  private _requireURL(field: string, value: string): void {
+    // VALUE comparison, not object identity: a caller may construct a fresh
+    // `new Environment("production", ...)` (or use the production base URL
+    // under a different name) and still gets the production HTTPS rule. The
+    // singleton identity check would silently skip it.
+    const env = this._config.environment;
+    const isProduction = env.name === Environment.PRODUCTION.name
+      || env.baseUrl === Environment.PRODUCTION.baseUrl;
+    requireURL(field, value, isProduction);
+  }
+
   // ── Transaction limits ───────────────────────────────────────────────────
 
   /**
@@ -1329,6 +1396,29 @@ export class MpesaClient {
     return true;                             // genuine transport failure of a dispatched request
   }
 
+  /**
+   * Refund a daily reservation for a request that PROVABLY never left this
+   * process. Called only on pre-dispatch fast paths — a closed client, a
+   * caller signal already aborted before the fetch, or a close/abort that
+   * landed while the token was pending. `docs/apis/limits.md`: "a request
+   * rejected before dispatch consumes nothing".
+   *
+   * Deliberately NOT called on any failure AFTER `this._fetch` was entered
+   * (internal timeout, `close()` abort of an in-flight fetch, mid-flight
+   * caller abort, body-read abort): the gateway may already have seen the
+   * request, so those reservations stick (see {@link _shouldRefundOnTransport}).
+   *
+   * The guards inside the `attempt()` closure additionally require
+   * `!businessAttemptDispatched`: once the FIRST business attempt has run,
+   * that attempt may have reached the gateway (the 401 that triggers the
+   * retry), so an abort during the forced-refresh window is post-dispatch
+   * and never refundable. Only the first attempt's pre-dispatch guards and
+   * the cold-start entry paths use the unconditional call.
+   */
+  private _refundNotDispatched(opts?: { onTransportError?: () => void }): void {
+    opts?.onTransportError?.();
+  }
+
   // ── Shared POST helper ────────────────────────────────────────────────────
 
   /**
@@ -1352,21 +1442,32 @@ export class MpesaClient {
    * the OAuth GET not-dispatched. Typed failures (gateway non-2xx,
    * oversize, decode, rate limit) always keep the reservation.
    *
-   * On EVERY leg the refund fires ONLY for a genuine transport failure:
-   * an ABORT (internal timeout, `close()` abort, caller `signal` abort)
-   * and an injected-fetch rejection (`fetch` configured by the caller, so
-   * `this._fetch` rejects before dispatch) are never refunded — the
-   * OAuth legs apply the exact same rule, via the same
-   * `_shouldRefundOnTransport` helper, as the business leg.
+   * PRE-DISPATCH REFUND (docs/apis/limits.md — "a request rejected before
+   * dispatch consumes nothing"): the endpoint reserves the daily quota
+   * BEFORE calling `_post`. Every fast path that throws before `fetch` is
+   * entered (closed client, caller signal already aborted — at entry OR
+   * re-checked after the token await, `close()` racing the dispatch)
+   * refunds that reservation. After `fetch` is entered, the rule is
+   * unchanged: only a GENUINE transport failure refunds; an ABORT
+   * (internal timeout, `close()` abort, caller `signal` abort, body-read
+   * abort) and an injected-fetch rejection never do. Both OAuth legs
+   * apply the same typed rule via `_shouldRefundOnTransport`.
    *
-   * @param opts.onTransportError - Refund hook, invoked under the rule above
+   * The retry leg is POST-DISPATCH by construction: the first business
+   * attempt already answered 401.003.01, so a `close()` or caller abort
+   * during the forced refresh must NOT refund the reservation. The
+   * `attempt()` guards therefore refund only while
+   * `businessAttemptDispatched === false` (the first attempt).
+   *
+   * @param opts.onTransportError - Refund hook, invoked under the rules above
    *   — never for gateway responses, including 413 oversize and non-2xx
    *   `MpesaError`.
    * @param opts.signal - Optional caller `AbortSignal`, combined with the
    *   per-request internal timeout via `AbortSignal.any`. A pre-aborted
-   *   caller signal fails fast with `NotDispatchedError` (no fetch, no
-   *   quota refund); a caller abort mid-flight is classified as an abort
-   *   (no quota refund) and wrapped `NotDispatchedError` with `{ cause }`.
+   *   caller signal fails fast with `NotDispatchedError` (no fetch; the
+   *   reservation IS refunded because nothing was dispatched); a caller
+   *   abort mid-flight is classified as an abort (no quota refund) and
+   *   wrapped `NotDispatchedError` with `{ cause }`.
    */
   private async _post<T>(
     path: string,
@@ -1374,15 +1475,21 @@ export class MpesaClient {
     out: (body: string) => T,
     opts?: { onTransportError?: () => void; signal?: AbortSignal },
   ): Promise<T> {
-    // Fail fast for a closed client — no token read, no fetch, no ledger hit.
+    // Fail fast for a closed client — no token read, no fetch. The daily
+    // reservation taken by the endpoint BEFORE `_post` is refunded here:
+    // nothing was dispatched, so nothing may be charged.
     if (this._closed) {
+      this._refundNotDispatched(opts);
       throw new NotDispatchedError("mpesa: MpesaClient is closed; no further requests are accepted");
     }
 
-    // A pre-aborted CALLER signal fails fast: no fetch, no OAuth, no
-    // quota refund — nothing is dispatched. Typed `NotDispatchedError`.
+    // A pre-aborted CALLER signal fails fast: no fetch, no OAuth. Nothing is
+    // dispatched, so the pre-reserved daily quota is refunded (typed
+    // `NotDispatchedError`). An abort AFTER dispatch follows the transport
+    // catch below and is NOT refunded.
     const callerSignal = opts?.signal;
     if (callerSignal?.aborted) {
+      this._refundNotDispatched(opts);
       throw new NotDispatchedError(
         `mpesa: POST ${path}: request aborted before dispatch`,
         { cause: callerSignal.reason },
@@ -1399,7 +1506,10 @@ export class MpesaClient {
     // daily-ledger rule (see the _post doc comment) refunds an OAuth-leg
     // transport failure ONLY while this is still false — once a business
     // attempt has run, the gateway may have answered (e.g. the 401 that
-    // triggers the retry), so the reservation sticks.
+    // triggers the retry), so the reservation sticks. Set to true AFTER the
+    // first `attempt()` resolves so that attempt's own pre-dispatch guards
+    // (close/abort after the cold-start token await) still refund; every
+    // later attempt is post-dispatch and never refunds.
     let businessAttemptDispatched = false;
 
     let tok: string;
@@ -1417,24 +1527,36 @@ export class MpesaClient {
       // AND the same `_shouldRefundOnTransport` rule the business leg uses,
       // so an aborted OAuth round-trip and an injected-fetch rejection
       // behave identically on both legs.
-      const wrapped = wrapOAuthTransport(err);
+      const normalizedFailure = wrapOAuthTransport(err);
+      // `isOAuthTransportFailure` is a TYPED check (NotDispatchedError only).
+      // `_shouldRefundOnTransport` then skips injected-fetch / not-dispatched
+      // and abort failures exactly as the business-leg catch does — no `out`
+      // local shadows `_post`'s `out` parameter here.
       if (!businessAttemptDispatched
-          && isOAuthTransportFailure(wrapped)
-          && this._shouldRefundOnTransport(wrapped)) {
+          && isOAuthTransportFailure(normalizedFailure)
+          && this._shouldRefundOnTransport(normalizedFailure)) {
         opts?.onTransportError?.();
       }
-      throw wrapped;
+      throw normalizedFailure;
     }
 
     const attempt = async (token: string): Promise<{ status: number; contentType: string; body: string }> => {
       // `close()` may have run while the token promise was pending — never
       // dispatch after close even if the post-guard check passed earlier.
+      // Still pre-dispatch ON THE FIRST ATTEMPT: refund the reservation.
+      // On the 401 retry a business attempt already reached the gateway, so
+      // the reservation sticks (see `businessAttemptDispatched` above).
       if (this._closed) {
+        if (!businessAttemptDispatched) this._refundNotDispatched(opts);
         throw new NotDispatchedError("mpesa: MpesaClient is closed; request aborted before dispatch");
       }
       // Caller signal may have aborted while awaiting the token — re-check
-      // before dispatching; nothing is sent, nothing is refunded.
+      // before dispatching. On the first attempt nothing is sent, so the
+      // reservation is refunded; on the retry the gateway already saw the
+      // first attempt, so no refund. A caller abort AFTER `this._fetch` is
+      // entered is handled by the transport catch below and is NOT refunded.
       if (callerSignal?.aborted) {
+        if (!businessAttemptDispatched) this._refundNotDispatched(opts);
         throw new NotDispatchedError(
           `mpesa: POST ${path}: request aborted before dispatch`,
           { cause: callerSignal.reason },
@@ -1444,9 +1566,11 @@ export class MpesaClient {
       this._activeControllers.add(controller);
       if (this._closed) {
         // `close()` raced us between the check above and registration:
-        // never dispatch after close; abort + release + throw typed.
+        // never dispatch after close; abort + release + throw typed. The
+        // first attempt refunds (nothing was sent); a retry does not.
         controller.abort();
         this._activeControllers.delete(controller);
+        if (!businessAttemptDispatched) this._refundNotDispatched(opts);
         throw new NotDispatchedError("mpesa: MpesaClient is closed; request aborted before dispatch");
       }
       const timer = setTimeout(() => controller.abort(), this._timeoutMs);
@@ -1528,8 +1652,11 @@ export class MpesaClient {
       }
     };
 
-    businessAttemptDispatched = true;
     let result = await attempt(tok);
+    // The first attempt either dispatched to the gateway or failed before
+    // dispatch. From here on, any further guard failure (e.g. close/abort
+    // during the forced refresh) is POST-DISPATCH: no refund.
+    businessAttemptDispatched = true;
 
     // Retry-once on 401.003.01 (generation guard). The probe decodes
     // leniently: `JSON.parse("null")` succeeds but a `TypeError` on the
@@ -1554,11 +1681,15 @@ export class MpesaClient {
           // `NotDispatchedError` rethrown as-is / wrapped with `{ cause }`;
           // ABORTS and injected-fetch rejections are not refundable — the
           // same rule (and helper) the business leg applies.
-          const wrapped = wrapOAuthTransport(err);
-          if (isOAuthTransportFailure(wrapped) && this._shouldRefundOnTransport(wrapped)) {
+          const normalizedFailure = wrapOAuthTransport(err);
+          // Same rule as the cold-start leg: injected-fetch / not-dispatched
+          // and abort failures skip the refund hook; a genuine transport
+          // failure of the OAuth refresh is refunded (Go/Python parity).
+          if (isOAuthTransportFailure(normalizedFailure)
+              && this._shouldRefundOnTransport(normalizedFailure)) {
             opts?.onTransportError?.();
           }
-          throw wrapped;
+          throw normalizedFailure;
         }
         result = await attempt(freshTok);
       }
@@ -1653,7 +1784,7 @@ export class MpesaClient {
     requirePositiveInt("Amount", r.amount);
     r.partyA = normalizePhone(r.partyA);
     r.phoneNumber = normalizePhone(r.phoneNumber);
-    requireURL("CallBackURL", r.callBackURL);
+    this._requireURL("CallBackURL", r.callBackURL);
     // These two fields are echoed into Daraja logs, so apply the same
     // printable-character gate Python uses here (Python _free_text): a
     // newline/NUL injected by a caller must never forge a log line.
@@ -1836,8 +1967,8 @@ export class MpesaClient {
     requireNonEmpty("PartyA", r.partyA);
     r.partyB = normalizePhone(r.partyB);
     requireLengthRange("Remarks", r.remarks, 2, 100);
-    requireURL("QueueTimeOutURL", r.queueTimeOutURL);
-    requireURL("ResultURL", r.resultURL);
+    this._requireURL("QueueTimeOutURL", r.queueTimeOutURL);
+    this._requireURL("ResultURL", r.resultURL);
 
     // Configurable limits gate — fail fast before any network I/O
     // (per-transaction always; daily only when trackDaily is on).
@@ -1934,8 +2065,8 @@ export class MpesaClient {
     requirePrintableMaxLen("AccountReference", r.accountReference, 64);
     requireNonEmpty("Remarks", r.remarks);
     requirePrintableMaxLen("Remarks", r.remarks, 100);
-    requireURL("QueueTimeOutURL", r.queueTimeOutURL);
-    requireURL("ResultURL", r.resultURL);
+    this._requireURL("QueueTimeOutURL", r.queueTimeOutURL);
+    this._requireURL("ResultURL", r.resultURL);
 
     // Configurable limits gate — dedicated `b2b` bucket. Fail fast before
     // any network I/O (per-transaction always; daily only when trackDaily
@@ -2034,8 +2165,8 @@ export class MpesaClient {
     // securityCredential; only shape/length is checked here, never echoed.
     requireNonEmpty("TaxPayerPIN", r.taxPayerPIN);
     requirePrintableMaxLen("TaxPayerPIN", r.taxPayerPIN, 64);
-    requireURL("QueueTimeOutURL", r.queueTimeOutURL);
-    requireURL("ResultURL", r.resultURL);
+    this._requireURL("QueueTimeOutURL", r.queueTimeOutURL);
+    this._requireURL("ResultURL", r.resultURL);
 
     // Configurable limits gate — dedicated `tax` bucket. Fail fast before
     // any network I/O (per-transaction always; daily only when trackDaily
@@ -2119,8 +2250,8 @@ export class MpesaClient {
     requireNonEmpty("SecurityCredential", r.securityCredential);
     requireNonEmpty("PartyA", r.partyA);
     requireLengthRange("Remarks", r.remarks, 1, 100);
-    requireURL("ResultURL", r.resultURL);
-    requireURL("QueueTimeOutURL", r.queueTimeOutURL);
+    this._requireURL("ResultURL", r.resultURL);
+    this._requireURL("QueueTimeOutURL", r.queueTimeOutURL);
 
     // No limits gate: the TransactionStatus wire contract carries NO
     // amount, so there is nothing to spend under the `default` bucket.
@@ -2192,8 +2323,8 @@ export class MpesaClient {
     requirePositiveInt("Amount", r.amount);
     requireNonEmpty("ReceiverParty", r.receiverParty);
     requireLengthRange("Remarks", r.remarks, 2, 100);
-    requireURL("ResultURL", r.resultURL);
-    requireURL("QueueTimeOutURL", r.queueTimeOutURL);
+    this._requireURL("ResultURL", r.resultURL);
+    this._requireURL("QueueTimeOutURL", r.queueTimeOutURL);
 
     // Configurable limits gate — dedicated `reversal` bucket (split from
     // the shared `default` bucket). Fail fast before any network I/O.
@@ -2255,8 +2386,8 @@ export class MpesaClient {
     requireNonEmpty("SecurityCredential", r.securityCredential);
     requireNonEmpty("PartyA", r.partyA);
     requireLengthRange("Remarks", r.remarks, 1, 100);
-    requireURL("QueueTimeOutURL", r.queueTimeOutURL);
-    requireURL("ResultURL", r.resultURL);
+    this._requireURL("QueueTimeOutURL", r.queueTimeOutURL);
+    this._requireURL("ResultURL", r.resultURL);
 
     // No limits gate: the AccountBalance wire contract carries NO amount,
     // so there is nothing to spend under the `default` bucket.
@@ -2315,8 +2446,8 @@ export class MpesaClient {
         `mpesa: ResponseType ${JSON.stringify(r.responseType.value)} must be Completed or Cancelled`,
       );
     }
-    requireURL("ConfirmationURL", r.confirmationURL);
-    requireURL("ValidationURL", r.validationURL);
+    this._requireURL("ConfirmationURL", r.confirmationURL);
+    this._requireURL("ValidationURL", r.validationURL);
 
     // Build payload — the validated enum value IS the wire value.
     const payload: Record<string, unknown> = {
@@ -2435,7 +2566,7 @@ export class MpesaClient {
     // deliberately NOT here — the gateway owns the date format, and
     // rejecting a valid-but-unusual spelling would be a local guess.
     requirePrintableMaxLen("ExpiryDate", r.expiryDate, 10);
-    requireURL("CallBackURL", r.callBackURL);
+    this._requireURL("CallBackURL", r.callBackURL);
     // Optional payer identity — an empty value means "not supplied", so
     // only a NON-empty one is validated (and normalized).
     if (r.payerNumber !== undefined && r.payerNumber.trim().length > 0) {
@@ -2554,7 +2685,7 @@ export class MpesaClient {
       requirePrintableMaxLen("ExpiryDate", r.expiryDate, 10);
     }
     if (r.callBackURL !== undefined && r.callBackURL.trim().length > 0) {
-      requireURL("CallBackURL", r.callBackURL);
+      this._requireURL("CallBackURL", r.callBackURL);
     }
     if (r.payerNumber !== undefined && r.payerNumber.trim().length > 0) {
       r.payerNumber = normalizePhone(r.payerNumber);

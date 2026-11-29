@@ -99,7 +99,7 @@ export type {
 } from "./types.js";
 
 // ── Errors ──────────────────────────────────────────────────────────────
-export { MpesaError, MpesaDecodeError } from "./errors.js";
+export { MpesaError, MpesaDecodeError, scrubPiiFromMessage } from "./errors.js";
 export type { ErrorLogger } from "./errors.js";
 
 // ── Callbacks (STK Push ingestion) ──────────────────────────────────────

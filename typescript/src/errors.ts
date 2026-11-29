@@ -112,13 +112,43 @@ function coerceEnvelopeField(value: unknown): string {
   return typeof value === "number" ? String(value) : "";
 }
 
+/**
+ * Gateway `errorMessage` text sometimes echoes caller PII — a payer MSISDN
+ * (`2547…` / `2541…` / `07…` / `01…`) or an M-Pesa receipt token. An
+ * exception object is logged by every logger on the call path, so those
+ * identifiers must never reach `MpesaError.message` (or the `errorMessage`
+ * property callers log).
+ *
+ * ONLY `errorMessage` is scrubbed: the HTTP status, gateway error code and
+ * requestId are trace handles and stay byte-for-byte untouched; the raw
+ * upstream body remains available only through the opt-in `ErrorLogger`.
+ *
+ * The leading `(^|[^0-9])` group is a DIGIT boundary, not a word boundary:
+ * embedded numbers (`ref254712345678end`) are still PII and must be masked,
+ * but a 10-digit slice must not be cut out of a longer digit run such as a
+ * 14-digit `YYYYMMDDHHMMSS` timestamp. The boundary character is preserved
+ * in the replacement (Go `pii.go` `${1}[REDACTED]` parity).
+ */
+const MSISDN_IN_TEXT_RE = /(^|[^0-9])(0[17]\d{8}|254[17]\d{8}|\+254[17]\d{8})/g;
+/** Uppercase alnum receipt shape (e.g. `NLJ7RT61SV`): ≥2 letters, a digit, 7-20 chars. */
+const RECEIPT_IN_TEXT_RE = /\b(?=[A-Z0-9]{7,20}\b)[A-Z]{2,6}\d[A-Z0-9]{3,14}\b/g;
+
+export function scrubPiiFromMessage(value: string): string {
+  return value
+    .replace(MSISDN_IN_TEXT_RE, (_match, boundary: string) => `${boundary}[REDACTED]`)
+    .replace(RECEIPT_IN_TEXT_RE, "[REDACTED]");
+}
+
 /** Render the shared single-line form (go/py parity): `mpesa: HTTP n <msg> [<code>] requestId=<id>`. */
 function renderMessage(
   statusCode: number, requestId: string | null,
   errorCode: string | null, errorMessage: string | null,
 ): string {
   const parts = [`HTTP ${statusCode}`];
-  if (errorMessage) parts.push(errorMessage);
+  // Scrub at the interpolation boundary; status/code/requestId are wire
+  // diagnostics and are deliberately NOT passed through the scrubber.
+  const safeMessage = errorMessage === null ? null : scrubPiiFromMessage(errorMessage);
+  if (safeMessage) parts.push(safeMessage);
   if (errorCode) parts.push(`[${errorCode}]`);
   if (requestId) parts.push(`requestId=${requestId}`);
   return `mpesa: ${parts.join(" ")}`;
@@ -228,7 +258,9 @@ export class MpesaError extends Error {
     this.statusCode = statusCode;
     this.requestId = requestId;
     this.errorCode = errorCode;
-    this.errorMessage = errorMessage;
+    // Hand-raised callers pass literals, but the same PII rule applies: a
+    // customer MSISDN or receipt must not survive in a loggable field.
+    this.errorMessage = errorMessage === null ? null : scrubPiiFromMessage(errorMessage);
     this.name = "MpesaError";
     Object.setPrototypeOf(this, MpesaError.prototype);
   }

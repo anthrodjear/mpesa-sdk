@@ -32,7 +32,7 @@ import {
   coerceWireString,
 } from "./coercion.js";
 import { ResultClass, classifyResultCode } from "./classification.js";
-import { MpesaDecodeError, decodeJsonObject } from "./errors.js";
+import { MpesaDecodeError, decodeJsonObject, scrubPiiFromMessage } from "./errors.js";
 import { bodyTooLargeError } from "./_bounded-read.js";
 
 // ─── Section 1b: opt-in security event sink ──────────────────────────────────
@@ -707,7 +707,39 @@ export class MetadataMap {
   get size(): number {
     return this.index.size;
   }
+
+  // ── PII-safe rendering ──────────────────────────────────────────────────
+  // Values may be MSISDNs, receipts or account references (see the `set()`
+  // warning above). A raw walk (`console.log(map)` / `JSON.stringify(map)`)
+  // would print all of them, so every renderer is a KEY-ONLY whitelist.
+  // Typed `get()`/`entries()` remain the deliberate route to values.
+
+  /** Log-safe, value-free object: names, item count, duplicate count. */
+  toJSON(): { keys: string[]; count: number; duplicates: number } {
+    return {
+      keys: [...this.index.keys()],
+      count: this.index.size,
+      duplicates: this.duplicates,
+    };
+  }
+
+  /** Alias for {@link MetadataMap.toJSON}. */
+  logSafe(): ReturnType<MetadataMap["toJSON"]> {
+    return this.toJSON();
+  }
+
+  /** Value-free single-line rendering. */
+  toString(): string {
+    return `MetadataMap(count=${this.index.size}, duplicates=${this.duplicates})`;
+  }
 }
+
+// `util.inspect` does not consult toJSON/toString — route it through the
+// value-free form so `console.log(map)` cannot leak a metadata value.
+Object.defineProperty(MetadataMap.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+  value(this: MetadataMap): string { return this.toString(); },
+  enumerable: false, configurable: true, writable: false,
+});
 
 // ─── Section 5: Async result types ───────────────────────────────────────────
 
@@ -971,11 +1003,20 @@ export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
   ) {
     throw new TypeError("mpesa: invalid async result envelope");
   }
+  // Callback scalars are caller-supplied text from an UNSIGNED body. Route
+  // them through the shared 4096-char cap (Go `FlexString` / Python
+  // `coerce_str` parity) so a multi-megabyte ResultDesc cannot reach a log
+  // line or a settlement decision. Wire shape is unchanged: ResultCode and
+  // ResultDesc are still strings, and the optional IDs still require strings.
   return {
-    ResultCode: String(rawCode),
-    ResultDesc: String(rawDesc),
-    ...(typeof inner.MerchantRequestID === "string" && { MerchantRequestID: inner.MerchantRequestID }),
-    ...(typeof inner.CheckoutRequestID === "string" && { CheckoutRequestID: inner.CheckoutRequestID }),
+    ResultCode: coerceWireString(rawCode) ?? "",
+    ResultDesc: coerceWireString(rawDesc) ?? "",
+    ...(typeof inner.MerchantRequestID === "string" && {
+      MerchantRequestID: coerceWireString(inner.MerchantRequestID)!,
+    }),
+    ...(typeof inner.CheckoutRequestID === "string" && {
+      CheckoutRequestID: coerceWireString(inner.CheckoutRequestID)!,
+    }),
   };
 }
 
@@ -1314,7 +1355,60 @@ export class ParsedAsyncResult {
     const actual = this.amount();
     return actual !== null && actual === expected;
   }
+
+  // ── PII-safe rendering (whitelist, never a blacklist) ──────────────────
+  //
+  // `ResultParameters` may carry a receipt (`TransactionReceipt`) and MSISDN;
+  // `ReferenceData` values are echoed caller data. Both live behind the
+  // typed accessors above and are deliberately absent from every rendering,
+  // so `console.log(result)` / `JSON.stringify(result)` cannot leak them.
+  // `TransactionID` is omitted as well: on result callbacks it is often the
+  // receipt itself.
+
+  /**
+   * Log-safe, PII-free object for structured logging. An UNSIGNED result can
+   * echo payer data in free text (or in an ID field), so every whitelisted
+   * string goes through {@link scrubPiiFromMessage} — the field whitelist
+   * alone cannot stop value-level leakage. Ordinary conversation IDs survive
+   * unchanged, keeping them usable as join keys.
+   */
+  toJSON(): {
+    ResultType: number; ResultCode: string; ResultDesc: string;
+    OriginatorConversationID: string; ConversationID: string;
+    MerchantRequestID: string | undefined; CheckoutRequestID: string | undefined;
+    duplicateKeys: number;
+  } {
+    return {
+      ResultType: this.ResultType,
+      ResultCode: scrubPiiFromMessage(this.ResultCode),
+      ResultDesc: scrubPiiFromMessage(this.ResultDesc),
+      OriginatorConversationID: scrubPiiFromMessage(this.OriginatorConversationID),
+      ConversationID: scrubPiiFromMessage(this.ConversationID),
+      MerchantRequestID: this.MerchantRequestID === undefined
+        ? undefined : scrubPiiFromMessage(this.MerchantRequestID),
+      CheckoutRequestID: this.CheckoutRequestID === undefined
+        ? undefined : scrubPiiFromMessage(this.CheckoutRequestID),
+      duplicateKeys: this.duplicateKeys(),
+    };
+  }
+
+  /** Alias for {@link ParsedAsyncResult.toJSON}. */
+  logSafe(): ReturnType<ParsedAsyncResult["toJSON"]> {
+    return this.toJSON();
+  }
+
+  /** PII-free single-line rendering. */
+  toString(): string {
+    return `ParsedAsyncResult(code=${scrubPiiFromMessage(this.ResultCode)}, duplicates=${this.duplicateKeys()})`;
+  }
 }
+
+// `util.inspect` does not consult toJSON/toString — route it through the
+// whitelisted form so a raw console.log cannot reach `_parameters` PII.
+Object.defineProperty(ParsedAsyncResult.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+  value(this: ParsedAsyncResult): string { return this.toString(); },
+  enumerable: false, configurable: true, writable: false,
+});
 
 /**
  * Parse a RAW async-result callback body (string or UTF-8 bytes) into the

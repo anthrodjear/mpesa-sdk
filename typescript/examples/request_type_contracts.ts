@@ -19,7 +19,7 @@ const base = {
 } as const;
 
 // OK: receipt-based lookup.
-const byReceipt: TransactionStatusRequest = { ...base, transactionID: "NLJ7RT61SV" };
+const byReceipt: TransactionStatusRequest = { ...base, transactionID: "DEMO-RECEIPT" };
 
 // OK: conversation-based lookup.
 const byConversation: TransactionStatusRequest = {
@@ -30,7 +30,7 @@ const byConversation: TransactionStatusRequest = {
 // @ts-expect-error both identifiers present is a TYPE error (XOR contract)
 const bothPresent: TransactionStatusRequest = {
   ...base,
-  transactionID: "NLJ7RT61SV",
+  transactionID: "DEMO-RECEIPT",
   originalConversationID: "AG_20240706_20106e9209f64bebd05b",
 };
 
@@ -43,7 +43,7 @@ const withExplicitUndefineds: TransactionStatusRequest = {
   commandID: undefined,
   identifierType: undefined,
   occasion: undefined,
-  transactionID: "NLJ7RT61SV",
+  transactionID: "DEMO-RECEIPT",
 };
 
 // ...and remarks is REQUIRED on TransactionStatusRequest.
@@ -54,7 +54,7 @@ const missingRemarks: TransactionStatusRequest = {
   partyA: "600992",
   resultURL: "https://example.com/result",
   queueTimeOutURL: "https://example.com/timeout",
-  transactionID: "NLJ7RT61SV",
+  transactionID: "DEMO-RECEIPT",
 };
 
 void byReceipt;

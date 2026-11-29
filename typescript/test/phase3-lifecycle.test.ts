@@ -390,12 +390,188 @@ describe("quota refund (daily trackDaily)", () => {
     await expect(pending).rejects.toBeInstanceOf(NotDispatchedError);
     vi.unstubAllGlobals();
   });
+
+  it("PRE-ABORTED caller signal → reservation refunded; a second call still fits the daily limit", async () => {
+    // Verified quota leak: the endpoint reserves the daily quota BEFORE
+    // `_post`, whose pre-aborted fast path used to throw without invoking
+    // `onTransportError`. Nothing was dispatched, so nothing may be charged.
+    vi.stubGlobal("fetch", fetchMock);
+    healthyTransport();
+    const client = new MpesaClient({ config: makeConfig(), now: () => 1_000_000 });
+    const controller = new AbortController();
+    controller.abort(new Error("caller cancelled before dispatch"));
+
+    await expect(
+      client.stkPush({ ...stkReq(300_000), signal: controller.signal }),
+    ).rejects.toBeInstanceOf(NotDispatchedError);
+    expect(fetchMock).not.toHaveBeenCalled(); // no OAuth, no business fetch
+
+    // Refund proven by the SECOND call: 300_000 + 300_000 would exceed the
+    // 500_000 maxPerDay if the first reservation had stuck.
+    await expect(client.stkPush(stkReq(300_000))).resolves.toMatchObject({ ResponseCode: "0" });
+    vi.unstubAllGlobals();
+  });
+
+  it("CLOSED client (pre-dispatch) → reservation refunded; a second call still fits the daily limit", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    healthyTransport();
+    const shared = new MpesaClient({ config: makeConfig(), now: () => 1_000_000 });
+    // Prime the shared token manager so close() on the second client does not
+    // clear it (only privately-owned managers are cleared) — the second call
+    // must still be able to dispatch.
+    await shared.token();
+
+    const client = new MpesaClient({ config: makeConfig(), now: () => 1_000_000 });
+    client.close(); // closed before any dispatch
+    const callsBefore = fetchMock.mock.calls.length;
+    await expect(client.stkPush(stkReq(300_000))).rejects.toBeInstanceOf(NotDispatchedError);
+    expect(fetchMock.mock.calls.length).toBe(callsBefore); // no dispatch
+
+    await expect(shared.stkPush(stkReq(300_000))).resolves.toMatchObject({ ResponseCode: "0" });
+    vi.unstubAllGlobals();
+  });
+
+  it("caller abort WHILE TOKEN PENDING (still pre-dispatch) → reservation refunded", async () => {
+    // The re-check inside attempt() runs after the token await but BEFORE
+    // this._fetch — nothing left the process, so the reservation is refunded.
+    vi.stubGlobal("fetch", fetchMock);
+    let abortCaller: (() => void) | undefined;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (new URL(url).pathname === "/oauth/v1/generate") {
+        abortCaller?.(); // caller aborts during the token round-trip
+        return jsonResponse(VALID_TOKEN_RESPONSE);
+      }
+      throw new Error("business leg must not be reached");
+    });
+    const client = new MpesaClient({ config: makeConfig(), now: () => 1_000_000 });
+    const controller = new AbortController();
+    abortCaller = () => controller.abort(new Error("caller cancelled during OAuth"));
+
+    await expect(
+      client.stkPush({ ...stkReq(300_000), signal: controller.signal }),
+    ).rejects.toBeInstanceOf(NotDispatchedError);
+    expect(fetchMock.mock.calls.length).toBe(1); // OAuth only — no business fetch
+
+    healthyTransport();
+    await expect(client.stkPush(stkReq(300_000))).resolves.toMatchObject({ ResponseCode: "0" });
+    vi.unstubAllGlobals();
+  });
+
+  it("cold-start OAuth INJECTED-FETCH failure → NOT refunded (both OAuth refund sites skip it)", async () => {
+    // `_shouldRefundOnTransport` must gate the cold-start OAuth leg exactly
+    // as it gates the business leg: an injected fetch that rejects before
+    // dispatch leaves the reservation charged.
+    fetchMock.mockImplementation(async (url: string) => {
+      if (new URL(url).pathname === "/oauth/v1/generate") {
+        throw new TypeError("injected oauth boom");
+      }
+      throw new Error("business leg must not be reached");
+    });
+    const client = new MpesaClient({
+      config: makeConfig(),
+      fetch: fetchMock as unknown as typeof globalThis.fetch,
+      now: () => 1_000_000,
+    });
+    await expect(client.stkPush(stkReq(300_000))).rejects.toThrow(/injected oauth boom/);
+
+    fetchMock.mockImplementation(async (url: string) => {
+      if (new URL(url).pathname === "/oauth/v1/generate") return jsonResponse(VALID_TOKEN_RESPONSE);
+      return jsonResponse(STK_ACK);
+    });
+    await expect(client.stkPush(stkReq(300_000))).rejects.toThrow(/daily limit reached/);
+  });
+
+  it("401-refresh OAuth INJECTED-FETCH failure → NOT refunded", async () => {
+    let oauthCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/oauth/v1/generate") {
+        oauthCalls++;
+        if (oauthCalls === 1) return jsonResponse(VALID_TOKEN_RESPONSE);
+        throw new TypeError("injected refresh boom");
+      }
+      return jsonResponse({ errorCode: "401.003.01", errorMessage: "expired" }, 401);
+    });
+    const client = new MpesaClient({
+      config: makeConfig(),
+      fetch: fetchMock as unknown as typeof globalThis.fetch,
+      now: () => 1_000_000,
+    });
+    await expect(client.stkPush(stkReq(300_000))).rejects.toThrow(/injected refresh boom/);
+    expect(oauthCalls).toBe(2);
+
+    fetchMock.mockImplementation(async (url: string) => {
+      if (new URL(url).pathname === "/oauth/v1/generate") return jsonResponse(VALID_TOKEN_RESPONSE);
+      return jsonResponse(STK_ACK);
+    });
+    await expect(client.stkPush(stkReq(300_000))).rejects.toThrow(/daily limit reached/);
+  });
+
+  it("401 retry: caller abort DURING forced refresh → NO refund (first attempt dispatched)", async () => {
+    // The first business attempt reached the gateway (401.003.01). An abort
+    // that lands while the forced refresh runs hits the retry's PRE-FETCH
+    // guard, but this is post-dispatch: refunding would defeat the daily cap.
+    vi.stubGlobal("fetch", fetchMock);
+    const controller = new AbortController();
+    let oauthCalls = 0;
+    let businessCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/oauth/v1/generate") {
+        oauthCalls++;
+        if (oauthCalls === 1) return jsonResponse(VALID_TOKEN_RESPONSE);
+        controller.abort(new Error("caller cancelled during refresh"));
+        return jsonResponse(VALID_TOKEN_RESPONSE);
+      }
+      businessCalls++;
+      return jsonResponse({ errorCode: "401.003.01", errorMessage: "expired" }, 401);
+    });
+    const client = new MpesaClient({ config: makeConfig(), now: () => 1_000_000 });
+    await expect(
+      client.stkPush({ ...stkReq(300_000), signal: controller.signal }),
+    ).rejects.toBeInstanceOf(NotDispatchedError);
+    expect(oauthCalls).toBe(2);
+    expect(businessCalls).toBe(1); // retry never dispatched
+
+    // Refund would let another 300_000 through the 500_000 daily ceiling.
+    healthyTransport();
+    await expect(client.stkPush(stkReq(300_000))).rejects.toThrow(/daily limit reached/);
+    vi.unstubAllGlobals();
+  });
+
+  it("401 retry: close() DURING forced refresh → NO refund (first attempt dispatched)", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    let oauthCalls = 0;
+    let businessCalls = 0;
+    let client!: MpesaClient;
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/oauth/v1/generate") {
+        oauthCalls++;
+        if (oauthCalls === 1) return jsonResponse(VALID_TOKEN_RESPONSE);
+        client.close(); // marks closed while the forced refresh is pending
+        return jsonResponse(VALID_TOKEN_RESPONSE);
+      }
+      businessCalls++;
+      return jsonResponse({ errorCode: "401.003.01", errorMessage: "expired" }, 401);
+    });
+    client = new MpesaClient({ config: makeConfig(), now: () => 1_000_000 });
+    await expect(client.stkPush(stkReq(300_000))).rejects.toBeInstanceOf(NotDispatchedError);
+    expect(oauthCalls).toBe(2);
+    expect(businessCalls).toBe(1);
+
+    // A closed client cannot issue a second call, so assert the ledger itself:
+    // the first (dispatched) attempt's 300_000 reservation must still stand.
+    const used = (client as unknown as { _dailyUsed: Map<string, number> })._dailyUsed.get("stk");
+    expect(used).toBe(300_000);
+    vi.unstubAllGlobals();
+  });
 });
 
 // ─── signal + combined timeout ───────────────────────────────────────────────
 
 describe("signal?: AbortSignal + combined timeout", () => {
-  it("pre-aborted caller signal → fail fast NotDispatchedError, no fetch, no refund", async () => {
+  it("pre-aborted caller signal → fail fast NotDispatchedError, no fetch (reservation refunded — see quota describe)", async () => {
     vi.stubGlobal("fetch", fetchMock);
     healthyTransport();
     const client = new MpesaClient({ config: makeConfig(), now: () => 1_000_000 });

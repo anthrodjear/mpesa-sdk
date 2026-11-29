@@ -23,15 +23,16 @@ import {
 import { requiredEnv } from "./_env.js";
 import { reportAndExit } from "./_report_error.js";
 
-// Illustrative captures. In a real handler, cap the POST body at >= 1 MiB
-// BEFORE parsing; both parsers enforce their own 1 MiB cap as well.
+// SYNTHETIC illustrative captures — receipts and MSISDNs below are masked,
+// never real customer identifiers. In a real handler, cap the POST body at
+// >= 1 MiB BEFORE parsing; both parsers enforce their own 1 MiB cap as well.
 const STK_CALLBACK = `{"Body":{"stkCallback":{
   "MerchantRequestID":"29115-34620561-1",
   "CheckoutRequestID":"ws_CO_191220191020363925",
   "ResultCode":0,"ResultDesc":"success",
   "CallbackMetadata":{"Item":[
     {"Name":"Amount","Value":100},
-    {"Name":"MpesaReceiptNumber","Value":"NLJ7RT61SV"}
+    {"Name":"MpesaReceiptNumber","Value":"DEMO-RECEIPT"}
   ]}
 }}}`;
 
@@ -39,9 +40,9 @@ const ASYNC_RESULT = `{"Result":{
   "ResultType":0,"ResultCode":0,"ResultDesc":"success",
   "OriginatorConversationID":"a1b2c3d4e5f6a7b8",
   "ConversationID":"AG_20200101_00001abc",
-  "TransactionID":"NLJ7RT61SV",
+  "TransactionID":"DEMO-RECEIPT",
   "ResultParameters":{"ResultParameter":[
-    {"Key":"TransactionReceipt","Value":"NLJ7RT61SV"}
+    {"Key":"TransactionReceipt","Value":"DEMO-RECEIPT"}
   ]}
 }}`;
 
@@ -52,9 +53,9 @@ const STATUS_RESULT = `{"Result":{
   "ResultType":0,"ResultCode":0,"ResultDesc":"success",
   "OriginatorConversationID":"a1b2c3d4e5f6a7b8",
   "ConversationID":"AG_20200101_00002def",
-  "TransactionID":"NLJ7RT61SV",
+  "TransactionID":"DEMO-RECEIPT",
   "ResultParameters":{"ResultParameter":[
-    {"Key":"TransactionReceipt","Value":"NLJ7RT61SV"},
+    {"Key":"TransactionReceipt","Value":"DEMO-RECEIPT"},
     {"Key":"TransactionAmount","Value":100}
   ]}
 }}`;

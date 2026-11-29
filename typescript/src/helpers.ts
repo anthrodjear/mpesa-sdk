@@ -352,6 +352,12 @@ export function newOriginatorID(): string {
  *   `billRefNumber` is deliberately ABSENT: it is the join key a caller
  *   reconciles on, not a secret, and masking it would break log-based
  *   debugging.
+ * - MSISDN / phone fields (`PartyA`, `PartyB`, `PhoneNumber`, `Msisdn` and
+ *   their common aliases) are caller-supplied PII. A raw `2547…` number in
+ *   a log line is a customer identifier, so every spelling renders as
+ *   `"[REDACTED]"` regardless of the value type. Matching is
+ *   case-insensitive, so the PascalCase wire keys and the camelCase request
+ *   keys share one rule.
  * - The five URL fields can carry an unguessable callback capability token
  *   ANYWHERE in the value — SECURITY.md recommends the token in the URL
  *   PATH, not only the query string (see callback-token.ts: a token "leaks
@@ -369,6 +375,18 @@ const REDACTED_FIELDS: ReadonlySet<string> = new Set([
   "taxPayerPIN",
   "payerName",
   "payerNumber",
+  // MSISDN / phone PII — wire spellings first, then caller aliases.
+  "partyA",
+  "partyB",
+  "phoneNumber",
+  "msisdn",
+  "phone",
+  "phoneNo",
+  "mobileNumber",
+  "subscriberNumber",
+  "customerNumber",
+  "recipientNumber",
+  "senderNumber",
 ]);
 
 const URL_FIELDS: ReadonlySet<string> = new Set([
