@@ -10,10 +10,10 @@
 import {
   Config,
   MpesaClient,
-  MpesaError,
   TransactionType,
 } from "@mpesa-sdk/core";
 import { requiredEnv } from "./_env.js";
+import { reportAndExit } from "./_report_error.js";
 
 async function main(): Promise<void> {
   // 1. Build config from environment variables. requiredEnv() names the
@@ -56,17 +56,7 @@ async function main(): Promise<void> {
       );
     }
   } catch (err) {
-    // SECURITY.md: gateway error text is untrusted input at the log boundary.
-    // Log only structured, sanitized fields — never the raw message.
-    if (err instanceof MpesaError) {
-      console.error(
-        `\n✗ Daraja error: ${err.name} (HTTP ${err.statusCode}, code ${err.errorCode ?? "n/a"})`,
-      );
-      if (err.requestId) console.error(`  requestId:    ${err.requestId}`);
-    } else {
-      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.name : "unknown error"}`);
-    }
-    process.exit(1);
+    reportAndExit(err);
   }
 }
 

@@ -11,10 +11,11 @@
  */
 import { readFileSync } from "node:fs";
 import {
-  Config, MpesaClient, MpesaError, QRTrxCode,
+  Config, MpesaClient, QRTrxCode,
   type ConversationResponse, securityCredential,
 } from "@mpesa-sdk/core";
 import { requiredEnv } from "./_env.js";
+import { reportAndExit } from "./_report_error.js";
 
 function report(name: string, ack: ConversationResponse): void {
   // ACK = QUEUED, not settled; the verdict arrives at ResultURL.
@@ -68,16 +69,7 @@ async function main(): Promise<void> {
     console.log(`QR request=${qr.RequestID} response=${qr.ResponseCode} payload_len=${qr.QRCode.length}`);
     console.log("\n✓ Status/Reversal/Balance are async — settle only from the Result envelope.");
   } catch (err) {
-    // SECURITY.md: gateway error text is untrusted input at the log boundary.
-    // Log only structured, sanitized fields — never the raw message.
-    if (err instanceof MpesaError) {
-      console.error(
-        `\n✗ Daraja error: ${err.name} (HTTP ${err.statusCode}, code ${err.errorCode ?? "n/a"})`,
-      );
-    } else {
-      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.name : "unknown error"}`);
-    }
-    process.exit(1);
+    reportAndExit(err);
   }
 }
 

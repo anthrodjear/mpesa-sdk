@@ -14,11 +14,11 @@ import {
   CommandID,
   Config,
   MpesaClient,
-  MpesaError,
   logSafeRequest,
   securityCredential,
 } from "@mpesa-sdk/core";
 import { requiredEnv } from "./_env.js";
+import { reportAndExit } from "./_report_error.js";
 
 async function main(): Promise<void> {
   const cfg = new Config({
@@ -83,16 +83,7 @@ async function main(): Promise<void> {
     // with ResultCode "0" bound to your OriginatorConversationID record —
     // callbacks are UNSIGNED, so gate the endpoint.
   } catch (err) {
-    // SECURITY.md: gateway error text is untrusted input at the log boundary.
-    // Log only structured, sanitized fields — never the raw message.
-    if (err instanceof MpesaError) {
-      console.error(
-        `\n✗ Daraja error: ${err.name} (HTTP ${err.statusCode}, code ${err.errorCode ?? "n/a"})`,
-      );
-    } else {
-      console.error(`\n✗ Unexpected error: ${err instanceof Error ? err.name : "unknown error"}`);
-    }
-    process.exit(1);
+    reportAndExit(err);
   }
 }
 
