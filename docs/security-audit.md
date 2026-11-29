@@ -11,7 +11,7 @@
 > subsequent source review, but it is not a fresh capability run. Do not
 > read the counts here as a statement about the 0.8.1 capability footprint.
 
-**Version:** v0.5.1 (historical — superseded by 0.8.0)  
+**Version:** v0.5.1 (historical — superseded by 0.8.1)  
 **Date:** 2026-10-22  
 **Module:** `github.com/anthrodjear/mpesa-sdk/go`  
 **Analysis Tool:** [Google Capslock](https://github.com/google/capslock) v0.3.4

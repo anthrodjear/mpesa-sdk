@@ -172,7 +172,7 @@ const MAX_WIRE_STR_LEN = 4096;
  * coerceAmount("0");       // null (not positive)
  * coerceAmount("-500000"); // null (never negative money)
  * coerceAmount(1.123456);  // null (fractional KES refused)
- * coerceAmount(1e21);      // null (exponent form refused)
+ * coerceAmount(1e21);      // null (above the 10^12 cap)
  * coerceAmount(true);      // null
  * coerceAmount(9e999);     // null (non-finite)
  * ```
