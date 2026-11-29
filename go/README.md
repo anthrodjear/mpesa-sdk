@@ -160,6 +160,15 @@ exactly once after a forced refresh on `401.003.01`. Opt out with
   redacted under `%v`/`%+v`/`%#v` via `GoString`/`Format`; `Close()` zeroes the
   cached bearer.
 
+`Config.HTTPClient` should expose an inspectable `*http.Transport` — configure
+`Proxy`, `DialContext`, etc. on it directly: `NewClient` deep-clones it and
+refuses any transport that disables TLS verification, and by default refuses an
+opaque custom `RoundTripper`. `Config.AllowOpaqueHTTPTransport` is an
+off-by-default power-user opt-in for genuinely opaque wrappers or test doubles:
+it relaxes only that inspection check, so the caller then owns TLS verification
+and it does **not** relax insecure TLS, the base-URL allowlist or
+`TLSPinningEnabled`. See [SECURITY.md](../SECURITY.md).
+
 ## Testing
 
 Transport and clock are injectable (`Config.HTTPClient`, `Config.Now`), and

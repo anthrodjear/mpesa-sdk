@@ -1,5 +1,6 @@
 # Unreleased
 
+- **Go injected transports gain a narrow opt-in.** `NewClient` still fails closed by default when an injected `http.RoundTripper` cannot be inspected for TLS verification; the new `Config.AllowOpaqueHTTPTransport` (default `false`) lets callers of genuinely opaque wrappers accept that risk explicitly. It does **not** relax the refusal of insecure TLS on an inspectable transport or an insecure process-wide `http.DefaultTransport`, the trusted base-URL allowlist, or `TLSPinningEnabled`'s refusal of custom/wrapped `RoundTripper`s. Injected `*http.Transport`s (including `TLSClientConfig`) are cloned so post-construction mutation cannot weaken TLS. Documented in `SECURITY.md`.
 - **Release workflow.** `publish-pypi.yml` now skips the upload when the version already exists on PyPI, so a rerun of a successful publish stays green instead of failing on an immutable filename. Documented in `CONTRIBUTING.md`.
 
 ---
