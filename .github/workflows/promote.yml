@@ -18,13 +18,16 @@ on:
   # precisely the misleading banner the sync exists to clear. The gate was
   # "hope a later run happens to come along".
   #
-  # A schedule makes convergence unconditional instead of incidental. Hourly,
-  # at minute 17 rather than :00, because every repository in every other
-  # repository's fleet uses :00 and the shared scheduler is badly contended at
-  # the top of the hour.
+  # A schedule makes drift REPORTING unconditional instead of incidental:
+  # hourly, at minute 17 rather than :00, because the shared scheduler is
+  # contended at the top of the hour. This timer is deliberately report-only -
+  # it reads both refs and reports any drift, but it never moves a ref. A ref
+  # write requires a human-reviewed, CI-green `workflow_run` (or a maintainer
+  # acting directly); a bare timer must not perform one.
   #
-  # The job guard below is written so this event reaches the sync without
-  # needing a `workflow_run.conclusion` that does not exist for a `schedule`.
+  # The job guard below is written so this event reaches the report path
+  # without needing a `workflow_run.conclusion` that does not exist for a
+  # `schedule`.
   schedule:
     - cron: '17 * * * *'
 
@@ -32,25 +35,66 @@ concurrency:
   group: promote-develop-main
   cancel-in-progress: false
 
+# Least privilege for the automatic GITHUB_TOKEN. Every privileged call in this
+# workflow is made with a short-lived GitHub App installation token minted by
+# `mint-token` below, not with GITHUB_TOKEN, so no job here needs write scope on
+# the automatic token. Anything not listed is implicitly `none`.
 permissions:
-  pull-requests: write
-  contents: write
+  contents: read
+  pull-requests: read
 
 jobs:
+  # A short-lived GitHub App installation token replaces the old long-lived
+  # PROMOTE_PAT. It is minted in ITS OWN job for one reason: the promote job
+  # below must contain no `uses:` steps at all, so a future third-party action
+  # can never inherit the credential. The only `uses:` in this workflow is this
+  # pinned first-party action, which holds the App credentials and nothing
+  # else; the token it returns is consumed on exactly one `run:` step in
+  # `promote`.
+  #
+  # The token is scoped to this repository and to the two permissions
+  # promotion needs. On `schedule` it is minted READ-ONLY: the timer is
+  # report-only and has no business holding a write credential.
+  mint-token:
+    # Same three-clause fork guard as the promote job. A fork-triggered run
+    # must not even mint a maintainer-grade token.
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'develop' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    outputs:
+      token: ${{ steps.app-token.outputs.token }}
+    steps:
+      - id: app-token
+        # v3.4.0, pinned to the immutable commit behind the release tag.
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          # The App identity is public config (a variable); only the private
+          # key is a secret. No PAT, no user credentials, nothing long-lived.
+          client-id: ${{ vars.PROMOTE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PROMOTE_APP_PRIVATE_KEY }}
+          # Least privilege for the minted token, and read-only on the timer
+          # path - a scheduled run only reads refs to report drift.
+          permission-contents: ${{ github.event_name == 'schedule' && 'read' || 'write' }}
+          permission-pull-requests: ${{ github.event_name == 'schedule' && 'read' || 'write' }}
+
   promote:
+    needs: mint-token
     # SECURITY: `head_repository.full_name == github.repository` is what makes
     # this job safe on a public repo. `on.workflow_run.branches` filters on
     # branch NAME only, and an attacker can name a branch in their own fork
     # `develop` and open `attacker/mpesa-sdk:develop` -> `main`. Their PR runs
     # their own tests (which they also control), goes green, fires this
     # workflow, and without the repository check below the job would merge it
-    # with the maintainer's own PROMOTE_PAT. All three workflow_run clauses are
+    # with a maintainer-grade write token. All three workflow_run clauses are
     # required; keep them together.
     #
     # The `schedule` disjunct is additive and does not weaken any of them: it
     # cannot supply a conclusion, a head branch or a head repository, and the
-    # scheduled path below never opens or merges a pull request at all. It only
-    # runs the develop auto-sync. The fork guard still holds in full for every
+    # scheduled path below never opens or merges a pull request and never moves
+    # a ref - it is report-only. The fork guard still holds in full for every
     # `workflow_run` event.
     if: >-
       github.event_name == 'schedule' ||
@@ -71,38 +115,28 @@ jobs:
     # spare. If this is ever lowered below ~16, the ::error:: on verification
     # timeout stops being reachable and the job dies silently-cancelled instead.
     timeout-minutes: 20
-    # Prefer a fine-grained PAT: events created with GITHUB_TOKEN do NOT trigger
-    # new workflow runs, so a PR opened with GITHUB_TOKEN never receives the
-    # required `required` check and auto-merge stalls forever. PAT-created
-    # events DO trigger workflows. Fallback keeps the job visible (but
-    # non-promoting) if the secret is missing.
+    # SECURITY: the credential below is a short-lived GitHub App installation
+    # token, minted in `mint-token` and used on exactly ONE step in this job.
+    # Job-level `env:` is injected into EVERY step, so the token is declared on
+    # the single `gh` step, never here. This job permits NO `uses:` steps at
+    # all: a future third-party action would otherwise inherit the credential.
+    # Anything left at job level below is not a secret.
     #
-    # SECURITY: GH_TOKEN is deliberately NOT set here. Job-level `env:` is
-    # injected into the environment of EVERY step in the job, so a `uses:` step
-    # added later would silently receive the PAT. The credential is declared on
-    # the single step that shells out to `gh`, so it exists for exactly one
-    # step. This job therefore permits NO `uses:` steps at all - if one is ever
-    # needed, the credential must be hoisted deliberately and reviewed, not
-    # inherited. The values left at job level (GH_REPO, EVENT_NAME,
-    # PROMOTE_PAT_PRESENT) are not secrets.
+    # There is deliberately NO long-lived PAT fallback. GitHub App tokens,
+    # unlike GITHUB_TOKEN, create events that DO trigger workflow runs, so an
+    # App-created promotion PR receives its `required` check from
+    # required-checks.yml and auto-merge does not stall. If a break-glass PAT
+    # is ever added, it MUST live in a GitHub Environment with required
+    # reviewers and be referenced only through that environment's scoped
+    # secrets - never as a repo-secret fallback in an expression.
     env:
       GH_REPO: ${{ github.repository }}
       EVENT_NAME: ${{ github.event_name }}
-      PROMOTE_PAT_PRESENT: ${{ secrets.PROMOTE_PAT != '' }}
     steps:
-      - name: Guard - PROMOTE_PAT presence
-        run: |
-          if [ "$PROMOTE_PAT_PRESENT" != "true" ]; then
-            echo "::warning::PROMOTE_PAT is not set. Falling back to GITHUB_TOKEN, which CANNOT promote."
-            echo "::warning::Events created by GITHUB_TOKEN do not trigger workflow runs, so the develop->main PR will never get the required \`required\` check and auto-merge will stall indefinitely."
-            echo "::warning::Create a fine-grained PAT (contents:write + pull-requests:write, scoped to this repository only) and store it as the repo secret PROMOTE_PAT."
-          else
-            echo "PROMOTE_PAT present - promotion events will trigger CI checks."
-          fi
       - name: Promote and/or sync
         # GH_TOKEN is scoped to THIS step alone (see the job comment: no
-        # `uses:` steps are permitted here, or the PAT would become job-scoped
-        # again).
+        # `uses:` steps are permitted here, or the credential would become
+        # job-scoped again).
         #
         # The event values are passed as environment variables, never
         # interpolated into the script text. `${{ }}` is substituted textually
@@ -110,7 +144,7 @@ jobs:
         # a command-injection pattern. Referencing "$HEAD_BRANCH" cannot
         # inject.
         env:
-          GH_TOKEN: ${{ secrets.PROMOTE_PAT || secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ needs.mint-token.outputs.token }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
@@ -205,8 +239,9 @@ jobs:
           # which fires later when the required checks go green and can easily
           # exceed any sane wait. On timeout the sync silently never happened.
           # The verification wait added at the end of this step solves that
-          # race properly, and the `schedule:` trigger means the sync no longer
-          # depends on this workflow running at the right moment anyway.
+          # race properly. The `schedule:` trigger reports any drift hour by
+          # hour, but it is deliberately report-only: the actual ref move still
+          # needs the CI-green, human-reviewed `workflow_run` path below.
           #
           # No actions/checkout and no local git: the ref moves in a single
           # PATCH to the git refs API, which needs only contents:write.
@@ -298,9 +333,30 @@ jobs:
               exit 0
             fi
 
-            echo "Trees identical and develop is ${BEHIND} commit(s) behind main with 0 ahead - main is a descendant of develop. Fast-forwarding."
-            echo "develop ${DEVELOP_SHA} -> ${MAIN_SHA}"
+            echo "Trees identical and develop is ${BEHIND} commit(s) behind main with 0 ahead - main is a descendant of develop."
+            echo "Proposed fast-forward: develop ${DEVELOP_SHA} -> ${MAIN_SHA}"
 
+            # A timer is not a reviewer. The scheduled path is REPORT-ONLY: it
+            # has already done the reads above, and now reports exactly what a
+            # reviewed run would do, then exits without writing. The minted
+            # token is read-only on `schedule` as well (see mint-token), so a
+            # future edit that forgot this guard could not PATCH either.
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              echo "::notice::Scheduled run (report-only): develop is ${BEHIND} commit(s) behind main with identical trees. A green CI run on develop (workflow_run) would fast-forward develop ${DEVELOP_SHA} -> ${MAIN_SHA}. This timer did NOT move any ref."
+              {
+                echo "### develop auto-sync"
+                echo ""
+                echo "- Outcome: **report-only - no ref was moved**"
+                echo "- Proposed fast-forward: develop \`${DEVELOP_SHA:0:7}\` -> \`${MAIN_SHA:0:7}\`"
+                echo "- compare main...develop: \`${BEFORE}\` (ahead_by=${AHEAD}, behind_by=${BEHIND})"
+                echo "- trees verified identical: \`${MAIN_TREE}\`"
+                echo "- A timer performs no privileged write. The \`workflow_run\` path on a green CI run performs the actual fast-forward; a maintainer can also do it by hand."
+                echo ""
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+
+            echo "workflow_run path: performing the fast-forward."
             # Fail loud on purpose: under `set -euo pipefail` a rejected sync
             # must fail the job so the maintainer sees it. No `|| true`.
             # -F sends a real JSON boolean for force.
@@ -332,14 +388,14 @@ jobs:
           # that work. This is the normal promotion path.
           echo "Trees differ: develop holds work that was never promoted."
           if [ "$EVENT_NAME" = "schedule" ]; then
-            # The scheduled run exists to converge the SYNC, not to promote.
+            # The scheduled run is report-only: it neither promotes nor syncs.
             # Promotion already has a guaranteed trigger: every green CI run on
             # develop fires this workflow. Opening a promotion PR from a timer
             # would add a second, unmonitored path to arm auto-merge on a merge
             # into main, and would re-arm (and re-verify) on every hour for as
             # long as any promotion PR stayed open. So the scheduled path stops
             # here, loudly, and does nothing.
-            echo "::notice::Scheduled run: develop holds work that is not yet on main, so there is nothing to sync. Promotion is driven by the workflow_run trigger, which fires on every green CI run on develop. No pull request opened, no merge armed."
+            echo "::notice::Scheduled run (report-only): develop holds work that is not yet on main, so there is nothing to sync. Promotion is driven by the workflow_run trigger, which fires on every green CI run on develop. No pull request opened, no merge armed, no ref written."
             {
               echo "### develop auto-sync"
               echo ""
@@ -357,7 +413,7 @@ jobs:
           # --head develop` matches on NAME only and does not restrict to this
           # repository, so on a public repo it happily returns an attacker's fork
           # PR whose head branch is also called `develop` - and the merge below
-          # would run with the maintainer's own PAT. This query pins all three of
+          # would run with a maintainer-grade write token. This query pins all three of
           # owner, ref and the exact head SHA we just read and compared trees
           # against. The SHA match also closes the TOCTOU window: if the PR's head
           # moved after the tree comparison, the number is no longer selected and
@@ -387,9 +443,6 @@ jobs:
             echo "Created PR #$EXISTING"
           else
             echo "Found existing open PR #$EXISTING"
-          fi
-          if [ "$PROMOTE_PAT_PRESENT" != "true" ]; then
-            echo "::warning::PROMOTE_PAT missing - running auto-merge with GITHUB_TOKEN. This is expected to FAIL; the failure below is intentional and loud."
           fi
           AUTO_MERGE_ALREADY=$(gh pr view "$EXISTING" --json autoMergeRequest --jq '.autoMergeRequest != null')
           AUTO_MERGE_ATTEMPTS=0
@@ -433,6 +486,18 @@ jobs:
             attempt=1
             while true; do
               echo "Enabling auto-merge (merge) on PR #$EXISTING (attempt ${attempt}/${MERGE_MAX_ATTEMPTS})"
+
+              # TOCTOU guard, immediately before arming. Re-read the PR head
+              # and compare it to the develop SHA whose root tree was compared
+              # above and which the pinned PR lookup selected. If develop moved
+              # in between, the commit about to be merged was not reviewed by
+              # this run, so fail closed instead of arming auto-merge on it.
+              CURRENT_HEAD=$(gh pr view "$EXISTING" --json headRefOid --jq '.headRefOid')
+              if [ "$CURRENT_HEAD" != "$DEVELOP_SHA" ]; then
+                echo "::error::PR #$EXISTING head is $CURRENT_HEAD, not the recorded develop SHA $DEVELOP_SHA. Refusing to arm auto-merge on a commit that was not reviewed by this run."
+                exit 1
+              fi
+
               # `set -e` does not fire for a command sitting in an `if`
               # condition, so the failure is captured here and handled
               # explicitly below rather than aborting the step.
@@ -509,7 +574,7 @@ jobs:
               echo "PR #$EXISTING is MERGED (mergedAt ${MERGED_AT:-unknown}). Promotion confirmed."
               {
                 echo "- Verification: **merged** at \`${MERGED_AT:-unknown}\`"
-                echo "- develop reached main; the next green CI run on develop (or the next scheduled run) clears any remaining behind-banner."
+                echo "- develop reached main; the next green CI run on develop (workflow_run) performs the fast-forward that clears any remaining behind-banner. The scheduled run only reports drift."
                 echo ""
               } >> "$GITHUB_STEP_SUMMARY"
               break

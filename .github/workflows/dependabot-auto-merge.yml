@@ -37,10 +37,13 @@ name: Dependabot Auto-Merge
 #     for a Dependabot PR is `dependabot/<ecosystem>/<dir>/<name>-<version>`.
 #     Filtering on `develop` would mean the trigger never fires at all.
 #   * The `conclusion == 'success'` guard below is what makes this a CI-gated
-#     auto-merge rather than an auto-merge that races CI. Because `ci.yml`'s
-#     `required` job aggregates go/python/typescript/security and fails the
-#     workflow if any of them did not succeed, a `success` conclusion on the
-#     triggering run is proof that all four passed on this exact head SHA.
+#     auto-merge rather than an auto-merge that races CI. The triggering run is
+#     `CI` (ci.yml), so `success` means its go/python/typescript/security jobs
+#     all passed on this exact head SHA. The branch-protection `required`
+#     check is a SEPARATE job in required-checks.yml - it used to live in
+#     ci.yml, but a push-triggered skipped `required` check could satisfy
+#     branch protection, so the gate was moved out. required-checks.yml reads
+#     those four check runs back over the API and fails if any did not succeed.
 #     `conclusion` is one of success / failure / cancelled / skipped /
 #     timed_out / action_required / neutral / stale, and this guard is a strict
 #     equality against `success` - so none of the other values can let a merge
@@ -50,16 +53,15 @@ on:
     workflows: [CI]
     types: [completed]
 
-# `pull-requests: write` is what enabling auto-merge requires. `contents: write`
-# is kept because the merge is performed asynchronously by GitHub's auto-merge
-# service once the required checks go green, and GitHub's own documented
-# auto-merge configuration grants both.
+# Least privilege for the automatic GITHUB_TOKEN: every job is read-only, and
+# the merge is made with a short-lived GitHub App installation token rather
+# than GITHUB_TOKEN.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+  pull-requests: read
 
 jobs:
-  dependabot:
+  resolve:
     runs-on: ubuntu-latest
 
     # Every clause is required; keep them together.
@@ -102,13 +104,21 @@ jobs:
       github.event.workflow_run.actor.login == 'dependabot[bot]' &&
       github.event.workflow_run.head_repository.full_name == github.repository
 
-    # SECURITY: the PAT appears on exactly ONE step - the one that calls
-    # `gh pr merge` - and this job holds NO `uses:` steps at all, so a future
-    # third-party action cannot inherit it. The two read-only steps below use
-    # the automatic `${{ github.token }}` instead: they only read pull request
-    # and file metadata, and giving them a write credential would be a strictly
-    # larger blast radius for no benefit. The job-level values here are not
-    # secrets.
+    # SECURITY: this job is read-only. Its GITHUB_TOKEN has no write scope and
+    # the read steps use `${{ github.token }}`. The write credential - a
+    # short-lived GitHub App installation token - is minted by the pinned
+    # first-party action below and consumed in the separate `merge` job, where
+    # it is scoped to exactly one step in a job with no `uses:` steps at all.
+    # The job-level values here are not secrets.
+    outputs:
+      token: ${{ steps.app-token.outputs.token }}
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      pr_url: ${{ steps.resolve.outputs.pr_url }}
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+      out_of_scope: ${{ steps.resolve.outputs.out_of_scope }}
+      update_type: ${{ steps.classify.outputs.update_type }}
+      dependency_type: ${{ steps.classify.outputs.dependency_type }}
+      skip_reason: ${{ steps.classify.outputs.skip_reason }}
     env:
       GH_REPO: ${{ github.repository }}
       # `${{ }}` is substituted textually BEFORE the shell parses the script,
@@ -123,6 +133,23 @@ jobs:
       HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
 
     steps:
+      # Mint the short-lived App installation token here, in the read-only
+      # job, so the `merge` job below can stay completely free of `uses:`
+      # steps. v3.4.0, pinned to the immutable commit behind the release tag.
+      # The App identity is public config; only the private key is a secret.
+      # No long-lived PAT is used anywhere in this workflow.
+      - id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.PROMOTE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PROMOTE_APP_PRIVATE_KEY }}
+          # The token is repository-scoped and limited to the two scopes the
+          # auto-merge endpoint needs. A GitHub App token creates events that
+          # DO trigger workflows, so the develop -> CI -> promote chain stays
+          # alive without a PAT (unlike a GITHUB_TOKEN merge).
+          permission-contents: write
+          permission-pull-requests: write
+
       # ---------------------------------------------------------------------
       # Step 1 - re-derive the pull request, and re-assert every guard.
       #
@@ -233,6 +260,7 @@ jobs:
           echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
           echo "pr_base_sha=$PR_BASE_SHA" >> "$GITHUB_OUTPUT"
+          echo "head_sha=$PR_HEAD_SHA" >> "$GITHUB_OUTPUT"
 
       # ---------------------------------------------------------------------
       # Step 2 - classify the update.
@@ -281,7 +309,8 @@ jobs:
       #     Skipping them is deliberate.
       #
       # `jq` is used below and is preinstalled on GitHub's ubuntu-latest
-      # runner image; ci.yml's `required` job already relies on the same fact.
+      # runner image; required-checks.yml's `required` job already relies on
+      # the same fact.
       # ---------------------------------------------------------------------
       - name: Classify the Dependabot update
         id: classify
@@ -483,47 +512,9 @@ jobs:
           echo "skip_reason=$SKIP_REASON" >> "$GITHUB_OUTPUT"
 
       # ---------------------------------------------------------------------
-      # Step 3 - arm auto-merge, under the unchanged gate.
-      #
-      # Both conditions are required, and are the gate that applied to the
-      # `fetch-metadata` outputs, unchanged:
-      #   semver-patch  -> excludes minor 1.x.0 and major x.0.0 bumps
-      #   development   -> excludes production runtime deps (python
-      #                     requests/cryptography). TypeScript is
-      #                     devDependencies only and Go is stdlib only, so
-      #                     those are safe to auto-merge; production runtime
-      #                     deps are not.
-      #
-      # GH_TOKEN is scoped to THIS step alone, and this job has no `uses:`
-      # steps at all, so the credential exists for exactly one step.
-      # ---------------------------------------------------------------------
-      - name: Enable auto-merge
-        if: steps.classify.outputs.update_type == 'version-update:semver-patch' && contains(steps.classify.outputs.dependency_type, 'development')
-        env:
-          # The PAT IS reachable now, and that is the point of the
-          # `workflow_run` trigger: this workflow is not Dependabot-triggered,
-          # so it is not subject to the read-only-token / no-secrets
-          # restriction, and the base repository's secrets are available.
-          #
-          # The PAT is still preferred over the fallback, and for a different
-          # reason than "the fallback cannot merge": a merge performed with the
-          # default GITHUB_TOKEN does not trigger new workflow runs, so the
-          # push to develop would never fire CI, and promote.yml (which
-          # listens for `workflow_run` of CI on develop) would never promote
-          # the dependency update onward to main. A PAT-created event does
-          # continue the push -> CI -> promote chain. GITHUB_TOKEN remains as a
-          # fallback so the merge still lands - stalling the chain - if the
-          # secret is ever removed.
-          GH_TOKEN: ${{ secrets.PROMOTE_PAT || secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ steps.resolve.outputs.pr_url }}
-        run: |
-          set -euo pipefail
-          echo "Arming squash auto-merge on $PR_URL"
-          gh pr merge --auto --squash "$PR_URL"
-
-      # ---------------------------------------------------------------------
-      # Step 4 - report. Mirrors the gate above so every skip is visible
-      # instead of silent, and runs on every path including a failed one.
+      # Step 3 - report. Mirrors the gate in the `merge` job below so every
+      # skip is visible instead of silent, and runs on every path including a
+      # failed one. The merge itself is now in that separate, write-scoped job.
       # ---------------------------------------------------------------------
       - name: Summary
         if: always() && steps.resolve.outputs.out_of_scope == ''
@@ -536,8 +527,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$ENABLED" = "true" ]; then
-            echo "::notice::Auto-merge enabled on PR #$PR_NUMBER: $UPDATE_TYPE / $DEPENDENCY_TYPE"
-            printf '### Dependabot auto-merge: ENABLED\n\nPR #%s: squash-merging a patch bump of a development dependency (`%s` / `%s`) into `develop`.\n' "$PR_NUMBER" "$UPDATE_TYPE" "$DEPENDENCY_TYPE" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice::Auto-merge gate passed on PR #$PR_NUMBER: $UPDATE_TYPE / $DEPENDENCY_TYPE. The merge job will arm squash auto-merge."
+            printf '### Dependabot auto-merge: ELIGIBLE\n\nPR #%s: patch bump of a development dependency (`%s` / `%s`) into `develop`. Gate passed; the `merge` job arms squash auto-merge.\n' "$PR_NUMBER" "$UPDATE_TYPE" "$DEPENDENCY_TYPE" >> "$GITHUB_STEP_SUMMARY"
           elif [ -n "$SKIP_REASON" ]; then
             echo "::notice::Skipped auto-merge on PR #$PR_NUMBER: $SKIP_REASON"
             printf '### Dependabot auto-merge: SKIPPED\n\nPR #%s: %s\n\nClassified as `update-type=%s` / `dependency-type=%s`. Nothing was merged.\n' "$PR_NUMBER" "$SKIP_REASON" "${UPDATE_TYPE:-undetermined}" "${DEPENDENCY_TYPE:-undetermined}" >> "$GITHUB_STEP_SUMMARY"
@@ -548,3 +539,73 @@ jobs:
             echo "::notice::Skipped auto-merge on PR #$PR_NUMBER: dependency-type '$DEPENDENCY_TYPE' is a production dependency (manual review required)."
             printf '### Dependabot auto-merge: SKIPPED\n\nPR #%s: dependency-type is `%s`, which is not a development dependency. Production runtime dependencies are left for manual owner review.\n' "$PR_NUMBER" "$DEPENDENCY_TYPE" >> "$GITHUB_STEP_SUMMARY"
           fi
+
+  # The ONLY write-capable job in this workflow. It has no `uses:` steps at
+  # all: the credential is a short-lived GitHub App installation token minted
+  # by the pinned first-party action in the read-only `resolve` job above, and
+  # it is declared on exactly one step here. A future third-party action added
+  # to this job cannot inherit it.
+  #
+  # No long-lived PAT fallback exists. A GitHub App token creates events that
+  # trigger workflows, so the develop -> CI -> promote chain stays alive. If a
+  # break-glass PAT is ever added, it MUST live in a GitHub Environment with
+  # required reviewers and be referenced only through that environment's
+  # scoped secrets - never as a repo-secret fallback in an expression.
+  merge:
+    needs: resolve
+    # The same patch-and-development-only gate as the old in-job step. All
+    # outputs come from the read job, which re-asserted the actor/repo/ref/SHA
+    # guards against the PR object over the API before producing them.
+    if: >-
+      needs.resolve.outputs.out_of_scope == '' &&
+      needs.resolve.outputs.pr_number != '' &&
+      needs.resolve.outputs.update_type == 'version-update:semver-patch' &&
+      contains(needs.resolve.outputs.dependency_type, 'development')
+    runs-on: ubuntu-latest
+    # The automatic GITHUB_TOKEN is read-only here: the write credential is the
+    # short-lived App installation token minted in `resolve` and scoped to the
+    # single step below, so no write scope is needed on this job's token.
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      GH_REPO: ${{ github.repository }}
+      PR_URL: ${{ needs.resolve.outputs.pr_url }}
+      PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+      # The head SHA the read job verified against both the CI run and the PR
+      # object. Checked again immediately before arming below.
+      EXPECTED_HEAD_SHA: ${{ needs.resolve.outputs.head_sha }}
+    steps:
+      - name: Arm squash auto-merge
+        env:
+          # Scoped to THIS step alone. This job has no `uses:` steps.
+          GH_TOKEN: ${{ needs.resolve.outputs.token }}
+        run: |
+          set -euo pipefail
+          echo "Arming squash auto-merge on $PR_URL (recorded head ${EXPECTED_HEAD_SHA:0:7})"
+
+          # TOCTOU guard, immediately before arming. Re-read the PR head and
+          # compare it to the SHA the read job verified: a PR that moved after
+          # classification points at a commit this workflow never reviewed.
+          CURRENT_HEAD=$(gh pr view "$PR_URL" --json headRefOid --jq '.headRefOid')
+          if [ "$CURRENT_HEAD" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "::error::PR #$PR_NUMBER head is $CURRENT_HEAD, not the reviewed head $EXPECTED_HEAD_SHA. Refusing to arm auto-merge."
+            {
+              echo "### Dependabot auto-merge: FAILED"
+              echo ""
+              echo "- PR #$PR_NUMBER head moved after review; auto-merge was **not** armed."
+              echo "- recorded: \`$EXPECTED_HEAD_SHA\`  current: \`$CURRENT_HEAD\`"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          gh pr merge --auto --squash "$PR_URL"
+          echo "::notice::Squash auto-merge armed on PR #$PR_NUMBER."
+          {
+            echo "### Dependabot auto-merge: ARMED"
+            echo ""
+            echo "- PR #$PR_NUMBER: squash auto-merge armed at \`$CURRENT_HEAD\` (patch bump of a development dependency)."
+            echo "- GitHub merges asynchronously once the required checks go green."
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
