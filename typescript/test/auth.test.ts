@@ -602,6 +602,57 @@ describe("TokenManager peer adoption", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("a forced refresh committing before the normal caller resumes yields a coherent (token, gen) pair — no cascade", async () => {
+    // Deterministic interleaving of the exact race the generation guard
+    // exists for:
+    //   1. normal refresh mints tok-v1 at gen 1 (pair captured at mint time);
+    //   2. a 401-triggered forced refresh commits tok-v2 at gen 2 BEFORE the
+    //      normal caller receives its result;
+    //   3. the normal caller uses tok-v1, gets 401.003.01, and recovers with
+    //      the gen it was handed. Coherent gen (1) => follower/adopt path,
+    //      zero extra mints. A post-await re-read of `_generation` would say
+    //      gen 2 and force another mint — the cascade this guard prevents.
+    let calls = 0;
+    fetchMock.mockImplementation(() => {
+      calls++;
+      return Promise.resolve(jsonResponse({
+        ...VALID_TOKEN_RESPONSE,
+        access_token: calls === 1 ? "tok-v1" : "tok-v2",
+      }));
+    });
+    const tm = makeManager();
+
+    // Delay ONLY the normal caller's hand-off. The forced refresh is real:
+    // it owns its own mint, generation bump and expiry stamp before the
+    // normal refresh's (token, gen) pair is delivered to its caller.
+    const internal = tm as unknown as {
+      _doRefresh: (force?: boolean) => Promise<string | [string, number]>;
+    };
+    const realDoRefresh = internal._doRefresh.bind(tm);
+    internal._doRefresh = async (force = false) => {
+      const result = await realDoRefresh(force);
+      if (!force) {
+        const mintedGen = tm.generation;
+        await tm.refreshAfterInvalidToken(mintedGen); // peer forced mint
+      }
+      return result;
+    };
+
+    const [token, gen] = await tm.getTokenWithGen();
+
+    // Both values describe ONE mint: tok-v1 is gen 1, not the peer's gen 2.
+    expect(token).toBe("tok-v1");
+    expect(gen).toBe(1);
+    expect(tm.generation).toBe(2); // the peer mint really committed in between
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 401.003.01 on tok-v1: the coherent gen must make us adopt the peer's
+    // token instead of forcing a third mint (which would invalidate tok-v2).
+    const recovered = await tm.refreshAfterInvalidToken(gen);
+    expect(recovered).toBe("tok-v2");
+    expect(fetchMock).toHaveBeenCalledTimes(2); // no cascade
+  });
+
   it("rejects an OAuth response with oversize Content-Length as typed MpesaError (HTTP 413)", async () => {
     fetchMock.mockResolvedValue(
       new Response("tiny", {

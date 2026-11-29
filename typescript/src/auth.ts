@@ -69,6 +69,18 @@ const REFRESH_FAILURE_THRESHOLD = 3;
 const REFRESH_RATE_LIMIT_MS = 5_000;
 
 /**
+ * A bearer token paired with the generation it was minted under. The pair
+ * is captured inside the mint's critical section (immediately after
+ * `_generation++`) and carried through the whole refresh chain, so every
+ * waiter receives a coherent snapshot even if another forced refresh
+ * commits before that waiter resumes from its `await`.
+ *
+ * Go/Python capture the generation together with the token at the same
+ * point; TypeScript must NOT re-read `_generation` after an `await`.
+ */
+type TokenSnapshot = [token: string, generation: number];
+
+/**
  * Bounded response-body reader lives in `./_bounded-read.js` (shared with
  * client.ts — single implementation, tree-shake friendly).
  */
@@ -218,8 +230,8 @@ export class TokenManager {
   private _expiresAt: number = 0;
   /** Generation counter — bumped on every successful refresh. */
   private _generation: number = 0;
-  /** In-flight refresh promise for single-flight dedup. */
-  private _refreshPromise: Promise<string> | null = null;
+  /** In-flight refresh promise for single-flight dedup. Carries the coherent (token, gen) pair. */
+  private _refreshPromise: Promise<TokenSnapshot> | null = null;
   /** Consecutive refresh failures; reset on success (Go `refreshFailures` parity). */
   private _failures: number = 0;
   /** Wall-clock ms of last non-forced refresh attempt (Go `lastRefreshAttempt` parity; 0 = never). */
@@ -291,6 +303,9 @@ export class TokenManager {
    * returned with NO state mutation and NO await. Stale callers funnel
    * into {@link TokenManager._doRefresh}, where a shared in-flight Promise
    * keeps concurrent refetches at exactly one (single-flight, no lock).
+   * Both paths return the pair captured at mint time — never a generation
+   * re-read after the await (that would pair a stale token with a newer
+   * generation and turn the next 401 into a needless re-mint cascade).
    *
    * @example
    * ```ts
@@ -300,13 +315,18 @@ export class TokenManager {
    * ```
    */
   async getTokenWithGen(): Promise<[string, number]> {
-    // Fast path: fresh token — no mutation needed
-    if (this._token !== null && this._now() < this._expiresAt) {
-      return [this._token, this._generation];
+    // Fast path: fresh token — no mutation needed. token + generation are
+    // read with no await between them, so they are one coherent snapshot.
+    const [cached, gen] = this._cachedSnapshot();
+    if (cached !== null && this._now() < this._expiresAt) {
+      return [cached, gen];
     }
-    // Stale: single-flight refresh
-    const token = await this._doRefresh();
-    return [token, this._generation];
+    // Stale: the refresh chain resolves the (token, generation) pair that
+    // was captured atomically at mint time. Do NOT `await` here and then
+    // re-read `this._generation`: a forced refresh can commit in that
+    // window, and the mismatched pair makes 401 recovery force yet
+    // another mint (the cascade this guard exists to prevent).
+    return this._doRefresh();
   }
 
   /**
@@ -334,14 +354,20 @@ export class TokenManager {
     if (this._generation === myGen) {
       // Our token was current — force refresh (bypasses rate limit, Go force=true parity)
       this._token = null;
-      return this._doRefresh(true);
+      const [token] = await this._doRefresh(true);
+      return token;
     }
-    // Peer already refreshed — adopt if still fresh
-    if (this._token !== null && this._now() < this._expiresAt) {
-      return this._token;
+    // Peer already refreshed — adopt its cached snapshot only while that
+    // snapshot is still wall-clock fresh. Reading token + generation
+    // together (no await) keeps the adopted bearer coherent with the
+    // generation that minted it.
+    const [peerToken] = this._cachedSnapshot();
+    if (peerToken !== null && this._now() < this._expiresAt) {
+      return peerToken;
     }
     // Peer token expired too — force refresh (bypasses rate limit)
-    return this._doRefresh(true);
+    const [fresh] = await this._doRefresh(true);
+    return fresh;
   }
 
   /**
@@ -385,6 +411,15 @@ export class TokenManager {
   // ── Private ───────────────────────────────────────────────────────────────
 
   /**
+   * Cached `[token, generation]` read as ONE synchronous snapshot. There is
+   * no `await` between the two reads, so a concurrent mint cannot split
+   * them (JS runs this to completion before any other continuation).
+   */
+  private _cachedSnapshot(): [string | null, number] {
+    return [this._token, this._generation];
+  }
+
+  /**
    * Single-flight refresh. Concurrent stale callers share the same
    * Promise — a natural JS dedup without explicit locks — EXCEPT a
    * forced (401-triggered) refresh, which must never inherit a
@@ -400,15 +435,19 @@ export class TokenManager {
    * own attempt (bypassing the rate-limit gate) — so a forced refresh
    * never inherits a rate-limited non-forced 429.
    *
+   * The resolved value is the (token, generation) pair captured at mint
+   * time — including on the adopt path, where the forced caller receives
+   * the in-flight refresh's own coherent pair, not a later re-read.
+   *
    * @param force - When true, bypasses the refresh rate limit (401-triggered
    *   refreshes, Go `force=true` parity).
    */
-  private _doRefresh(force = false): Promise<string> {
+  private _doRefresh(force = false): Promise<TokenSnapshot> {
     const inFlight = this._refreshPromise;
     if (inFlight !== null) {
       if (!force) return inFlight;
       return inFlight.then(
-        (token) => token,
+        (snapshot) => snapshot,
         () => this._doRefresh(true),
       );
     }
@@ -433,7 +472,7 @@ export class TokenManager {
    * 401-triggered refreshes (`force=true`) bypass the guard entirely
    * but still advance its clock.
    */
-  private async _refresh(force = false): Promise<string> {
+  private async _refresh(force = false): Promise<TokenSnapshot> {
     const now = this._now();
     // Rate limit: only apply to non-forced refreshes after consecutive failures.
     if (!force) {
@@ -460,9 +499,9 @@ export class TokenManager {
     this._lastAttemptMs = now;
 
     try {
-      const token = await this._fetchToken();
+      const snapshot = await this._fetchToken();
       this._failures = 0;
-      return token;
+      return snapshot;
     } catch (err) {
       this._failures++;
       // Re-stamp the window at the FAILURE instant (Go
@@ -480,8 +519,12 @@ export class TokenManager {
    * Raw OAuth fetch + parse. Split from {@link TokenManager._refresh} so the
    * rate-limit guard stays verbatim-portable from Go while the network logic
    * is untouched.
+   *
+   * Returns the `[token, generation]` pair captured immediately after
+   * `this._generation++` — the same critical section that commits the
+   * token, its expiry and the generation, with no `await` in between.
    */
-  private async _fetchToken(): Promise<string> {
+  private async _fetchToken(): Promise<TokenSnapshot> {
     const url = `${this._baseUrl}${OAUTH_PATH}`;
     const auth = Buffer.from(
       `${this._consumerKey}:${this._consumerSecret}`,
@@ -561,8 +604,12 @@ export class TokenManager {
       this._token = accessToken;
       this._expiresAt = now + refreshCadence(expiresInSec);
       this._generation++;
-
-      return this._token;
+      // CAPTURE POINT: token + generation are committed together here, with
+      // no await in the critical section. Return the pair from this mint so
+      // every waiter gets the generation that actually issued its token,
+      // even when a forced refresh commits before the waiter resumes from
+      // its await (Go/Python capture the two together at the same point).
+      return [this._token, this._generation];
     } finally {
       clearTimeout(timer);
     }
