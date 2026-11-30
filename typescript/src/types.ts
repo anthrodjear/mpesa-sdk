@@ -116,6 +116,27 @@ let securityEventSequence = 0;
 let securityEventSink: SecurityEventSink | null = null;
 
 /**
+ * Microtask scheduler used by the telemetry path.
+ *
+ * `queueMicrotask` is a runtime global, not an ES2022 library name, so under
+ * stricter lib/type combinations it can be reported as a missing identifier.
+ * Resolving it from `globalThis` with a structural cast keeps the name
+ * entirely out of the type graph while preserving the exact ordering
+ * guarantee (a sink never runs on the caller's stack). A missing or broken
+ * scheduler falls back to a promise microtask.
+ */
+const scheduleMicrotask: (callback: () => void) => void = (() => {
+  const globals = globalThis as { queueMicrotask?: (callback: () => void) => void };
+  const native = globals.queueMicrotask;
+  if (typeof native === "function") {
+    return native.bind(globals);
+  }
+  return (callback: () => void) => {
+    void Promise.resolve().then(callback);
+  };
+})();
+
+/**
  * Register the process-wide observer, or pass `null` to unregister.
  *
  * Constructing a client WITHOUT `securityEventSink` does not clear another
@@ -161,7 +182,7 @@ export function emitSecurityEvent(event: SecurityEventName, fields: SecurityEven
     amountBucket: fields.amountBucket ?? null,
   };
   try {
-    queueMicrotask(() => {
+    scheduleMicrotask(() => {
       try {
         sink(record);
       } catch {
@@ -169,7 +190,7 @@ export function emitSecurityEvent(event: SecurityEventName, fields: SecurityEven
       }
     });
   } catch {
-    // Even a broken queueMicrotask implementation cannot fail the request.
+    // Even a broken microtask scheduler cannot fail the request.
   }
 }
 
