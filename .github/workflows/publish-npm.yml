@@ -295,8 +295,13 @@ jobs:
           name: npm-dist
           path: npm-dist
 
-      - name: Skip publishing only when the registry copy is byte-identical
-        id: npm_check
+      - name: Check the registry version before publishing
+        # Behaviour:
+        #   version absent                  -> exists=false -> publish + verify
+        #   version present, identical bytes -> exists=true  -> skip
+        #   version present, different bytes -> exists=true  -> skip with warning
+        #   registry unavailable            -> hard fail (never hide the problem)
+        id: npm-version
         shell: bash
         env:
           VERSION: ${{ needs.build.outputs.version }}
@@ -375,17 +380,18 @@ jobs:
             exit 0
           fi
 
-          echo "Version ${VERSION} is on npm with different bytes - refusing to publish." >&2
+          # npm versions are immutable: a different registry copy cannot be
+          # overwritten. Skip with a loud warning instead of failing the run,
+          # so a re-run after a manual/CLI publish stays green while the
+          # discrepancy remains visible.
+          echo "::warning::@mpesa-sdk/core@${VERSION} is already on npm with different bytes; skipping publish and verification. npm versions are immutable - retag a NEW version (vX.Y.Z+1) if this release must be replaced."
           echo "  npm:    ${remote_integrity} ${remote_shasum}" >&2
           echo "  local:  ${local_integrity} ${local_shasum}" >&2
-          echo "npm versions are immutable, so this cannot be an overwrite." >&2
-          echo "Remediation: retag a NEW version (vX.Y.Z+1) and rerun, or delete" >&2
-          echo "and rebuild the offending release on npmjs.com if the published" >&2
-          echo "tarball is genuinely wrong." >&2
-          exit 1
+          echo "exists=true" >> "$GITHUB_OUTPUT"
+          exit 0
 
       - name: Publish with trusted publishing (OIDC, no token)
-        if: steps.npm_check.outputs.exists != 'true'
+        if: steps.npm-version.outputs.exists != 'true'
         shell: bash
         env:
           VERSION: ${{ needs.build.outputs.version }}
@@ -399,15 +405,15 @@ jobs:
             echo "Version ${VERSION} is already on npm; aborting publish." >&2
             exit 1
           fi
-          # The exact bytes the build job packed and this job digested.
-          # --access public: the package is scoped, and the first publish of a
-          # scoped package defaults to restricted without it. --provenance is
-          # also set in package.json publishConfig; passing it keeps the
-          # intent visible at the call site.
+          # Trusted publishing, no token. --provenance is also set in
+          # package.json publishConfig; passing it keeps the intent visible.
+          # The tarball path is intentional: a bare `npm publish` would repack
+          # the directory, producing different bytes from the artifact the
+          # previous step verified and the next step compares against.
           npm publish "$tarball" --provenance --access public
 
       - name: Verify the published copy is the bytes we built
-        if: steps.npm_check.outputs.exists != 'true'
+        if: steps.npm-version.outputs.exists != 'true'
         shell: bash
         env:
           VERSION: ${{ needs.build.outputs.version }}
