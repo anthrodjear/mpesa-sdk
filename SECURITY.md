@@ -6,11 +6,11 @@ The source tree tracks `0.11.0` in all three engines. Published versions are cur
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|
-| Go         | `go/`        | 0.10.1  | :white_check_mark: latest only     |
-| Python     | `python/`    | 0.10.1  | :white_check_mark: latest only     |
+| Go         | `go/`        | 0.11.0  | :white_check_mark: latest only     |
+| Python     | `python/`    | 0.11.0  | :white_check_mark: latest only     |
 | TypeScript | `typescript/`| 0.11.0  | :white_check_mark: latest only     |
 
-The table lists what each registry currently serves; during a staggered release the engines differ. Fixes land first in the `0.11.0` source line; report vulnerabilities against either the published version you run or the current source line.
+The table lists the **supported source line** for all three engines: security fixes land on `0.11.0` only. Registry publication is staggered — npm serves `0.11.0`, while PyPI and the Go module still serve `0.10.1` pending the owner's tags and CI publish. Report vulnerabilities against either the published version you run or the current source line.
 
 ## Reporting a Vulnerability
 
