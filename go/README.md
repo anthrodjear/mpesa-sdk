@@ -1,7 +1,7 @@
 # mpesa — M-Pesa Daraja SDK (Go engine)
 
 [![Go](https://img.shields.io/badge/Go-1.26.11+-00ADD8?logo=go)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
-[![version](https://img.shields.io/badge/version-0.11.1-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
+[![version](https://img.shields.io/badge/version-0.12.0-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 A dependency-free Go client for the Safaricom **M-Pesa Daraja API** — standard
 library only, no third-party imports. Covers all twelve business endpoint
@@ -231,7 +231,7 @@ Every failure the client returns is one of the shapes below. Match with
 
 | Error | Returned when | Detect it with |
 |---|---|---|
-| `*MpesaError` | a non-2xx response, parsed from Daraja's `{requestId, errorCode, errorMessage}` envelope. A body that is **not** that envelope (`{}`, `null`, a WAF page, an HTML error page) yields the generic `ErrorMessage` `unexpected error response from gateway`; the raw diagnostic goes to `Config.ErrorLogger` instead of into the error. | `errors.As(err, &mpesaErr)`, then read `StatusCode`, `RequestID`, `ErrorCode`, `ErrorMessage` |
+| `*MpesaError` | a non-2xx response, parsed from Daraja's `{requestId, errorCode, errorMessage}` envelope. A body that is **not** that envelope (`{}`, `null`, a WAF page, an HTML error page) yields the generic `ErrorMessage` `unexpected error response from gateway`; a bounded diagnostic snippet — control runes stripped, PII-scrubbed, capped at 200 bytes — goes to `Config.ErrorLogger` (when one is configured) instead of into the error. | `errors.As(err, &mpesaErr)`, then read `StatusCode`, `RequestID`, `ErrorCode`, `ErrorMessage` |
 | `*LimitError` | an amount above the configured per-transaction ceiling (before any network I/O) or above the daily ceiling while `Config.TrackDaily` is on | `errors.As`; fields `Service`, `Kind` (`MaxPerTransaction` / `MaxPerDay`), `Amount`, `Max`, `ConfigPath` |
 | `*OversizeError` | a response body larger than 1 MiB — HTTP 413 semantics; `Path` names the oversized endpoint | `errors.As` |
 | `ErrNotDispatched` | the request provably never received a gateway **answer**: the transport refused the connection, the context was cancelled, or the OAuth leg failed before any business request left the process | `errors.Is` |
@@ -276,7 +276,7 @@ Start with what ships inside the module:
   supported endpoints, the auth/clock model, the callback hierarchy and its
   five controls, the critical wire-field casing (including Safaricom's
   misspellings), and result-code classification.
-- [CHANGES.md](CHANGES.md) — the Go engine's release history through `0.11.1`,
+- [CHANGES.md](CHANGES.md) — the Go engine's release history through `0.12.0`,
   with cross-engine notes summarized rather than duplicated.
 
 The full per-endpoint wire contracts — field-by-field schemas and the complete

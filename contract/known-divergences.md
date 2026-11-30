@@ -265,10 +265,11 @@ engine-specific pin for it.
 
 ## Error-log sink: the OAuth leg reaches it in Go only
 
-**The divergence.** The opt-in diagnostic sink that receives the RAW body of
-a non-2xx response whose body is NOT a Daraja error envelope (a WAF page, an
-HTML error page, a truncated body) is wired differently by the three engines,
-and the difference is observable on the OAuth leg:
+**The divergence.** The opt-in diagnostic sink that receives a sanitized,
+PII-scrubbed, byte-capped snippet of a non-2xx response whose body is NOT a
+Daraja error envelope (a WAF page, an HTML error page, a truncated body) is
+wired differently by the three engines, and the difference is observable on
+the OAuth leg:
 
 - **Go** — `Client.post` and `Client.refresh`: `Config.ErrorLogger` is passed
   on BOTH legs; both hand it to `parseError`, so a non-envelope OAuth failure
@@ -295,10 +296,13 @@ onto a client-level option in Python), or drop it from the OAuth leg in Go,
 and pin the agreed behaviour with an engine-specific test in each engine.
 
 The Go side is pinned by `go/errors_test.go`
-(`TestParseErrorLoggerReceivesDiagnostics`) and the TypeScript side by
-`typescript/test/errors.test.ts` (`hands the raw body to the opt-in sink with
-status and content type`). Python has no client-level sink to pin, so it has
-no engine-specific test for this.
+(`TestParseErrorLoggerReceivesDiagnostics` — now scoped to a short clean body
+— with the bounded-payload cases beside it) and the TypeScript side by
+`typescript/test/errors.test.ts` (`hands a SANITIZED, capped, PII-scrubbed
+body to the opt-in sink`); the bounded rendering itself is the current
+contract recorded in "Error-log sink: Go forwards the FULL raw non-envelope
+body — CLOSED" below. Python has no client-level sink to pin, so it has no
+engine-specific test for this.
 
 ## Daily reservation on the 401-refresh transport failure
 
@@ -414,26 +418,49 @@ integer parser rejects outright. The `0`/`None` sentinel covers a MISSING
 field too. This is a client-internal parse rule, so it has no corpus fixture;
 the pins are each engine's own coercion/auth tests.
 
-## Error-log sink: Go forwards the FULL raw non-envelope body — intentional
+## Error-log sink: Go forwards the FULL raw non-envelope body — CLOSED
+
+**Status: CLOSED — the 0.12.0 release reversed it.** The divergence recorded
+below was intentional when written; it is no longer what the code does, and the
+"do NOT fix it" directive that accompanied it is withdrawn.
 
 **The divergence, for the record.** For a non-2xx response whose body is NOT
 a Daraja error envelope (a WAF page, HTML, a truncated body, a bare scalar),
-Go's `go/errors.go` `parseError` calls
+Go's `go/errors.go` `parseError` used to call
 `logger.LogError(status, contentType, body)` with the **entire raw body**,
-untruncated. The caller still receives the generic message plus sanitized,
+untruncated. The caller still received the generic message plus sanitized,
 byte-capped envelope fields (`maxWireFieldBytes = 512` via
-`sanitizeWireString`); the raw bytes go ONLY to the opt-in `ErrorLogger`.
+`sanitizeWireString`); the raw bytes went ONLY to the opt-in `ErrorLogger`.
 
-**This is intentional and test-pinned — do NOT "fix" it.** The constant
-`maxSnippetBytes = 200` in `go/errors.go` is **vestigial**: it is declared but
-never used, and the diagnostic sink deliberately receives the full body (the
-old "ASCII snippet" wording in the `parseError` comment is stale). The pin is
-`go/errors_test.go` `TestParseErrorLoggerReceivesDiagnostics`, which asserts
-`logger.body == body` byte-for-byte along with the status and content type.
-Removing the full-body handoff or reviving a 200-byte cap would break that
-contract. This entry complements "Error-log sink: the OAuth leg reaches it in
-Go only" above — there the divergence is *which leg* reaches the sink, here
-it is *what bytes* the sink receives on the Go leg.
+**Current contract.** 0.12.0 replaced the raw handoff with a bounded
+diagnostic rendering. `parseError` now passes `errorLogSnippet(body)` — and a
+sanitized `contentType` — to the logger, and `errorLogSnippet` runs
+**strip control runes (Cc/Cf/Zl/Zp) → `scrubPII` → cap at
+`maxSnippetBytes` (200)** in that order, so a WAF page can neither forge log
+lines nor write an echoed MSISDN or receipt token into the sink, and neither a
+hostile nor a merely huge body can flood it. `maxSnippetBytes` is live — it IS
+the cap — and the caller-visible error is unchanged: still the generic message
+plus the sanitized, byte-capped envelope fields.
+
+The byte-for-byte pin no longer holds in general. `go/errors_test.go`
+`TestParseErrorLoggerReceivesDiagnostics` now covers only the one case where
+the sink payload and the source body still coincide: a **short, clean** body
+(no control runes, no PII, under the cap), and the comment above that test
+says so. The bounded behaviour is pinned by the siblings beside it —
+`TestParseErrorLoggerBodySanitized`, `TestParseErrorLoggerBodyByteCapped`,
+`TestParseErrorLoggerBodyPIIScrubbed`,
+`TestParseErrorLoggerBodyPIIScrubbedControlSplit`,
+`TestParseErrorLoggerContentTypeSanitized` and
+`TestParseErrorNilLoggerSilentOnHostileBody` — so reviving the raw handoff,
+dropping the scrub, or removing the cap breaks tests, not just this entry.
+
+This entry complements "Error-log sink: the OAuth leg reaches it in
+Go only" above — there the divergence is *which leg* reaches the sink; here it
+was *what bytes* the sink receives on the Go leg, and every engine that
+forwards a body now forwards the same bounded rendering: Go's
+`errorLogSnippet` and TypeScript's `sanitizeLoggerBody` run the identical
+strip → scrub → 200-byte cap sequence, and Python's parameter-level
+`_diagnostic_body` does the same before its own cap.
 
 ## Short-TTL OAuth cadence — CLOSED (half-TTL, 1s floor)
 
@@ -465,7 +492,7 @@ fakes an event to look like parity.
 | Event | Go | Python | TypeScript |
 |---|---|---|---|
 | `callback_parse_rejected` | yes | yes | yes |
-| `callback_token_mismatch` | yes | yes | no � the token comparator lives in `callback-token.ts`, which has no sink wiring |
+| `callback_token_mismatch` | yes | yes | no — the token comparator lives in `callback-token.ts`, which has no sink wiring |
 | `refresh_forced` | yes | yes | yes |
 | `refresh_rate_limited` | yes | yes | yes |
 | `unauthorized_retry` | yes | yes | yes |
@@ -473,7 +500,7 @@ fakes an event to look like parity.
 | `transaction_limit_rejected` | yes | yes | yes |
 | `oversize_rejected` | yes | yes | yes |
 | `url_rejected` | yes | yes | yes |
-| `tls_pin_failed` | yes | no � no TLS pinning in Python | no � pinning is Go-only |
+| `tls_pin_failed` | yes | no — no TLS pinning in Python | no — pinning is Go-only |
 
 Sequence scope also differs: Go's counter is per client, Python's and
 TypeScript's are process-wide. Consumers must not use `sequence` as a global
@@ -494,16 +521,40 @@ remain are presentational, not policy gaps:
   **characters** (its URL cap still measures UTF-8 bytes, so ASCII inputs
   agree). TypeScript's URL error reports **bytes**, while its simplified
   `parseAsyncResult` envelope caps scalars in UTF-16 code units.
-- **MSISDN shapes.** Go and Python scrub `2547�`, `2541�` and `07�` spellings;
-  TypeScript scrubs canonical `2547�` and `+2547�`. Receipt-token regexes also
-  differ in breadth (Go `[A-Z]{2,4}[0-9A-Z]{5,10}`, Python uppercase
-  letters+digit tokens, TypeScript 7�20 character letters+digit tokens).
+- **MSISDN shapes — parity.** All three engines are separator-tolerant and
+  mask the same Kenyan shapes (`2547…`, `2541…`, `07…`, `01…`, plus the
+  `+254…` spelling). A separator may sit between any two digits (whitespace,
+  hyphen/en-dash, soft hyphen, zero-width characters, the replacement
+  character), but it is never part of the match: the compacted token must
+  still be exactly TEN ASCII digits, so a split MSISDN (`2547 05912645`) is
+  masked everywhere while short numbers and 14-digit timestamps are untouched
+  in all three engines. Full-width (non-ASCII) digits remain unredacted by
+  design, as before — masking them would change caller-visible render output
+  for a shape Safaricom itself does not send.
+- **Receipt floor — a NEW divergence, introduced by 0.12.0.** Go and
+  TypeScript mask a separator-joined candidate only when it compacts to a
+  real M-Pesa receipt token: **7–20** characters carrying at least two ASCII
+  letters AND one digit, and **letter-dominant** (more letters than digits).
+  Python masks at **6–20** characters with at least two letters and one digit
+  and **no dominance test**. A six-character candidate such as `NLJ7RT` is
+  therefore masked in Python and left verbatim in Go and TypeScript. Python's
+  wider net is a missing guard rather than a deliberate policy: the dominance
+  test is what keeps an amount with a currency word glued on by a separator
+  (`250000 KES`) out of the redactor, and that text can reach only a
+  Go/TypeScript `MpesaError`, whose hand-raised limit diagnostics pass through
+  the PII scrub. The divergence changes no wire value — it decides whether one
+  identifier is redacted in a safe render.
+- **Hyphenated short identifiers.** Python keeps one carve-out the other two
+  never had: a candidate containing a hyphen whose compacted form is shorter
+  than 8 characters (`INV-001`) is returned verbatim. Go and TypeScript have
+  no carve-out; `INV-001` survives there anyway because its six compacted
+  characters sit below their seven-character floor.
 - **Safe-render field visibility.** TypeScript redacts `PartyA`/`PartyB` by
   field name unconditionally; Go and Python keep shortcode-bearing join keys
   visible in some request renders while scrubbing the values. Correlation keys
   (`TransactionID`, `CheckoutRequestID`, `MerchantRequestID`,
   `OriginatorConversationID`, `ConversationID`, `RequestID`) are intentionally
-  preserved in request renders across engines � they are operational join keys,
+  preserved in request renders across engines — they are operational join keys,
   not PII; whitelist callback renders omit them.
 - **Reason labels.** Go emits distinct labels (`nat64-well-known`,
   `nat64-local-use`, `cgnat`, `site-local`, `reserved`); Python/TS use a coarser

@@ -16,10 +16,10 @@ Companion docs in this module:
   [pkg.go.dev](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 The current released version is the `Version` constant in `version.go`
-(`0.11.1`). This file adds no version literal of its own; the coordinated bump
+(`0.12.0`). This file adds no version literal of its own; the coordinated bump
 is enforced across all six version literals by CI.
 
-# Unreleased
+# 0.12.0 (2026-11-30)
 
 - **Bounded, sanitized `ErrorLogger` diagnostics.** `Config.ErrorLogger` — the
   opt-in sink that receives the raw diagnostic for a non-standard error
@@ -29,6 +29,15 @@ is enforced across all six version literals by CI.
   returned error keeps the generic caller-facing message
   (`unexpected error response from gateway`); nothing upstream-authored rides
   along in it.
+- **PII redaction is now separator-tolerant.** `scrubPII` masks MSISDNs and
+  receipts split by whitespace, hyphens/en-dashes, soft hyphens, zero-width
+  characters or replacement characters (`2547 05912645`, `NLJ7-RT61SV`): the
+  candidate is stripped of separators before the existing shape rules apply.
+  Compacted MSISDNs must still be exactly ten ASCII digits, so short numbers
+  and 14-digit timestamps are untouched; receipt candidates remain
+  letter-dominant, so `2024Q3` and `AG_20191219_000043f` are not masked.
+  Full-width (non-ASCII) digits remain unredacted by design, as before. The
+  redaction marker stays idempotent (a second scrub is a no-op).
 - **New `LimitFromConfig` helper** (`limits.go`). It maps a *plain* `int64`
   config value onto the three-state `ServiceLimits` pointer grammar:
   `LimitFromConfig(0)` and every negative value return `nil` (INHERIT the
@@ -44,6 +53,25 @@ is enforced across all six version literals by CI.
 - **Module-local changelog and contract reference.** This file and
   `docs/CONTRACT.md` are new; `README.md` and `doc.go` point at them instead of
   repo-root `docs/apis/*.md` paths that dead-end inside the module.
+- **New Go regression tests pin this release.** `go/limits_test.go` covers the
+  `LimitFromConfig` translation (including no aliasing of caller memory),
+  `go/pii_test.go` covers separator-tolerant MSISDN/receipt scrubbing and
+  scrubber idempotence, and `go/errors_test.go` covers the sanitized sink
+  payload (control-rune stripping, PII masking, the 200-byte cap and the
+  sanitized content type).
+- **Fresh Capslock capability run** for this Go engine as it ships in 0.12.0
+  (recorded in the repository's `docs/security-audit-0.12.0.md`): the library
+  package reports NETWORK, READ_SYSTEM_STATE (the documented `MPESA_*`
+  environment loaders — the only capability class new since the 0.8.0
+  baseline), UNANALYZED and REFLECT; no `FILES`, `ARBITRARY_EXECUTION` or
+  `UNSAFE_POINTER` is reachable by an importer, and this release's code adds
+  no new capability class. The module stays dependency-free.
+- **Coordinated bump** moved the `Version` constant in `version.go` to
+  `0.12.0` alongside the other engines' literals; no new dependency and no
+  wire-contract change rode along. The release is published: npm serves
+  `@mpesa-sdk/core@0.12.0`, PyPI serves `mpesa-daraja-core==0.12.0`, and the
+  Go module proxy serves `go@v0.12.0` from the same commit as the `v0.12.0`
+  tag.
 
 # 0.11.1 (2026-11-30)
 
