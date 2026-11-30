@@ -9,7 +9,7 @@
 # "Releasing" runbook in CONTRIBUTING.md.
 
 [tool.bumpversion]
-current_version = "0.11.0"
+current_version = "0.11.1"
 
 # Strict X.Y.Z only: the publish workflows reject prerelease/build suffixes,
 # so SemVer prereleases are deliberately not a supported bump shape here.
