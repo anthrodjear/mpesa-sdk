@@ -2,15 +2,15 @@
 
 ## Supported Versions
 
-The source tree tracks `0.11.0` in all three engines. npm `@mpesa-sdk/core` serves `0.11.0`; PyPI and the Go module may lag until their respective tags are processed. The owner pushes **one** tag, `vX.Y.Z`, from the promoted `main` commit. CI publishes PyPI/npm, and `publish-pypi.yml`'s `go-tag` job then creates `go/vX.Y.Z` from that same commit (after checking `go/version.go`), so the Go module proxy picks up the release without a second manual tag. Security fixes are applied to the **current source line (`0.11.0`) only** — older released lines do not receive backports.
+The source tree tracks `0.11.1` in all three engines. npm `@mpesa-sdk/core` serves `0.11.1`; PyPI and the Go module may lag until their respective tags are processed. The owner pushes **one** tag, `vX.Y.Z`, from the promoted `main` commit. CI publishes PyPI/npm, and `publish-pypi.yml`'s `go-tag` job then creates `go/vX.Y.Z` from that same commit (after checking `go/version.go`), so the Go module proxy picks up the release without a second manual tag. Security fixes are applied to the **current source line (`0.11.1`) only** — older released lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|
-| Go         | `go/`        | 0.11.0  | :white_check_mark: latest only     |
-| Python     | `python/`    | 0.11.0  | :white_check_mark: latest only     |
-| TypeScript | `typescript/`| 0.11.0  | :white_check_mark: latest only     |
+| Go         | `go/`        | 0.11.1  | :white_check_mark: latest only     |
+| Python     | `python/`    | 0.11.1  | :white_check_mark: latest only     |
+| TypeScript | `typescript/`| 0.11.1  | :white_check_mark: latest only     |
 
-The table lists the **supported source line** for all three engines: security fixes land on `0.11.0` only. Registry publication is staggered — npm serves `0.11.0`, while PyPI and the Go module still serve `0.10.1` pending the owner's tags and CI publish. Report vulnerabilities against either the published version you run or the current source line.
+The table lists the **supported source line** for all three engines: security fixes land on `0.11.1` only. Registry publication is staggered — npm serves `0.11.1`, while PyPI and the Go module still serve `0.10.1` pending the owner's tags and CI publish. Report vulnerabilities against either the published version you run or the current source line.
 
 ## Reporting a Vulnerability
 
