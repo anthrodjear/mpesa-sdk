@@ -900,7 +900,7 @@ func NewClient(cfg Config) (*Client, error) {
 	// Emission stays per-attempt (atomic sequence starts at 1), which is the
 	// only meaningful scope for a client that was never returned.
 	c := &Client{clientRedactor: &clientRedactor{}, events: securityEventEmitter{sink: cfg.SecurityEventSink}}
-	c.clientRedactor.owner = c
+	c.owner = c
 	if err := cfg.Validate(); err != nil {
 		if untrustedBaseURL(cfg) {
 			c.events.emit("url_rejected", "", "rejected", 0, "", 0, 0)
