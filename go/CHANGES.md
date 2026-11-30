@@ -16,7 +16,7 @@ Companion docs in this module:
   [pkg.go.dev](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 The current released version is the `Version` constant in `version.go`
-(`0.11.1`). This file adds no version literal of its own; the coordinated bump
+(`0.12.0`). This file adds no version literal of its own; the coordinated bump
 is enforced across all six version literals by CI.
 
 # Unreleased
@@ -29,6 +29,15 @@ is enforced across all six version literals by CI.
   returned error keeps the generic caller-facing message
   (`unexpected error response from gateway`); nothing upstream-authored rides
   along in it.
+- **PII redaction is now separator-tolerant.** `scrubPII` masks MSISDNs and
+  receipts split by whitespace, hyphens/en-dashes, soft hyphens, zero-width
+  characters or replacement characters (`2547 05912645`, `NLJ7-RT61SV`): the
+  candidate is stripped of separators before the existing shape rules apply.
+  Compacted MSISDNs must still be exactly ten ASCII digits, so short numbers
+  and 14-digit timestamps are untouched; receipt candidates remain
+  letter-dominant, so `2024Q3` and `AG_20191219_000043f` are not masked.
+  Full-width (non-ASCII) digits remain unredacted by design, as before. The
+  redaction marker stays idempotent (a second scrub is a no-op).
 - **New `LimitFromConfig` helper** (`limits.go`). It maps a *plain* `int64`
   config value onto the three-state `ServiceLimits` pointer grammar:
   `LimitFromConfig(0)` and every negative value return `nil` (INHERIT the
