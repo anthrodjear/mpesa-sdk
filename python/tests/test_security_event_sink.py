@@ -440,3 +440,10 @@ def test_no_event_when_no_sink_is_configured():
     with pytest.raises(ValueError, match="untrusted OAuth base_url"):
         TokenManager(FakeSession([]), "https://evil.example", "key", "secret")
     assert col.events == []
+
+
+def test_security_event_fallback_version_matches_package_version():
+    """The import-failure fallback must report the current SDK release."""
+    from mpesa.config import _SDK_VERSION
+
+    assert _SDK_VERSION == mpesa.__version__

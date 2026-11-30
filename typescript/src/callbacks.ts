@@ -30,7 +30,7 @@
  * if (order === undefined) return ack();                   // unknown: ACK, ignore
  * if (result.classify() === ResultClass.SUCCESS) {         // HINT only —
  *   const resp = await client.stkQuery({ checkoutRequestID: result.CheckoutRequestID });
- *   if (resp.ResultCode === "0") settle(order, result.mpesaReceiptNumber(), result.amount());
+ *   if (resp.ResultCode === "0") settle(order, result.mpesaReceiptNumber() ?? "", result.amount() ?? 0);
  * } else {
  *   markPendingReconcile(order); // stkQuery decides; never refund on a hit
  * }

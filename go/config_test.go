@@ -106,11 +106,11 @@ func TestTrustedURLRejectsNonAllowlisted(t *testing.T) {
 	cfg := Config{
 		ConsumerKey:    "k",
 		ConsumerSecret: "s",
-		Environment:    Environment(999), // invalid — BaseURL() returns sandbox URL by default
+		Environment:    Environment(999), // invalid — BaseURL() now fails closed
 	}
-	// Environment(999) still returns the sandbox URL from BaseURL(), so
-	// this passes. The real guard is in the allowlist map itself — verify
-	// that the map contains exactly the two expected entries.
+	// Environment(999) returns "" from BaseURL(), which the allowlist in
+	// Validate rejects. Verify that the map contains exactly the two
+	// expected entries.
 	if len(trustedBaseURLs) != 2 {
 		t.Fatalf("trustedBaseURLs has %d entries, want 2", len(trustedBaseURLs))
 	}

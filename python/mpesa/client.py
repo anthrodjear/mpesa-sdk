@@ -261,9 +261,12 @@ class MpesaClient:
     cookies into every request, so a shared jar would leak cross-request
     state both ways), ``auth`` reset to ``None`` (no ambient credential
     pickup from the caller's session), ``proxies`` snapshotted into a new
-    dict, and ``trust_env`` forced to ``False`` (per the requests docs this
-    stops netrc/env credential and proxy pickup -- the clone only ever
-    talks where the SDK points it). Later mutations of the caller's
+    dict, response ``hooks`` and default ``params`` dropped (fresh empty
+    containers -- no caller hook may observe SDK traffic or retry a
+    payment, no caller query param may ride along), and ``trust_env``
+    forced to ``False`` (per the requests docs this stops netrc/env
+    credential and proxy pickup -- the clone only ever talks where the
+    SDK points it). Later mutations of the caller's
     objects stay invisible here; do not mutate them after first use
     either. The clone is forced ``verify=True`` per the config.py
     contract. Concurrency: TokenManager is fully synchronized; share one
@@ -293,7 +296,7 @@ class MpesaClient:
         passkey is lazily required only by STK Push / STK Query. ``env``
         overrides ``MPESA_ENVIRONMENT`` and accepts the same spellings as
         :meth:`Environment.from_config` (sandbox / production / prod); an
-        empty ``MPESA_ENVIRONMENT`` is treated as unset.
+        empty-after-strip ``MPESA_ENVIRONMENT`` is treated as unset.
         """
         required = (
             ("MPESA_CONSUMER_KEY", "consumer_key"),
@@ -320,8 +323,11 @@ class MpesaClient:
                 "mpesa: missing required env var(s): " + ", ".join(missing))
 
         # Environment.from_config accepts None / sandbox / production / prod,
-        # but NOT "". An empty variable means "unset", so normalize it here.
-        raw = env if env is not None else (os.environ.get("MPESA_ENVIRONMENT") or None)
+        # but NOT "". It already strips/lowercases real spellings, so only
+        # normalize an empty-after-strip value to None here: a blank variable
+        # means "unset" (SANDBOX), not an unknown-environment ValueError.
+        raw = env if env is not None else (
+            (os.environ.get("MPESA_ENVIRONMENT") or "").strip() or None)
         return cls(Config(
             consumer_key=values["consumer_key"],
             consumer_secret=values["consumer_secret"],
@@ -384,6 +390,14 @@ class MpesaClient:
                     self._session.proxies = dict(proxies)
                 except (TypeError, ValueError):
                     self._session.proxies = {}
+            # Drop caller response hooks and default query params entirely.
+            # prepare_request() merges BOTH into every request: a caller
+            # hook would see the injected bearer and the full gateway body
+            # (and could retry a money-moving B2C/B2B POST), while caller
+            # params would append to every Daraja call. Fresh empty
+            # containers keep even the references isolated.
+            self._session.hooks = {}
+            self._session.params = {}
         # Refuse netrc/env pickup on OUR clone only (caller object untouched
         # except where noted above); TLS stays forced on below.
         self._session.trust_env = False

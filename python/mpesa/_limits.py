@@ -22,9 +22,10 @@ Every Daraja-facing reader in this package enforces the SAME 1 MiB bound
   cap loops in both places). Reads at most ``MAX_BODY_BYTES + 1`` bytes
   via ``iter_content`` -- Go ``LimitReader`` parity -- so a gzip bomb
   aborts mid-stream instead of being fully materialised by a pre-read
-  ``.content`` access. An optional monotonic ``deadline`` bounds the TOTAL
-  read time (slowloris defence): the socket's per-read timeout only caps
-  each chunk, a deadline caps the whole body. The socket is released in
+  ``.content`` access. An optional monotonic ``deadline`` marks the TOTAL
+  read budget (slowloris defence): the watchdog cannot interrupt a blocked
+  read, so the per-read socket timeout bounds each wait and the typed
+  TimeoutError may arrive up to one read timeout late. The socket is released in
   ``finally`` so abort paths never leak connections.
 
 Usage::
@@ -92,14 +93,19 @@ def read_capped(response: Any, label: str,
     in ``finally`` -- including the abort path.
 
     An optional monotonic *deadline* (an absolute ``time.monotonic()``
-    instant) adds a REAL total read budget on top of the byte cap. The
-    socket's per-read timeout bounds ONE chunk only: a slowloris peer that
-    trickles sub-timeout bytes can otherwise hold a blocking ``iter_content``
-    call open indefinitely while staying under the byte cap. A watchdog
-    timer closes the response at the deadline, which INTERRUPTS the blocked
-    read; the expired flag is then checked before/after the stream and on
-    any transport exception. ``TimeoutError`` is distinct from the oversize
-    ``ValueError`` so callers never mislabel a timeout as a big body.
+    instant) adds a total read budget on top of the byte cap. The
+    per-read socket timeout bounds ONE blocked read only: a slowloris peer
+    that trickles sub-timeout bytes can keep ``iter_content`` open past the
+    deadline while staying under the byte cap. A watchdog timer MARKS expiry
+    at the deadline and best-effort closes the response; closing from
+    another thread does NOT reliably interrupt a read already blocked in the
+    socket, so the surfaced ``TimeoutError`` can arrive up to roughly one
+    per-read socket timeout after the deadline (bounded overrun -- about 2x
+    when the deadline is short relative to that timeout). The expired flag
+    is checked before/after the stream and on any transport exception, so a
+    raw connection error is surfaced as a typed ``TimeoutError`` instead.
+    ``TimeoutError`` is distinct from the oversize ``ValueError`` so callers
+    never mislabel a timeout as a big body.
 
     Plain ``bytes`` are returned instead of the ``Response`` because
     ``requests.Response.content`` is a getter-only property; callers must
@@ -132,8 +138,11 @@ def read_capped(response: Any, label: str,
     timer: "threading.Timer | None" = None
 
     def _expire() -> None:
-        # Runs on the watchdog thread. Closing the response releases the
-        # socket so a blocked iter_content() read returns/raises promptly.
+        # Runs on the watchdog thread: MARK expiry (seen by _check_deadline
+        # and the exception handler) and best-effort close the response to
+        # release the connection. Closing from another thread does NOT
+        # reliably interrupt a read already blocked in the socket -- the
+        # per-read socket timeout is what bounds that wait.
         nonlocal expired
         expired = True
         try:
@@ -155,8 +164,8 @@ def read_capped(response: Any, label: str,
             timer.daemon = True
             timer.start()
         try:
-            # Bounded chunks keep byte accounting responsive; the watchdog
-            # is what actually interrupts a trickle that blocks one read.
+            # Bounded chunks keep byte accounting responsive; the per-read
+            # socket timeout bounds a blocked read, the watchdog only marks.
             for chunk in response.iter_content(min(MAX_BODY_BYTES + 1, 65536)):
                 _check_deadline()
                 chunks.append(chunk)

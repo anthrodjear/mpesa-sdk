@@ -21,6 +21,6 @@
     "ResponseCode 0 is an acceptance ack, not a payment.",
     "Never auto-fail INDETERMINATE results; reconcile them.",
     "Never place Consumer Key, Consumer Secret, Passkey, Security Credential or callback URL tokens in code examples.",
-    "Security controls are NOT at parity across engines: SPKI pinning is Go-only, Python close() does not erase tokens, and Go has no SDK-side async-result cap. Do not claim identical safety controls."
+    "Security controls are NOT at parity across engines: SPKI pinning is Go-only; Python close() clears the cached bearer, while TypeScript close() aborts in-flight requests and clears the token only for a privately-owned TokenManager (the shared process-wide manager is deliberately left intact); all three engines parse async Results with a 1 MiB pre-parse cap (Go ParseAsyncResultBody, Python AsyncResult.from_json, TypeScript parseAsyncResultBody). Do not claim identical safety controls."
   ]
 }

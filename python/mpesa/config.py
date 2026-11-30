@@ -48,7 +48,7 @@ __all__ = [
 #: Fallback for :func:`_current_sdk_version`, used only if the package
 #: version cannot be resolved. Kept local to avoid a package-import cycle
 #: (``mpesa/__init__.py`` imports Config before defining ``__version__``).
-_SDK_VERSION = "0.9.0"
+_SDK_VERSION = "0.11.0"
 
 
 def _current_sdk_version() -> str:
@@ -228,7 +228,8 @@ class Config:
     Attributes mirror go/config.go: ``now`` injects a clock for tests
     (clients fall back to ``datetime.now(timezone.utc)`` when None);
     ``http_client`` injects a custom ``requests.Session`` (proxies,
-    tracing) -- it is cloned, never mutated, and always inherits the
+    adapter-based tracing) -- it is cloned, never mutated, and drops caller
+    ``hooks``/``params`` on the clone; it always inherits the
     SDK's no-redirects policy; ``limits`` overrides the documented
     per-service amount ceilings (``None`` keeps
     :data:`~mpesa.limits.DEFAULT_TRANSACTION_LIMITS`) and ``track_daily``

@@ -772,6 +772,27 @@ describe("parseAsyncResult", () => {
   });
 });
 
+describe("async-result shape failures use the typed error contract", () => {
+  it("throws MpesaDecodeError from all three entry points (not a raw TypeError)", () => {
+    const flat = { ResultCode: "0", ResultDesc: "ok" };
+    const entries: ReadonlyArray<() => unknown> = [
+      () => parseAsyncResult(flat),
+      () => parseAsyncResultJson(JSON.stringify(flat)),
+      () => parseAsyncResultBody(JSON.stringify(flat)),
+    ];
+    for (const entry of entries) {
+      let caught: unknown;
+      try {
+        entry();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(MpesaDecodeError);
+      expect(caught).not.toBeInstanceOf(TypeError);
+    }
+  });
+});
+
 // ─── Section 13: parseAsyncResultJson (bounded entry) ─────────────────────────
 // SECURITY: never JSON.parse uncapped callback bodies — this entry enforces
 // the 1 MiB cap BEFORE parsing, then delegates to parseAsyncResult, which
@@ -781,7 +802,7 @@ describe("parseAsyncResultJson", () => {
   it("rejects a flat two-field JSON body (forged envelope)", () => {
     expect(() =>
       parseAsyncResultJson('{"ResultCode":"0","ResultDesc":"Completed"}'),
-    ).toThrow(TypeError);
+    ).toThrow(MpesaDecodeError);
   });
 
   it("parses a valid wrapped envelope from a string", () => {
@@ -802,10 +823,10 @@ describe("parseAsyncResultJson", () => {
     expect(result.ResultDesc).toBe("Request cancelled by user");
   });
 
-  it("delegates envelope validation (missing ResultCode throws TypeError)", () => {
+  it("delegates envelope validation (missing ResultCode throws MpesaDecodeError)", () => {
     expect(() =>
       parseAsyncResultJson('{"Result":{"ResultDesc":"x"}}'),
-    ).toThrow(TypeError);
+    ).toThrow(MpesaDecodeError);
   });
 
   it("non-object JSON (null/array) throws MpesaDecodeError, not TypeError", () => {

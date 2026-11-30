@@ -246,7 +246,7 @@ jobs:
           sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
           gitleaks version
 
-      - name: Write gitleaks config (MPESA_* patterns + fixture allowlist)
+      - name: Write gitleaks config (MPESA_* patterns + rule-scoped noise allowlist)
         run: |
           cat > "$RUNNER_TEMP/gitleaks-ci.toml" <<'EOF'
           title = "mpesa-sdk CI secret scan"
@@ -271,21 +271,45 @@ jobs:
           # that happens to start with "test".
           regexes = [
             '''(?i)^(?:your[-_].*|example[-_].*|placeholder[-_].*|sample[-_].*|changeme|dummy|fake|redacted|xxx+|\$\{.*\}|<[^>]+>|\.\.\.)$''',
+            # Deliberately unique fake cache key in a TypeScript lifecycle
+            # test, not a credential. Allowlisting the VALUE on this rule keeps
+            # it suppressed while the rule itself stays active on every path.
+            '''^k-shortcode-only$''',
           ]
 
-          # v8.25+ global allowlist syntax.
+          # v8.25+ allowlist syntax, scoped with `targetRules` (gitleaks v8.30.1).
+          # `targetRules` attaches this allowlist to ONE rule (generic-api-key)
+          # only: verified against v8.30.1 config/config.go, where targetRules
+          # entries are appended to the named rule's Allowlists and never to the
+          # global list. There is deliberately NO `paths` key here. A path
+          # exemption (docs/, examples/, tests/, README/SECURITY, ...) makes
+          # every file under it invisible to the custom MPESA_* rule AND to all
+          # `useDefault` detectors — that is how a real Daraja credential pasted
+          # into docs/apis/stk-push.md escaped the gate in pass 2.
+          #
+          # generic-api-key is the only detector firing on the repo's committed
+          # fake values (50 findings over full history, 40 in the worktree).
+          # Allowlist the exact fake VALUES as anchored, regex-escaped patterns
+          # so the rule stays live on every path: any other value — including a
+          # real credential under docs/, examples/, tests/ or README.md — is
+          # still reported. Derived empirically from the un-exempted
+          # gitleaks v8.30.1 JSON reports (full history + worktree), not guessed.
           [[allowlists]]
-          description = "Public fixtures, docs and test scaffolding hold intentionally fake values"
-          paths = [
-            '''(^|/)contract/fixtures/''',
-            '''(^|/)go/testdata/''',
-            '''(^|/)python/tests/''',
-            '''(^|/)typescript/test/''',
-            '''(^|/)docs/''',
-            '''(^|/)examples/''',
-            '''(^|/)go/[^/]*_test\.go$''',
-            '''(^|/)CODE_REVIEW_REPORT\.md$''',
-            '''(^|/)(README|SECURITY)\.md$''',
+          description = "Exact known fake values + placeholder shapes (generic-api-key only)"
+          targetRules = ["generic-api-key"]
+          regexes = [
+            # Pre-existing placeholder shapes, not credentials.
+            '''(?i)^(?:your[-_].*|example[-_].*|placeholder[-_].*|sample[-_].*|changeme|dummy|fake|redacted|xxx+|\$\{.*\}|<[^>]+>|\.\.\.)$''',
+            # Complete set of unique Secret values from the un-exempted scan.
+            '''^0123456789abcdef$''',
+            '''^174379bfb279f9aa9bdbcf158e97dd71a467cd2e0c893059b10f78e6b72ada1ed2c91920210628092408$''',
+            '''^ABCD234567EFGH$''',
+            '''^bearer\-TOPSECRET\-123$''',
+            '''^bfb279f9aa9bdbcf158e97dd71a467cd2e0c893059b10f78e6b72ada1ed2c919$''',
+            '''^c9SQxWWhmdVRlyh0zh8gZDTkubVF$''',
+            '''^MTc0Mzc5YmZiMjc5ZjlhYTliZGJjZjE1OGU5N2RkNzFhNDY3Y2QyZTBjODkzMDU5YjEwZjc4ZTZiNzJhZGExZWQyYzkxOTIwMjEwNjI4MDkyNDA4$''',
+            '''^NLJ7RT61SV\-key$''',
+            '''^passkey\-9f8e7d6c5b4a$''',
           ]
           EOF
 
@@ -294,9 +318,27 @@ jobs:
         # commits reachable from HEAD with no --log-opts range, which is why
         # checkout above uses fetch-depth: 0. --redact keeps any matched value
         # out of the log. Exit code 2 means leaks were found.
+        #
+        # `--gitleaks-ignore-path` pins two of v8.30.1's three ignore-file
+        # discovery paths to a location that cannot exist in the PR checkout.
+        # The third path is NOT flag-controlled: cmd/root.go's Detector()
+        # unconditionally calls AddGitleaksIgnore(filepath.Join(source,
+        # ".gitleaksignore")) after the flag checks, so a PR-added ignore file
+        # at the checkout root would still suppress every finding. Verified
+        # empirically: with only the flag set, one fingerprint line turned
+        # exit 2 into exit 0. Delete it from the checkout first; gitleaks git
+        # scans committed blobs, so removing the working-tree file does not
+        # alter the scanned history. The repo itself has no .gitleaksignore.
+        # `--ignore-gitleaks-allow` closes the sibling bypass: an inline
+        # `gitleaks:allow` comment added by a PR would otherwise suppress a
+        # finding just as effectively. False positives belong in this config,
+        # which only a commit to this file can change.
         run: |
+          rm -f .gitleaksignore
           gitleaks git \
             --config "$RUNNER_TEMP/gitleaks-ci.toml" \
+            --gitleaks-ignore-path "$RUNNER_TEMP/gitleaks-ignore-does-not-exist" \
+            --ignore-gitleaks-allow \
             --redact \
             --exit-code 2 \
             --verbose \
@@ -394,6 +436,24 @@ jobs:
         # became a pass, so a scanner error was indistinguishable from a clean
         # scan.
         run: bandit -r mpesa/ -ll -f json
+        working-directory: python
+
+      - name: Audit Python dependencies (pip-audit)
+        # Pinned, not bare `pip install pip-audit`, for the same reason as ruff
+        # and bandit: a new release must arrive through a commit here rather
+        # than float into a PR gate. The SDK's runtime deps are ranges in
+        # pyproject.toml (requests>=2.32.4,<3, cryptography>=48.0.1,<51) with no
+        # lockfile, so install exactly what CI resolves, then audit that
+        # installed Python environment. Hard gate: no continue-on-error, no
+        # threshold, and no extra token permission.
+        run: |
+          # The runner's preinstalled setuptools can carry advisories that
+          # have nothing to do with this SDK. Pin a patched build backend
+          # before auditing so the gate reports OUR dependency set only.
+          pip install "setuptools==84.1.0"
+          pip install pip-audit==2.10.1
+          pip install -e ".[dev]"
+          pip-audit
         working-directory: python
 
       - name: Install dependencies (TypeScript)

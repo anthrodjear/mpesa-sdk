@@ -1,7 +1,7 @@
 # mpesa — M-Pesa Daraja SDK (Go engine)
 
 [![Go](https://img.shields.io/badge/Go-1.26.11+-00ADD8?logo=go)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
-[![version](https://img.shields.io/badge/version-0.10.1-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
+[![version](https://img.shields.io/badge/version-0.11.0-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 A dependency-free Go client for the Safaricom **M-Pesa Daraja API** — standard
 library only, no third-party imports. Covers all twelve business endpoint
@@ -121,7 +121,10 @@ func handleSTKEvent(ctx context.Context, key [3]string, raw []byte) {
 			mpesa.STKQueryRequest{CheckoutRequestID: res.CheckoutRequestID})
 		if err == nil && q.ResultCode == "0" && res.AmountMatches(order.Amount) {
 			rcpt := fmt.Sprint(res.MetadataMap()["MpesaReceiptNumber"]) // advisory only
-			paid = settle(order, rcpt, res.Amount())                    // CAS + outbox, below
+			amount, ok := res.Amount()                                  // strict accessor: (int64, bool)
+			if ok {
+				paid = settle(order, rcpt, amount)                       // CAS + outbox, below
+			}
 		}
 	}
 	if !paid {

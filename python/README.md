@@ -2,7 +2,7 @@
 
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python)](https://pypi.org/project/mpesa-daraja-core/)
 
-Python SDK for the Safaricom M-Pesa Daraja API. Zero-config first call: two environment variables and one client.
+Python SDK for the Safaricom M-Pesa Daraja API. One client from the environment; a first STK Push needs four `MPESA_*` variables.
 
 ## Install
 
@@ -29,7 +29,7 @@ resp = client.stk_push(STKPushRequest(
 print(resp.response_code, resp.checkout_request_id)
 ```
 
-`from_env()` requires only `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET`; a missing or whitespace-only value raises `ValueError` naming the variable. `MPESA_SHORTCODE` and `MPESA_PASSKEY` are optional — values are trimmed, and a value that is empty after trimming leaves the field unset until the endpoints that need it raise a field-specific error (the passkey for STK Push/Query, the shortcode for `BusinessShortCode`/`ShortCode`/`PartyA`). `MPESA_ENVIRONMENT` accepts `sandbox` (default), `production` or `prod`; `MpesaClient.from_env("prod")` overrides the variable.
+`from_env()` itself requires only `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET`; a missing or whitespace-only value raises `ValueError` naming the variable. The STK Push quick start above also needs `MPESA_SHORTCODE` and `MPESA_PASSKEY` — set all four before running it. `MPESA_SHORTCODE` and `MPESA_PASSKEY` are optional — values are trimmed, and a value that is empty after trimming leaves the field unset until the endpoints that need it raise a field-specific error (the passkey for STK Push/Query, the shortcode for `BusinessShortCode`/`ShortCode`/`PartyA`). `MPESA_ENVIRONMENT` accepts `sandbox` (default), `production` or `prod`; `MpesaClient.from_env("prod")` overrides the variable.
 
 > Accepted ≠ paid. `response_code == "0"` means the prompt was queued. Settle only after an `stk_query` bound to your stored `checkout_request_id`, and require `result.verify_amount(order_amount)`.
 
@@ -48,6 +48,8 @@ A valid token proves only that the caller knows the URL; it authenticates nothin
 **The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `StkCallbackResult.from_json` only parses and validates.
 
 ```python
+import json
+
 from flask import Flask, request
 from mpesa import ResultClass, STKQueryRequest, StkCallbackResult, callback_token_equal
 
@@ -66,7 +68,7 @@ def stk_callback(token: str):
         result = StkCallbackResult.from_json(raw)
     except ValueError:
         return "", 200  # malformed: ACK, never a 5xx
-    result_code = str(result.classify())                      # result-code class, app-side dedup
+    result_code = result.classify().value                     # "indeterminate" etc. — matches TS String(...)
     key = (result.checkout_request_id, result_code,            # unique key (checkout_request_id,
            result.mpesa_receipt() or "")                       #   result_code, receipt)
     if not events.insert_unique(key, raw_body=raw):           # persist BEFORE any settlement
