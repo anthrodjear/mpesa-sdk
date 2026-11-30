@@ -58,4 +58,4 @@ if not LONG_DESCRIPTION.strip():
 #   setup.py bumped, pyproject forgotten -> the same parity gate fails on the
 #       go/version.go and mpesa/__init__.py literals, and publish-pypi.yml's
 #       "Assert distribution version" (this very call) fails against the tag.
-setup(version="0.11.1")
+setup(version="0.12.0")
