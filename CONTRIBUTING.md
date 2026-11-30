@@ -86,16 +86,15 @@ Rehearse it first with `bump-my-version bump --dry-run --verbose patch`. Run it 
 Then, in this order:
 
 1. Open the bump PR into `develop`; get owner review and all five checks green (`go`, `python`, `typescript`, `security`, `required`).
-2. Promote to `main` with the automated `promote.yml` job — never hand-merge (see [SECURITY.md](SECURITY.md#release-automation)). **Both tags must come from that exact promoted `main` commit.** A tag cut from a stale `main` commit has already broken a release here.
-3. From `main`, run `./scripts/check-release.sh X.Y.Z`. It is read-only: it fails unless the tree is clean, `HEAD` is the real tip of `origin/main`, every literal equals `X.Y.Z`, neither tag exists locally or remotely, and PyPI/npm still report an older version. Then push both tags:
+2. Promote to `main` with the automated `promote.yml` job — never hand-merge (see [SECURITY.md](SECURITY.md#release-automation)). **The tag must come from that exact promoted `main` commit.** A tag cut from a stale `main` commit has already broken a release here.
+3. From `main`, run `./scripts/check-release.sh X.Y.Z`. It is read-only: it fails unless the tree is clean, `HEAD` is the real tip of `origin/main`, every literal equals `X.Y.Z`, neither tag exists locally or remotely, and PyPI/npm still report an older version. Then push **one** tag:
 
    ```sh
    git tag vX.Y.Z
-   git tag go/vX.Y.Z
-   git push origin vX.Y.Z go/vX.Y.Z
+   git push origin vX.Y.Z
    ```
 
-4. CI publishes PyPI and npm from `vX.Y.Z`; Go resolves `github.com/anthrodjear/mpesa-sdk/go` from `go/vX.Y.Z`. Publishing is **tag-only — there is no `workflow_dispatch` trigger** (a manual dispatch would run in the default branch's write-capable cache scope while checking out a caller-selected ref, which CodeQL flags as a cache-poisoning path). The tag push is the explicit owner authorisation.
+4. CI publishes PyPI and npm from `vX.Y.Z`, then the `go-tag` job in `publish-pypi.yml` creates `go/vX.Y.Z` from the **same commit**, idempotently, after verifying `go/version.go` declares that version. Go resolves `github.com/anthrodjear/mpesa-sdk/go` from that tag. Publishing is **tag-only — there is no `workflow_dispatch` trigger** (a manual dispatch would run in the default branch's write-capable cache scope while checking out a caller-selected ref, which CodeQL flags as a cache-poisoning path). The tag push is the explicit owner authorisation.
 
 **Tag names are exact, not stylistic:**
 

@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-The source tree tracks `0.11.0` in all three engines. Published versions are currently staggered: npm `@mpesa-sdk/core` serves `0.11.0`, while PyPI `mpesa-daraja-core` and the Go module still serve `0.10.1`. Completing the release still requires promotion to `main` and the `v0.11.0` / `go/v0.11.0` tags from that exact commit, after which CI publishes PyPI and npm; the Go module becomes available through the `go/vX.Y.Z` tag via the module proxy (owner action), not a publish workflow. Security fixes are applied to the **current source line (`0.11.0`) only** — older released lines do not receive backports.
+The source tree tracks `0.11.0` in all three engines. npm `@mpesa-sdk/core` serves `0.11.0`; PyPI and the Go module may lag until their respective tags are processed. The owner pushes **one** tag, `vX.Y.Z`, from the promoted `main` commit. CI publishes PyPI/npm, and `publish-pypi.yml`'s `go-tag` job then creates `go/vX.Y.Z` from that same commit (after checking `go/version.go`), so the Go module proxy picks up the release without a second manual tag. Security fixes are applied to the **current source line (`0.11.0`) only** — older released lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|
@@ -135,8 +135,9 @@ auto-merged (see above).
   publishing (OIDC, `npm publish --provenance`, environment `npm`); no
   `NPM_TOKEN` is stored in the repository. Both publish workflows require an
   existing `vX.Y.Z` tag and a version equal to the checked-in literals, and
-  skip only on a byte-identical registry artifact. `go/vX.Y.Z` is likewise a
-  deliberate owner action; CI reports registry lag informationally.
+  skip only on a byte-identical registry artifact. `go/vX.Y.Z` is created
+  automatically by the `go-tag` job from the same commit as `vX.Y.Z`; CI
+  reports registry lag informationally.
 
 ## Engine scope of the security controls
 
