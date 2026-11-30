@@ -100,3 +100,23 @@ search = '# Unreleased'
 replace = '''# {new_version} ({now:%Y-%m-%d})
 
 # Unreleased'''
+
+# Non-authoritative copies that previously drifted to 0.9.0 across three
+# bumps. They are part of the single-command bump from now on: the security
+# event sink reports sdkVersion on every event (TS/Python), and the TS test
+# pins that same value. Keep all three together — changing one alone breaks
+# its paired test and leaves telemetry misattributed.
+[[tool.bumpversion.files]]
+filename = "typescript/src/types.ts"
+search = 'const SECURITY_EVENT_SDK_VERSION = "{current_version}";'
+replace = 'const SECURITY_EVENT_SDK_VERSION = "{new_version}";'
+
+[[tool.bumpversion.files]]
+filename = "python/mpesa/config.py"
+search = '_SDK_VERSION = "{current_version}"'
+replace = '_SDK_VERSION = "{new_version}"'
+
+[[tool.bumpversion.files]]
+filename = "typescript/test/security-events.test.ts"
+search = 'const SDK_VERSION = "{current_version}";'
+replace = 'const SDK_VERSION = "{new_version}";'

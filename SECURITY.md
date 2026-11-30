@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-The source tree tracks `0.11.0` in all three engines. Published versions are currently staggered: npm `@mpesa-sdk/core` serves `0.11.0`, while PyPI `mpesa-daraja-core` and the Go module still serve `0.10.1`. Completing the release still requires promotion to `main` and the `v0.11.0` / `go/v0.11.0` tags from that exact commit, after which CI publishes PyPI and Go. Security fixes are applied to the **current source line (`0.11.0`) only** — older released lines do not receive backports.
+The source tree tracks `0.11.0` in all three engines. Published versions are currently staggered: npm `@mpesa-sdk/core` serves `0.11.0`, while PyPI `mpesa-daraja-core` and the Go module still serve `0.10.1`. Completing the release still requires promotion to `main` and the `v0.11.0` / `go/v0.11.0` tags from that exact commit, after which CI publishes PyPI and npm; the Go module becomes available through the `go/vX.Y.Z` tag via the module proxy (owner action), not a publish workflow. Security fixes are applied to the **current source line (`0.11.0`) only** — older released lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|

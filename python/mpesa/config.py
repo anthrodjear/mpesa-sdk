@@ -48,7 +48,7 @@ __all__ = [
 #: Fallback for :func:`_current_sdk_version`, used only if the package
 #: version cannot be resolved. Kept local to avoid a package-import cycle
 #: (``mpesa/__init__.py`` imports Config before defining ``__version__``).
-_SDK_VERSION = "0.9.0"
+_SDK_VERSION = "0.11.0"
 
 
 def _current_sdk_version() -> str:
