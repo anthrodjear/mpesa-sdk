@@ -121,7 +121,10 @@ func handleSTKEvent(ctx context.Context, key [3]string, raw []byte) {
 			mpesa.STKQueryRequest{CheckoutRequestID: res.CheckoutRequestID})
 		if err == nil && q.ResultCode == "0" && res.AmountMatches(order.Amount) {
 			rcpt := fmt.Sprint(res.MetadataMap()["MpesaReceiptNumber"]) // advisory only
-			paid = settle(order, rcpt, res.Amount())                    // CAS + outbox, below
+			amount, ok := res.Amount()                                  // strict accessor: (int64, bool)
+			if ok {
+				paid = settle(order, rcpt, amount)                       // CAS + outbox, below
+			}
 		}
 	}
 	if !paid {

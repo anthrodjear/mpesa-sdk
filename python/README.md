@@ -48,6 +48,8 @@ A valid token proves only that the caller knows the URL; it authenticates nothin
 **The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `StkCallbackResult.from_json` only parses and validates.
 
 ```python
+import json
+
 from flask import Flask, request
 from mpesa import ResultClass, STKQueryRequest, StkCallbackResult, callback_token_equal
 
@@ -66,7 +68,7 @@ def stk_callback(token: str):
         result = StkCallbackResult.from_json(raw)
     except ValueError:
         return "", 200  # malformed: ACK, never a 5xx
-    result_code = str(result.classify())                      # result-code class, app-side dedup
+    result_code = result.classify().value                     # "indeterminate" etc. — matches TS String(...)
     key = (result.checkout_request_id, result_code,            # unique key (checkout_request_id,
            result.mpesa_receipt() or "")                       #   result_code, receipt)
     if not events.insert_unique(key, raw_body=raw):           # persist BEFORE any settlement

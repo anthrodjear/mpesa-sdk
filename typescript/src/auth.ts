@@ -36,6 +36,7 @@ import { ConfigError, TRUSTED_BASE_URLS, normalizeBaseUrl } from "./config.js";
 import { readBodyBounded, bodyTooLargeError } from "./_bounded-read.js";
 import { emitSecurityEvent } from "./types.js";
 import type { OAuthToken } from "./types.js";
+import { assertTLSVerificationEnabled } from "./tls-guard.js";
 
 /**
  * TokenManager secret fields live HERE, never on the instance:
@@ -259,6 +260,10 @@ export class TokenManager {
    * @throws {ConfigError} When baseUrl is not in the trusted allowlist.
    */
   constructor(opts: TokenManagerOptions) {
+    // TokenManager is a public export that mints its own Basic-auth OAuth
+    // leg: it must fail closed on a downgraded TLS configuration too, even
+    // when built by hand without a MpesaClient.
+    assertTLSVerificationEnabled();
     const key = opts.consumerKey;
     const secret = opts.consumerSecret;
 
@@ -588,6 +593,10 @@ export class TokenManager {
    * token, its expiry and the generation, with no `await` in between.
    */
   private async _fetchToken(): Promise<TokenSnapshot> {
+    // Node re-reads NODE_TLS_REJECT_UNAUTHORIZED per connection: re-assert
+    // before the Basic-auth GET so a post-construction downgrade cannot put
+    // consumer credentials on an unverified channel.
+    assertTLSVerificationEnabled();
     const url = `${this._baseUrl}${OAUTH_PATH}`;
     const auth = Buffer.from(
       `${this._consumerKey}:${this._consumerSecret}`,
@@ -629,7 +638,10 @@ export class TokenManager {
       if (contentLength !== null) {
         const claimed = parseInt(contentLength, 10);
         if (Number.isFinite(claimed) && claimed > MAX_BODY_BYTES) {
-          resp.body?.cancel();
+          // A body whose stream already errored rejects cancel(); that
+          // rejection must not become an unhandled rejection after the
+          // typed 413 is delivered (same guard as _bounded-read.ts).
+          void resp.body?.cancel().catch(() => { /* already errored/closed */ });
           emitSecurityEvent("oversize_rejected", {
             service: "oauth", outcome: "rejected", statusCode: 413,
           });

@@ -45,10 +45,11 @@ subset of engines:
 | STK Push `BusinessShortCode` | Go, Python, TypeScript (0.5.1 patch: TS `stkPush` gained the check) | 5–10 ASCII digits |
 | STK Push `PartyB` | Go, TypeScript — **not Python** (`STKPushRequest.validate()` never calls `_shortcode` for `party_b`) | 5–10 ASCII digits |
 | STK Query `BusinessShortCode` | Go, Python, TypeScript | 5–10 digits; Go's model layer treats an EMPTY value as optional, Python's and TS's `validate()` require it (both clients inject the config shortcode first, so the difference is invisible on the client path and visible only to a direct `validate()` call) |
-| B2C `PartyA` | Python only | 5–10 ASCII digits (Go/TS: non-empty only) |
+| B2C `PartyA` | Python and Go | 5–10 ASCII digits (TS: non-empty only; Go enforced in the Unreleased review-fix line) |
 | C2B Register/Simulate `ShortCode` | Python only | 5–10 ASCII digits (Go/TS: injected, unchecked) |
 | TxStatus/Reversal identifier length caps | Python only | ≤ 64 printable chars, identifier types ≤ 12 |
-| QR `Size` digit-length cap | Python only | ≤ 12 ASCII digits (Go/TS: numeric parse only) |
+| QR `Size` digit-length cap | Python, Go, TypeScript | Python/Go ≤ 12 ASCII digits; TS digits-only gate, no length cap |
+| B2C `Occassion` / TxStatus `Occasion` length cap | Python only | ≤ 100 chars (Go/TS: no length gate) |
 | URL port bounds | Go, Python, TypeScript | `0 < port ≤ 65535` (TS rejects `0` since the B2 review fix; `> 65535` via `new URL`) |
 
 Consequence: an over-long or malformed value that is a *local* error in the

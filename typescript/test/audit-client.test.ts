@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MpesaClient } from "../src/client.js";
 import { Config, Environment } from "../src/config.js";
 import { QRTrxCode, TransactionType } from "../src/enums.js";
+import { TokenManager } from "../src/index.js";
 
 const CONSUMER_KEY = "audit-key";
 const CONSUMER_SECRET = "audit-secret";
@@ -195,6 +196,46 @@ describe("TLS-downgrade guard", () => {
     expect(() => new MpesaClient({ config: CONFIG, fetch: fetchMock })).toThrow(
       /NODE_TLS_REJECT_UNAUTHORIZED/,
     );
+  });
+});
+
+describe("TLS-downgrade guard at dispatch time", () => {
+  it("fails a business dispatch when the flag is flipped after construction", async () => {
+    vi.stubEnv("NODE_TLS_REJECT_UNAUTHORIZED", "1");
+    const client = newClient();
+    // Warm the cache so the retry-free second call does NOT enter the OAuth
+    // leg — this exercises the guard immediately before the business POST.
+    await expect(client.stkPush(baseSTKRequest())).resolves.toMatchObject({
+      ResponseCode: "0",
+    });
+    fetchMock.mockClear();
+
+    vi.stubEnv("NODE_TLS_REJECT_UNAUTHORIZED", "0");
+    await expect(client.stkPush(baseSTKRequest())).rejects.toThrow(
+      /NODE_TLS_REJECT_UNAUTHORIZED/,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("fails before the OAuth Basic-auth leg when the flag is flipped after construction", async () => {
+    vi.stubEnv("NODE_TLS_REJECT_UNAUTHORIZED", "1");
+    const client = newClient();
+    vi.stubEnv("NODE_TLS_REJECT_UNAUTHORIZED", "0");
+
+    await expect(client.generateQRCode(baseQRRequest())).rejects.toThrow(
+      /NODE_TLS_REJECT_UNAUTHORIZED/,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("a hand-built public TokenManager fails closed at construction", () => {
+    vi.stubEnv("NODE_TLS_REJECT_UNAUTHORIZED", "0");
+    expect(() => new TokenManager({
+      consumerKey: CONSUMER_KEY,
+      consumerSecret: CONSUMER_SECRET,
+      baseUrl: "https://sandbox.safaricom.co.ke",
+      now: () => FIXED_CLOCK_MS,
+    })).toThrow(/NODE_TLS_REJECT_UNAUTHORIZED/);
   });
 });
 

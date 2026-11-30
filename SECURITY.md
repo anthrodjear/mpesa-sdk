@@ -145,20 +145,23 @@ from this document should treat the table below as the authoritative scope — a
 | Control | Go | Python | TypeScript |
 |---|---|---|---|
 | SPKI certificate pinning (`PinSPKI`, `Config.TLSPinningEnabled`) | ✅ | ❌ absent | ❌ absent |
-| Token memory zeroing / explicit `Close()` | ✅ | ⚠️ `close()` releases the connection pool only — **no token erasure** | ❌ no `close()`, no zeroing |
+| Token memory clearing / explicit `close()` | ✅ `Close()` clears the cached bearer | ✅ `close()` clears the cached bearer and closes the session | ⚠️ `close()` aborts in-flight calls and clears the cached bearer **only for a privately-owned `TokenManager`**; the shared process-wide manager is deliberately left intact for sibling clients |
 | Trusted base-URL allowlist | ✅ `go/config.go` | ✅ `python/mpesa/auth.py` | ✅ `typescript/src/config.ts` **and** `typescript/src/auth.ts` (TypeScript enforces it in both, so a hand-built `TokenManager` cannot bypass it) |
 | OAuth refresh rate limiting (3 failures / 5 s) | ✅ | ✅ | ✅ |
 | SSRF-hardened callback URL validation | ✅ | ✅ | ✅ |
 | Client-side transaction limits (per-transaction ceiling; per-day ceiling opt-in) | ✅ `go/limits.go`, enforced through `ValidateWithLimits` | ✅ `python/mpesa/limits.py`, enforced through each model's `validate()` | ✅ `typescript/src/limits.ts`, enforced through `MpesaClient._enforceLimits` |
 | 1 MiB body cap enforced before parsing — STK callback | ✅ `ParseSTKCallback` | ✅ `StkCallbackResult.from_json` | ✅ `parseSTKCallback` |
-| 1 MiB body cap enforced before parsing — async `Result` envelope | ❌ absent — no SDK-side parse entry point; ingestion is `json.Unmarshal` in your own `ResultURL` handler | ✅ `AsyncResult.from_json` | ✅ `parseAsyncResultJson` / `parseAsyncResultBody` |
+| 1 MiB body cap enforced before parsing — async `Result` envelope | ✅ `ParseAsyncResultBody` (package-level and `Client`-scoped) | ✅ `AsyncResult.from_json` | ✅ `parseAsyncResultJson` / `parseAsyncResultBody` |
 
 **On injected Go transports:** the OAuth leg sends the Consumer Key and Secret as HTTP Basic credentials and every business call sends a bearer token, so an injected `Config.HTTPClient` is part of the trust boundary. By default `NewClient` fails closed: it deep-clones an injected `*http.Transport` (including a separate clone of its `TLSClientConfig`), refuses any reachable transport with `InsecureSkipVerify` set — including one reached through `Unwrap()` or a struct field, and failing closed on a panicking or over-deep chain — and refuses a custom `RoundTripper` whose TLS settings cannot be inspected (for example a wrapper hiding an inner transport behind a func/closure field). The supported approach for proxies, tracing and tests is to configure the underlying `*http.Transport` (`Proxy`, `DialContext`, `RootCAs`, etc.) directly, or expose it through `Unwrap()`/a field so the check can see it; a default refusal names the concrete transport type. For genuinely opaque custom `RoundTripper`s — tracing or service-mesh wrappers and test doubles that cannot expose their inner transport — `Config.AllowOpaqueHTTPTransport` (default `false`) is an explicit power-user escape hatch: setting it lets `NewClient` accept an uninspectable transport, and the caller then guarantees that the wrapper performs proper TLS verification. That guarantee matters because an unverified TLS peer can take the Basic credential or a live bearer and act as the merchant. The flag relaxes **nothing else**: an inspectable transport with `InsecureSkipVerify` is still refused, an insecure process-wide `http.DefaultTransport` is still refused (a nil injected `Transport` uses the SDK's checked transport), the trusted base-URL allowlist still applies, and `Config.TLSPinningEnabled` still refuses custom/wrapped `RoundTripper`s (install `VerifyPeerCertificate` via `mpesa.SPKIVerifier` yourself if you pin your own transport). Prefer an inspectable transport whenever you can — the flag is a last resort, not a configuration shortcut. Mutating the caller's original transport after `NewClient` also cannot weaken TLS on the live client, which uses the SDK's clones.
 
-**On the Python `close()` gap:** `MpesaClient.close()` calls `self._session.close()` and nothing
-more. `TokenManager._token` is left in place, so closing a client does **not** erase the cached
-bearer from memory. Any user needing token erasure on shutdown should scope the client to a
-short-lived process or container.
+**On `close()` semantics (not at parity):** Python's `MpesaClient.close()` clears the cached bearer
+via `TokenManager.clear()` and then closes its session; Go's `Client.Close()` clears the cached
+bearer too. TypeScript's `MpesaClient.close()` marks the client closed, aborts its in-flight requests
+and clears the cached bearer **only when the client owns its `TokenManager` privately** (any injected
+`fetch` / `now` / `timeoutMs` makes it private) — a pure-default client uses a process-wide shared
+`TokenManager` that `close()` deliberately leaves intact for sibling clients. TypeScript's `close()`
+also does not cancel an OAuth refresh already in flight; the closed client will not use its result.
 
 **On the callback-URL guard:** the blocked set (loopback, private, link-local, multicast,
 unique-local, unspecified, IPv6 and `::ffff:`-embedded IPv4 tails, bare `localhost`, embedded
@@ -189,10 +192,11 @@ without bound (fixed in Go for 0.6.0; the three engines now share one rule).
 
 **On the body caps:** the bound is 1 MiB measured in BYTES (UTF-8), applied before any decode, so a
 multi-byte payload cannot slip past a character count. Every engine caps the STK callback body inside
-its own parser. The async `Result` envelope is capped in Python and TypeScript; Go has no SDK-side
-parse entry point for it — your `ResultURL` handler unmarshals the body itself — so there is no
-SDK-side cap to audit there. Bound it yourself, e.g. by wrapping the request body in
-`http.MaxBytesReader` before `json.Unmarshal`, exactly as the callback parsers document.
+its own parser, and the async `Result` envelope too: Go via `mpesa.ParseAsyncResultBody` (also
+`Client.ParseAsyncResultBody`, `go/results.go`), Python via `AsyncResult.from_json`, TypeScript via
+`parseAsyncResultBody` / `parseAsyncResultJson`. All three reject an oversize raw `ResultURL` body
+before decoding. If you bypass the SDK parser and unmarshal the body yourself in your own handler,
+apply the same cap yourself (e.g. `http.MaxBytesReader` before `json.Unmarshal`).
 
 ## Operator detection (opt-in security event sink)
 

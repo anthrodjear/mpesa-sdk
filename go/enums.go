@@ -14,12 +14,20 @@ const (
 	Production
 )
 
-// BaseURL returns the platform root for the environment.
+// BaseURL returns the platform root for the environment. An unrecognised
+// value is REJECTED (empty string), which Config.Validate's trusted-URL
+// allowlist then refuses: a non-Production value must never alias sandbox by
+// default, or a mistyped/out-of-range enum could send live credentials to the
+// test host while appearing valid.
 func (e Environment) BaseURL() string {
-	if e == Production {
+	switch e {
+	case Sandbox:
+		return "https://sandbox.safaricom.co.ke"
+	case Production:
 		return "https://api.safaricom.co.ke"
+	default:
+		return ""
 	}
-	return "https://sandbox.safaricom.co.ke"
 }
 
 // CommandID is the wire CommandID enum string shared by B2C, Transaction

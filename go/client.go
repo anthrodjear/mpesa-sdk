@@ -241,6 +241,9 @@ func hostnameFromURL(rawURL string) string {
 // invalidate each other's cached tokens by design; the 401.003.01 generation
 // guard below absorbs that cross-owner case without a refresh stampede.
 type Client struct {
+	// clientRedactor is embedded as a POINTER so its fmt hooks are promoted
+	// into BOTH the Client and *Client method sets (see its doc comment).
+	*clientRedactor
 	cfg     Config
 	baseURL string
 	http    *http.Client
@@ -347,29 +350,43 @@ func serviceForPath(path string) string {
 	}
 }
 
-// GoString renders a credential-free summary of the client.
+// clientRedactor carries the credential-free fmt hooks for Client. It is
+// embedded as a POINTER (see Client.clientRedactor) so its pointer-receiver
+// methods are promoted into BOTH the Client and *Client method sets.
 //
-// Why this method exists at all: every field of Client is UNEXPORTED, so
-// fmt cannot Interface() the nested Config value and therefore NEVER
-// reaches Config.Format for it — "%+v" on a *Client printed the raw
-// struct fields, i.e. the consumer key, the consumer secret, the passkey
-// AND the cached bearer token (as raw decimal bytes). A live Daraja bearer
-// grants full API access and a leaked consumer secret authenticates every
-// OAuth request, so a plain fmt.Sprintf("%+v", client) on a log line was
-// a credential disclosure.
+// Why a pointer carrier: fmt only calls Formatter/GoStringer when they are in
+// the value's own method set. Hooks declared with a *Client receiver are
+// invisible to a bare Client — fmt.Sprintf("%v", *c), or a struct embedding
+// Client by value — so fmt walks the raw struct fields and prints the nested
+// Config's cleartext ConsumerKey, ConsumerSecret, Passkey and cached bearer
+// token. Declaring the hooks with a VALUE receiver instead would copy
+// Client's sync.RWMutex (a data race that vet's copylocks flags at every
+// call site). Embedding a pointer to this tiny carrier promotes the hooks to
+// both method sets WITHOUT ever copying the lock: fmt intercepts the value
+// form before it can walk a single field.
+type clientRedactor struct {
+	// owner points back to the client being rendered. Set once in NewClient
+	// and never mutated; a zero-value Client has a nil owner and still
+	// renders safely.
+	owner *Client
+}
+
+// GoString renders a credential-free summary of the owning client.
 //
-// The rendering therefore carries NO credential: not the consumer key,
-// not the consumer secret, not the passkey, not the token bytes, not the
-// resolved limits and not the injected *http.Client (whose transport can
-// carry proxy/TLS internals). It keeps only the operational facts a log
-// line actually needs — which host, whether the client is closed, and
-// whether a token is cached.
+// The rendering carries NO credential: not the consumer key, not the
+// consumer secret, not the passkey, not the token bytes, not the resolved
+// limits and not the injected *http.Client (whose transport can carry
+// proxy/TLS internals). It keeps only the operational facts a log line
+// needs — which host, whether the client is closed, and whether a token
+// is cached.
 //
-// The mutable fields are read under c.mu.RLock(). The mutex is never
-// copied: the receiver is a pointer, so the lock is shared, not
-// duplicated (copying it by value would be a data race, and vet would
-// flag it).
-func (c *Client) GoString() string {
+// The mutable fields are read under owner.mu.RLock(). The mutex is shared,
+// never copied, so concurrent refresh cannot race with a render.
+func (r *clientRedactor) GoString() string {
+	if r == nil || r.owner == nil {
+		return "mpesa.Client{redacted}"
+	}
+	c := r.owner
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return fmt.Sprintf("mpesa.Client{baseURL:%q closed:%t cached:%t}",
@@ -377,17 +394,13 @@ func (c *Client) GoString() string {
 }
 
 // Format routes EVERY fmt verb (%v, %+v, %s, %q, ...) through the
-// credential-free form.
-//
-// GoStringer alone is NOT enough: it only covers %#v, while %v and %+v
-// print the raw struct fields. This mirrors Config.Format (go/config.go)
-// for the same reason — an unexported field is never passed to
-// fmt.Formatter, so the nested Config.Format never runs for it.
-//
-// The receiver is a POINTER so that fmt.Sprintf("%+v", client) on a
-// *Client is intercepted at all.
-func (c *Client) Format(f fmt.State, verb rune) {
-	_, _ = fmt.Fprint(f, c.GoString())
+// credential-free form. Promoted onto both Client and *Client by the
+// embedded pointer, so every value form whose fields fmt can reach through
+// an interface is redacted. (A Client value held in an UNEXPORTED field of
+// a third-party struct is skipped by fmt's method dispatch and is outside
+// this guarantee — keep Client in exported or local positions.)
+func (r *clientRedactor) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, r.GoString())
 }
 
 // transportDisablesVerification walks the RoundTripper chain looking for any
@@ -886,7 +899,8 @@ func NewClient(cfg Config) (*Client, error) {
 	// gates below reject the config, so no Client survives to carry the sink.
 	// Emission stays per-attempt (atomic sequence starts at 1), which is the
 	// only meaningful scope for a client that was never returned.
-	c := &Client{events: securityEventEmitter{sink: cfg.SecurityEventSink}}
+	c := &Client{clientRedactor: &clientRedactor{}, events: securityEventEmitter{sink: cfg.SecurityEventSink}}
+	c.clientRedactor.owner = c
 	if err := cfg.Validate(); err != nil {
 		if untrustedBaseURL(cfg) {
 			c.events.emit("url_rejected", "", "rejected", 0, "", 0, 0)

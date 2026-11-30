@@ -1,5 +1,5 @@
 // Callback parsing example using the M-Pesa Daraja SDK: STK callbacks via
-// ParseSTKCallback, async Result envelopes via a plain json.Unmarshal.
+// ParseSTKCallback, async Result envelopes via ParseAsyncResultBody (1 MiB cap).
 //
 // Run from this directory:
 //
@@ -10,7 +10,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -91,11 +90,10 @@ func main() {
 			query.ResultCode.String(), query.ResultDesc)
 	}
 
-	// 3. Async Result (B2C / TxStatus / Reversal / Balance): Go has NO SDK
-	//    Result parser. Unmarshal into mpesa.AsyncResult yourself, after
-	//    enforcing the same 1 MiB body cap in your own handler.
-	var envelope mpesa.AsyncResult
-	if err := json.Unmarshal([]byte(asyncResult), &envelope); err != nil {
+	// 3. Async Result (B2C / TxStatus / Reversal / Balance): use the SDK's
+	//    capped parser — it enforces the same 1 MiB body cap before decoding.
+	envelope, err := mpesa.ParseAsyncResultBody([]byte(asyncResult))
+	if err != nil {
 		log.Fatalf("parse async Result: %v", err)
 	}
 	body := envelope.Result

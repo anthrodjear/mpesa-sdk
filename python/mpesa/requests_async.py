@@ -141,6 +141,12 @@ class B2CPayoutRequest:
         self.party_a = _shortcode("PartyA", self.party_a)
         self.party_b = _phone("PartyB", self.party_b)
         self.remarks = _free_text("B2C Remarks", self.remarks, 100, minimum=2)
+        # Same free-text rule as every other text field in BOTH request
+        # files: trim, reject control runes, cap at the documented 100
+        # characters (docs/apis/b2c.md: optional, 1-100). Empty is allowed
+        # because Occassion is optional (omitted by _clean).
+        self.occassion = _free_text(
+            "B2C Occassion", self.occassion, 100, minimum=0)
         _url("QueueTimeOutURL", self.queue_time_out_url,
              require_https=require_https)
         _url("ResultURL", self.result_url, require_https=require_https)
@@ -223,6 +229,8 @@ class TransactionStatusRequest:
         if self.identifier_type:
             _printable("IdentifierType", self.identifier_type, 12)
         self.remarks = _free_text("Remarks", self.remarks, 100)
+        # docs/apis/transaction-status.md: optional, <=100 (single-s here).
+        self.occasion = _free_text("Occasion", self.occasion, 100, minimum=0)
         _url("ResultURL", self.result_url, require_https=require_https)
         _url("QueueTimeOutURL", self.queue_time_out_url,
              require_https=require_https)
@@ -290,6 +298,9 @@ class ReversalRequest:
         _check_transaction_limit(
             "Reversal Amount", "reversal", self.amount, limits)
         _require("ReceiverParty", self.receiver_party)
+        # Identifier parity with TransactionID / the sync identifiers:
+        # printable only, 64 characters max (no shape normalization).
+        _printable("ReceiverParty", self.receiver_party, 64)
         if self.receiver_identifier_type is not None:
             _printable("ReceiverIdentifierType", self.receiver_identifier_type, 12)
         self.remarks = _free_text(

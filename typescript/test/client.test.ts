@@ -2230,6 +2230,47 @@ describe("Content-Length pre-check", () => {
     expect((caught as MpesaError).statusCode).toBe(413);
   });
 
+  it("a rejecting cancel() on the over-cap path never escapes as an unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      fetchMock.mockImplementation(async (url: string) => {
+        if (new URL(url).pathname === "/oauth/v1/generate") {
+          return jsonResponse(VALID_TOKEN_RESPONSE);
+        }
+        // A body already errored: cancel() rejects with the stream's error.
+        return {
+          status: 200,
+          headers: new Headers({
+            "Content-Type": "application/json",
+            "Content-Length": String(2 * 1024 * 1024),
+          }),
+          body: {
+            cancel: (): Promise<void> => Promise.reject(new Error("cancel failed")),
+          },
+        } as unknown as Response;
+      });
+
+      const client = testClient("https://sandbox.safaricom.co.ke");
+      let caught: unknown;
+      try {
+        await client.stkPush(validSTKPushRequest());
+      } catch (err) {
+        caught = err;
+      }
+      // The caller still gets the typed 413, with no process-level leak.
+      expect(caught).toBeInstanceOf(MpesaError);
+      expect((caught as MpesaError).statusCode).toBe(413);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("passes when Content-Length is within limit", async () => {
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       const path = new URL(url).pathname;
@@ -2455,6 +2496,47 @@ describe("TransactionStatus empty-string defaults", () => {
     });
 
     expect(capturedBody["CommandID"]).toBe(CommandID.TransactionStatusQuery.value);
+  });
+
+  it("omits an empty TransactionID on the wire for untyped JS callers", async () => {
+    let capturedBody: Record<string, unknown> = {};
+
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/oauth/v1/generate") {
+        return jsonResponse(VALID_TOKEN_RESPONSE);
+      }
+      if (init?.body) {
+        capturedBody = JSON.parse(init.body as string);
+      }
+      return jsonResponse({
+        OriginatorConversationID: "o",
+        ConversationID: "AG_1",
+        ResponseCode: "0",
+        ResponseDescription: "ok",
+      });
+    });
+
+    const client = testClient("https://sandbox.safaricom.co.ke");
+    // An untyped JS caller can pass `transactionID: ""`. The XOR gate uses
+    // truthiness, so the payload gate must use the same predicate — Go's
+    // `omitempty` and Python's `_clean` both drop the empty string.
+    const req = {
+      initiator: "testapi",
+      securityCredential: "cred",
+      transactionID: "",
+      originalConversationID: "AG_ORIG_1",
+      partyA: "600992",
+      remarks: "reconcile",
+      resultURL: "https://a.com/r",
+      queueTimeOutURL: "https://a.com/t",
+    };
+    await client.transactionStatus(
+      req as unknown as Parameters<MpesaClient["transactionStatus"]>[0],
+    );
+
+    expect(Object.prototype.hasOwnProperty.call(capturedBody, "TransactionID")).toBe(false);
+    expect(capturedBody["OriginalConversationID"]).toBe("AG_ORIG_1");
   });
 });
 
@@ -3218,6 +3300,43 @@ describe("STK Query payload shape", () => {
       expect(fetchMock).not.toHaveBeenCalled();
     }
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("STK Push: trims a padded shortcode before password derivation and payload", async () => {
+    let capturedBody: Record<string, unknown> = {};
+
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/oauth/v1/generate") {
+        return jsonResponse(VALID_TOKEN_RESPONSE);
+      }
+      if (init?.body) {
+        capturedBody = JSON.parse(init.body as string);
+      }
+      return jsonResponse({
+        MerchantRequestID: "mr",
+        CheckoutRequestID: "ws_CO_1",
+        ResponseCode: "0",
+        ResponseDescription: "ok",
+        CustomerMessage: "ok",
+      });
+    });
+
+    const client = testClient("https://sandbox.safaricom.co.ke");
+    await client.stkPush({
+      ...validSTKPushRequest(),
+      businessShortCode: " 174379 ",
+      partyB: " 999888 ",
+    });
+
+    // Python parity (same as stkQuery): trim ONCE, then use the trimmed
+    // value for both the password and the wire payload.
+    expect(capturedBody["BusinessShortCode"]).toBe("174379");
+    expect(capturedBody["PartyB"]).toBe("999888");
+    const ts = capturedBody["Timestamp"] as string;
+    expect(capturedBody["Password"]).toBe(
+      Buffer.from("174379" + PASSKEY + ts, "utf-8").toString("base64"),
+    );
   });
 
   it("trims a padded businessShortCode override to the trimmed wire value", async () => {

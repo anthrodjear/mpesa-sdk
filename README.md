@@ -35,7 +35,7 @@ All twelve business endpoint families — fifteen calls — are covered (STK Pus
 | `MPESA_CONSUMER_SECRET`| OAuth basic-auth password                             | secret — never log                        |
 | `MPESA_SHORTCODE`      | Default business shortcode                            | injected into requests when you omit it   |
 | `MPESA_PASSKEY`        | STK Push/Query password derivation                    | secret — never log                        |
-| `MPESA_ENVIRONMENT`    | `sandbox` (default) or `production`                   | accepted values differ per engine — see [Choosing the environment](#choosing-the-environment) below |
+| `MPESA_ENVIRONMENT`    | `sandbox` (default), `production` or `prod`           | trimmed and case-insensitive in all three — see [Choosing the environment](#choosing-the-environment) below |
 
 ```dotenv
 # .env.example
@@ -67,10 +67,11 @@ Python instead **fails fast at build time**: a non-numeric, non-finite or non-po
 An empty `MPESA_ENVIRONMENT` (unset, or set to `""`) means **sandbox** in all three engines:
 Go `ConfigFromEnv` maps `""` to `Sandbox`, Python `MpesaClient.from_env` maps an empty
 variable to unset before `Environment.from_config`, and TypeScript `MpesaClient.fromEnv`
-treats a blank value as sandbox. Anything else must name a real environment — Go does not
-trim the variable (a whitespace-only value is an error), Python's `from_env` maps only the
-exact empty string to unset, and TypeScript trims. Explicit **arguments** are never
-defaulted: Python `Environment.from_config("")` and TypeScript `fromEnv("")` both raise.
+treats a blank value as sandbox. Go now trims and lowercases the variable (`NewClientFromEnv`),
+Python treats empty-after-strip as unset, and TypeScript trims/lowercases too — so
+`sandbox`, `production` and `prod` work in all three engines regardless of case or padding.
+Explicit **arguments** are never defaulted: Python `Environment.from_config("")` and
+TypeScript `fromEnv("")` both raise.
 
 Credentials never leak through text rendering: `repr()`/`log_safe()` (Python), `GoString`/`Format` (Go), and `toString()`/`toJSON()`/`logSafe()` (TypeScript) all redact secrets — `consumerSecret`/`passkey` are omitted entirely in all three engines. The `consumerKey` mask keeps first-4/last-4 **anchors** for long keys, but short values render differently per engine: Go emits `""` for an empty value, a fixed `"****"` for 1–8 runes and `first4…last4` (U+2026) for 9+ (`go/config.go` `maskCredential`); Python keeps a same-length `"*"` run for 1–7 characters, `"****"` at exactly 8 and `first4…last4` for 9+ (`python/mpesa/config.py` `_mask_credential`); TypeScript emits a fixed `"****"` for ≤ 8 characters and ASCII `first4...last4` for 9+ (`typescript/src/config.ts`). No engine ever renders the raw key. Log configs freely — but only via those accessors. All three engines now ship a one-call env loader: `MpesaClient.fromEnv()` (TypeScript), `MpesaClient.from_env()` (Python) and `mpesa.NewClientFromEnv()` (Go). Each hard-requires only `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET`, naming a missing (or whitespace-only) variable in its error; `MPESA_SHORTCODE` and `MPESA_PASSKEY` are optional and are enforced lazily by the endpoints that need them (field-specific errors). The manual `Config` path remains available in every engine.
 
@@ -272,6 +273,8 @@ if (q.ResultCode === "0" && result.amountMatches(order.amount)) settle(order); /
 Python has the most convenient parser:
 
 ```python
+import json
+
 from flask import Flask, request
 from mpesa import ResultClass, STKQueryRequest, StkCallbackResult, callback_token_equal
 
@@ -293,7 +296,7 @@ def stk_callback(token: str):
         result = StkCallbackResult.from_json(raw)
     except ValueError:
         return "", 200                                          # malformed: ACK, never 5xx
-    result_code = str(result.classify())                        # result-code class, app-side dedup
+    result_code = result.classify().value                       # "indeterminate" etc. — matches TS String(...)
     key = (result.checkout_request_id, result_code,             # unique key (checkout_request_id,
            result.mpesa_receipt() or "")                        #   result_code, receipt)
     if not events.insert_unique(key, raw_body=raw):             # persist BEFORE any settlement
@@ -384,7 +387,7 @@ async function handleStkEvent(event: { key: string; raw: Buffer }) {
 }
 
 // --- settle() stub: conditional (CAS) transition + outbox — application-side (ADR-010) ---
-function settle(order: Order, receipt: string, amount: number): boolean {
+function settle(order: Order, receipt: string | null, amount: number | null): boolean {
   db.exec("BEGIN IMMEDIATE");                           // CAS + outbox in ONE transaction
   try {
     const updated = db.prepare(
@@ -424,8 +427,10 @@ print(f"{skipped} malformed rows skipped")       # skipped + counted, never fata
 ```
 
 ```go
-var r mpesa.AsyncResult
-json.Unmarshal(body, &r)
+r, err := mpesa.ParseAsyncResultBody(body)       // 1 MiB cap BEFORE decoding
+if err != nil {
+    return                                       // malformed: ACK, never settle
+}
 params := r.Result.Parameters()                  // map[string]string
 receipt := params["TransactionReceipt"]
 segs, skipped := mpesa.ParseBalanceSegments(params["AccountBalance"])
@@ -479,7 +484,9 @@ B2C, Transaction Status, Reversal and Account Balance require an API-operator **
 ```python
 import os
 from pathlib import Path
-from mpesa import security_credential
+from mpesa import MpesaClient, security_credential
+
+client = MpesaClient.from_env()  # credentials from MPESA_*; sandbox by default
 
 cert = Path("assets/certs/SandboxCertificate.cer").read_bytes()   # PEM or DER
 cred = security_credential(cert, os.environ["MPESA_INITIATOR_PASSWORD"])
@@ -606,7 +613,7 @@ catch (err) {
 
 | Guarantee            | Detail                                                                                     |
 |----------------------|--------------------------------------------------------------------------------------------|
-| Default timeout      | 30 s per request; values ≤ 0 are clamped back to 30 s in all three engines                   |
+| Default timeout      | 30 s per request; Go and TypeScript clamp values ≤ 0 back to 30 s; Python refuses a non-positive/non-finite `timeout_seconds` at construction |
 | Response cap         | Bodies larger than **1 MiB** are rejected before any parsing                                 |
 | Redirect refusal     | 307/308-style redirects are never followed (they would replay bodies at an arbitrary host)   |
 | Token caching        | Cached bearer refreshed eagerly and single-flight; a generation guard resolves `401.003.01` across replicas without stampedes, and the failed call is retried once with the fresh token — transparently |
@@ -655,6 +662,11 @@ the engine directory, e.g. `cd go/examples/b2c_payout && go run .`,
 `cd typescript && npm run build && npx tsx examples/b2c_payout.ts` — every
 TypeScript example imports `@mpesa-sdk/core`, whose package `exports` resolve to
 `dist/index.js`, so the `tsc` build (`npm run build`) must run before `npx tsx`.
+
+The `examples/callbacks` files below are parser demos over canned callback bodies — they are not
+HTTP handlers: they do not token-gate a live request, cap its body, dedup, ACK or reconcile. The
+complete HTTP handler patterns live in each engine's README under *Receiving callbacks*
+([Go](go/README.md), [Python](python/README.md), [TypeScript](typescript/README.md)).
 
 | Flow | Go | Python | TypeScript |
 |------|----|--------|------------|
@@ -705,7 +717,7 @@ No. Initiator-based APIs (B2C, Transaction Status, Reversal, Account Balance) en
 
 **Does `MPESA_ENVIRONMENT` behave identically in all three engines?**
 
-No. TypeScript accepts exactly `sandbox` or `production` in the environment variable (`prod` is accepted only as the `fromEnv("prod")` argument); Python accepts `sandbox`/`production`/`prod` after trimming and lowercasing; Go reads no environment variable at all unless you use `NewClientFromEnv()`, which accepts all three spellings. See [Configuration](README.md#configuration).
+No. TypeScript's `MPESA_ENVIRONMENT` accepts `sandbox`, `production` or `prod` (trimmed and lowercased) — `prod` works in the variable as well as in the `fromEnv("prod")` argument. Python accepts `sandbox`/`production`/`prod` after trimming and lowercasing; Go reads no environment variable at all unless you use `NewClientFromEnv()`, which accepts all three spellings. See [Configuration](README.md#configuration).
 
 ## License
 
