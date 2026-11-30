@@ -265,3 +265,43 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: python/dist/
+
+  # The Go engine lives in the /go subdirectory, so the Go module proxy
+  # requires go/vX.Y.Z in addition to the root vX.Y.Z tag. Create it from
+  # the exact same commit after the release succeeds, idempotently. Tags
+  # created with GITHUB_TOKEN do not trigger other workflows, so this cannot
+  # re-enter publishing; the proxy reads the tag directly.
+  go-tag:
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create go/vX.Y.Z tag if absent
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="go/v${VERSION}"
+          ref="refs/tags/${tag}"
+          encoded="go%2Fv${VERSION}"
+
+          if gh api --silent "repos/${GH_REPO}/git/ref/tags/${encoded}" >/dev/null 2>&1; then
+            echo "Tag ${tag} already exists; leaving it untouched (no force update)."
+            exit 0
+          fi
+
+          # Refuse to advertise a Go version the tagged commit does not declare.
+          go_version_file="$(gh api "repos/${GH_REPO}/contents/go/version.go?ref=${SHA}" --jq .content | base64 --decode)"
+          if ! printf '%s\n' "$go_version_file" | grep -Fq "const Version = \"${VERSION}\""; then
+            echo "::error::go/version.go at ${SHA} does not declare ${VERSION}; refusing to create ${tag}" >&2
+            exit 1
+          fi
+
+          gh api --method POST "repos/${GH_REPO}/git/refs" \
+            -f ref="$ref" -f sha="${SHA}" --jq .ref
+          echo "::notice::Created ${tag} -> ${SHA:0:12} for the Go module."
