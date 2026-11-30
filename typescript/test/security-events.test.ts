@@ -49,7 +49,7 @@ export type ClosedSecurityEventShape = Assert<
   Equal<keyof SecurityEvent, (typeof EXPECTED_KEYS)[number]>
 >;
 
-const SDK_VERSION = "0.9.0";
+const SDK_VERSION = "0.11.0";
 // Obviously fake fixture values (never real credentials): the assertions
 // below verify none of them can reach an emitted event.
 const FIXTURE_KEY = "fixture-key-0000";

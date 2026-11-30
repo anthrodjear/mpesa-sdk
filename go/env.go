@@ -49,7 +49,7 @@ func ConfigFromEnv() (Config, error) {
 			"mpesa: missing required env var(s): %s", strings.Join(missing, ", "))
 	}
 
-	switch raw := os.Getenv("MPESA_ENVIRONMENT"); raw {
+	switch raw := strings.ToLower(strings.TrimSpace(os.Getenv("MPESA_ENVIRONMENT"))); raw {
 	case "", "sandbox":
 		cfg.Environment = Sandbox
 	case "production", "prod":

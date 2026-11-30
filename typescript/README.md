@@ -95,7 +95,7 @@ async function handleStkEvent(event: { key: string; raw: Buffer }) {
 }
 
 // --- settle() stub: conditional (CAS) transition + outbox — application-side (ADR-010) ---
-function settle(order: Order, receipt: string, amount: number): boolean {
+function settle(order: Order, receipt: string | null, amount: number | null): boolean {
   db.exec("BEGIN IMMEDIATE");                       // CAS + outbox in ONE transaction
   try {
     const updated = db.prepare(

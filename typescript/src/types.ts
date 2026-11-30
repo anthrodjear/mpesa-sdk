@@ -110,7 +110,7 @@ const _securityEventShapeIsClosed: SecurityEventShapeIsClosed = true;
 void _securityEventShapeIsClosed;
 
 /** Reported on every event; keep in sync with package.json and src/index.ts VERSION. */
-const SECURITY_EVENT_SDK_VERSION = "0.9.0";
+const SECURITY_EVENT_SDK_VERSION = "0.11.0";
 
 let securityEventSequence = 0;
 let securityEventSink: SecurityEventSink | null = null;
@@ -977,20 +977,20 @@ export interface AsyncResultEnvelope {
  * endpoint/version. `ResultCode` is always `string` after coercion for
  * cross-language parity (Go `FlexString`, Python normalizes to `str`).
  *
- * @throws {TypeError} If the body is not an object, the `Result` wrapper is
- *   missing/malformed, or `ResultCode`/`ResultDesc` are absent or not
- *   string/number.
+ * @throws {MpesaDecodeError} If the body is not an object, the `Result`
+ *   wrapper is missing/malformed, or `ResultCode`/`ResultDesc` are absent or
+ *   not string/number (message text unchanged).
  */
 export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
   if (typeof body !== "object" || body === null) {
-    throw new TypeError("mpesa: invalid async result envelope");
+    throw new MpesaDecodeError("mpesa: invalid async result envelope");
   }
   const outer = body as Record<string, unknown>;
   const innerRaw = outer["Result"];
   // SECURITY: the wrapper is mandatory. Without it any attacker who learns
   // the callback URL could POST two fields and pass validation (ADR-010).
   if (!isPlainObject(innerRaw)) {
-    throw new TypeError(
+    throw new MpesaDecodeError(
       "mpesa: invalid async result envelope: missing Result wrapper",
     );
   }
@@ -1001,7 +1001,7 @@ export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
     (typeof rawCode !== "string" && typeof rawCode !== "number") ||
     (typeof rawDesc !== "string" && typeof rawDesc !== "number")
   ) {
-    throw new TypeError("mpesa: invalid async result envelope");
+    throw new MpesaDecodeError("mpesa: invalid async result envelope");
   }
   // Callback scalars are caller-supplied text from an UNSIGNED body. Route
   // them through the shared 4096-char cap (Go `FlexString` / Python
@@ -1051,10 +1051,10 @@ export const MAX_ASYNC_RESULT_BYTES = 1 << 20;
  *   (Content-Length: <byteLen>)`).
  * @throws {MpesaDecodeError} When the body is not valid JSON or not a JSON
  *   object (via {@link decodeJsonObject} — never a raw `SyntaxError`).
- * @throws {TypeError} When the parsed JSON is not a valid envelope — including
- *   a flat, unwrapped body (from {@link parseAsyncResult}). Never treat a
- *   parsed envelope alone as proof of payment: see the pull-verification
- *   hierarchy in SECURITY.md.
+ * @throws {MpesaDecodeError} When the parsed JSON is not a valid envelope —
+ *   including a flat, unwrapped body (from {@link parseAsyncResult}). Never
+ *   treat a parsed envelope alone as proof of payment: see the
+ *   pull-verification hierarchy in SECURITY.md.
  *
  * @example
  * ```ts

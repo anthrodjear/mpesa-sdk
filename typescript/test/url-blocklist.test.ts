@@ -186,3 +186,22 @@ describe("URL gates — whitespace, invalid IP, scalar caps", () => {
     expect(parsed.ResultCode).toBe("0");
   });
 });
+
+describe("callback URLs with an empty authority", () => {
+  // WHATWG special-authority-slashes turns "https:///cb" into
+  // "https://cb/": `new URL(...).hostname` is "cb", so the hostname guard
+  // passes and the callback is accepted. Go/Python reject an empty
+  // authority outright; pin that fail-closed behaviour here.
+  it.each(["https:///cb", "https:///internal.example/cb", "https:/cb"])(
+    "rejects %s with a non-empty-host error before fetch",
+    async (url) => {
+      expect(await expectRejectedBeforeFetch(url)).toMatch(/non-empty host/);
+    },
+  );
+
+  it("rejects a triple-slash URL with credentials before fetch", async () => {
+    // Already refused pre-fix by the credentials gate; keep it pinned so a
+    // future reordering of the authority guards cannot let it through.
+    expect(await expectRejectedBeforeFetch("https:///user:pass@host/")).not.toBe("");
+  });
+});

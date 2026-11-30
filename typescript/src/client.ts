@@ -62,6 +62,7 @@ import {
 } from "./helpers.js";
 import { NotDispatchedError, TokenManager, isNotDispatchedError } from "./auth.js";
 import { readBodyBounded, bodyTooLargeError } from "./_bounded-read.js";
+import { assertTLSVerificationEnabled } from "./tls-guard.js";
 import type {
   STKPushRequest,
   STKQueryRequest,
@@ -602,6 +603,14 @@ function requireURLInner(field: string, value: string, requireHttps = false): vo
   // Reject embedded credentials — mirrors Go `u.User != nil` (any "@" in authority).
   const schemeEnd = value.indexOf("://");
   const authority = (schemeEnd !== -1 ? value.slice(schemeEnd + 3) : value).split(/[/?#]/, 1)[0] ?? "";
+  // WHATWG collapses `https:///cb` AND `https:/cb` to `https://cb/`, so
+  // `u.hostname` alone cannot distinguish an empty authority from a real
+  // host. Require an explicit non-empty raw authority (Go/Python reject an
+  // empty host before parsing).
+  const afterScheme = value.slice(value.indexOf(":") + 1);
+  if (!afterScheme.startsWith("//") || afterScheme.startsWith("///")) {
+    throw new Error(`mpesa: ${field} must have a non-empty host`);
+  }
   if (authority.includes("@") || u.username !== "" || u.password !== "") {
     throw new Error(`mpesa: ${field} must not contain embedded credentials`);
   }
@@ -754,45 +763,13 @@ function requireShortcode(field: string, value: string): string {
  * auth.ts — single implementation, tree-shake friendly).
  */
 
-// ─── TLS verification guard ──────────────────────────────────────────────────
-
-/**
- * Fail-closed construction guard against TLS-downgrade configuration.
- *
- * Node's `NODE_TLS_REJECT_UNAUTHORIZED=0` disables certificate verification
- * for the ENTIRE process, so a machine-in-the-middle could terminate the
- * Daraja HTTPS connection and read the consumer secret / Bearer token. This
- * client never sends credentials over an unverified channel: if the variable
- * is set to a falsy spelling (`"0"`, `"false"`, `""`, `"no"`, `"off"`),
- * construction throws an actionable error instead of proceeding.
- *
- * The check is `typeof process`-guarded so it is a no-op in non-Node
- * runtimes (browsers, Deno, edge workers) where the variable cannot exist.
- * It runs at the very top of the constructor, so BOTH default and injected
- * `fetch` clients are covered — an injected transport cannot opt out of
- * certificate verification either (see `MpesaClientOptions.fetch`).
- */
-function assertTLSVerificationEnabled(): void {
-  if (typeof process === "undefined" || !process.env) return;
-  const raw = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-  if (raw === undefined) return;
-  const normalized = raw.trim().toLowerCase();
-  if (
-    normalized === "" ||
-    normalized === "0" ||
-    normalized === "false" ||
-    normalized === "no" ||
-    normalized === "off"
-  ) {
-    throw new Error(
-      "mpesa: insecure TLS configuration — NODE_TLS_REJECT_UNAUTHORIZED must not " +
-        "disable certificate verification (use \"1\" or leave it unset); refusing " +
-        "to construct a client that would send credentials over an unverified connection",
-    );
-  }
-}
-
 // ─── MpesaClient ──────────────────────────────────────────────────────────────
+
+// The TLS-downgrade guard lives in `./tls-guard.js` (shared with auth.ts —
+// single implementation, cycle-free). It runs both at construction and
+// immediately before each credential-bearing dispatch: Node re-reads
+// `NODE_TLS_REJECT_UNAUTHORIZED` per connection, so a value flipped after
+// construction must still fail closed (see _post and TokenManager).
 
 // ─── Shared token-cache registry ─────────────────────────────────────────────
 
@@ -1586,6 +1563,10 @@ export class MpesaClient {
       try {
         let resp: Response;
         try {
+          // Node re-reads NODE_TLS_REJECT_UNAUTHORIZED for every connection:
+          // a value flipped since construction must never reach a Bearer
+          // dispatch (same guard as the OAuth leg in auth.ts).
+          assertTLSVerificationEnabled();
           resp = await this._fetch(this._baseUrl + path, {
             method: "POST",
             redirect: "error",
@@ -1622,7 +1603,10 @@ export class MpesaClient {
         if (contentLength !== null) {
           const claimed = parseInt(contentLength, 10);
           if (Number.isFinite(claimed) && claimed > MAX_RESPONSE_LEN) {
-            resp.body?.cancel();
+            // A body whose stream already errored rejects cancel(); that
+            // rejection must not become an unhandled rejection after the
+            // typed 413 is delivered (same guard as _bounded-read.ts).
+            void resp.body?.cancel().catch(() => { /* already errored/closed */ });
             emitSecurityEvent("oversize_rejected", {
               service: serviceForPath(path), outcome: "rejected", statusCode: 413,
             });
@@ -1756,17 +1740,11 @@ export class MpesaClient {
     // typo'd or over-long shortcode is a local error here instead of a
     // gateway 500.001.1001. PartyB is the numeric receiving shortcode
     // (stk-push.md), so it takes the same shape, not the MSISDN shape.
-    for (const [field, value] of [["BusinessShortCode", r.businessShortCode],
-                                  ["PartyB", r.partyB]] as const) {
-      const v = (value || "").trim();
-      if (!/^\d{5,10}$/.test(v)) {
-        throw v === ""
-          ? new Error(`mpesa: ${field} is required`)
-          : new Error(
-              `mpesa: ${field} must be 5-10 ASCII digits (got ${v.length} characters)`,
-            );
-      }
-    }
+    // `requireShortcode` returns the TRIMMED value — keep it (Python parity,
+    // stkQuery already does this) so the password AND the payload bind to
+    // the same shortcode that actually goes on the wire.
+    r.businessShortCode = requireShortcode("BusinessShortCode", r.businessShortCode);
+    r.partyB = requireShortcode("PartyB", r.partyB);
 
     // Validate
     requireNonEmpty("BusinessShortCode", r.businessShortCode);
@@ -2267,10 +2245,13 @@ export class MpesaClient {
       QueueTimeOutURL: r.queueTimeOutURL,
       Remarks: r.remarks,
     };
-    if (r.transactionID !== undefined) {
+    // Truthiness gates, NOT `!== undefined`: the XOR check above is a
+    // truthiness check, so an untyped JS caller passing `transactionID: ""`
+    // must not emit BOTH keys (Go `omitempty` / Python `_clean` parity).
+    if (r.transactionID) {
       payload["TransactionID"] = r.transactionID;
     }
-    if (r.originalConversationID !== undefined) {
+    if (r.originalConversationID) {
       payload["OriginalConversationID"] = r.originalConversationID;
     }
     if (r.occasion) {

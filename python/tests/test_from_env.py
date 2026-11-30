@@ -173,6 +173,19 @@ def test_from_env_accepts_environment_spellings(monkeypatch):
         client.close()
 
 
+@pytest.mark.parametrize("blank", ["", " ", "   ", "\t", "\n", " \t\n "])
+def test_from_env_blank_environment_is_treated_as_unset(monkeypatch, blank):
+    """A whitespace-only MPESA_ENVIRONMENT must behave like an unset one:
+    zero-config SANDBOX, never a ValueError (Environment.from_config
+    already strips, so from_env only normalizes empty-after-strip)."""
+    _set_credentials(monkeypatch)
+    monkeypatch.setenv("MPESA_ENVIRONMENT", blank)
+
+    client = MpesaClient.from_env()
+    assert client._cfg.environment.name.lower() == "sandbox"
+    client.close()
+
+
 def test_from_env_argument_overrides_environment_variable(monkeypatch):
     _set_credentials(monkeypatch)
     monkeypatch.setenv("MPESA_ENVIRONMENT", "sandbox")

@@ -845,7 +845,7 @@ func (r *B2CPayoutRequest) ValidateWithLimits(limits TransactionLimits) error {
 	if err := checkPerTransaction(ServiceB2C, r.Amount, limits.limitsFor(ServiceB2C)); err != nil {
 		return err
 	}
-	if err := requireNonEmpty("PartyA", r.PartyA); err != nil {
+	if err := requireShortcode("PartyA", r.PartyA); err != nil {
 		return err
 	}
 	partyB, err := requireMSISDN("PartyB", r.PartyB)
@@ -853,6 +853,9 @@ func (r *B2CPayoutRequest) ValidateWithLimits(limits TransactionLimits) error {
 		return err
 	}
 	r.PartyB = partyB
+	if err := requirePrintable("Remarks", r.Remarks); err != nil {
+		return err
+	}
 	if n := len(strings.TrimSpace(r.Remarks)); n < 2 || n > 100 {
 		return fmt.Errorf("mpesa: B2C Remarks must be 2-100 characters, got %d", n)
 	}
@@ -890,7 +893,10 @@ func (r *TransactionStatusRequest) ValidateWithLimits(limits TransactionLimits) 
 	if err := requireNonEmpty("SecurityCredential", r.SecurityCredential); err != nil {
 		return err
 	}
-	if err := requireNonEmpty("PartyA", r.PartyA); err != nil {
+	if err := requireShortcode("PartyA", r.PartyA); err != nil {
+		return err
+	}
+	if err := requirePrintable("Remarks", r.Remarks); err != nil {
 		return err
 	}
 	if n := len(strings.TrimSpace(r.Remarks)); n < 1 || n > 100 {
@@ -937,6 +943,9 @@ func (r *ReversalRequest) ValidateWithLimits(limits TransactionLimits) error {
 	if err := requireNonEmpty("ReceiverParty", r.ReceiverParty); err != nil {
 		return err
 	}
+	if err := requirePrintable("Remarks", r.Remarks); err != nil {
+		return err
+	}
 	if n := len(strings.TrimSpace(r.Remarks)); n < 2 || n > 100 {
 		return fmt.Errorf("mpesa: Reversal Remarks must be 2-100 characters, got %d", n)
 	}
@@ -958,7 +967,10 @@ func (r *AccountBalanceRequest) Validate() error {
 	if err := requireNonEmpty("SecurityCredential", r.SecurityCredential); err != nil {
 		return err
 	}
-	if err := requireNonEmpty("PartyA", r.PartyA); err != nil {
+	if err := requireShortcode("PartyA", r.PartyA); err != nil {
+		return err
+	}
+	if err := requirePrintable("Remarks", r.Remarks); err != nil {
 		return err
 	}
 	if n := len(strings.TrimSpace(r.Remarks)); n < 1 || n > 100 {
@@ -1055,6 +1067,14 @@ func (r *QRCodeRequest) ValidateWithLimits(limits TransactionLimits) error {
 		}
 	}
 	size := strings.TrimSpace(r.Size)
+	if len(size) == 0 || len(size) > 12 {
+		return fmt.Errorf("mpesa: Size %q must be 1-12 ASCII digits", r.Size)
+	}
+	for _, ch := range size {
+		if ch < '0' || ch > '9' {
+			return fmt.Errorf("mpesa: Size %q must be ASCII digits only", r.Size)
+		}
+	}
 	n, err := strconv.Atoi(size)
 	if err != nil || n <= 0 {
 		return fmt.Errorf("mpesa: Size %q must be a positive integer", r.Size)

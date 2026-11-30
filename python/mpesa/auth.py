@@ -557,7 +557,8 @@ class TokenManager:
             # socket is released in ``finally`` inside read_capped so abort
             # paths never leak it. The monotonic deadline above bounds the
             # TOTAL read: a trickling slowloris body under the byte cap still
-            # raises TimeoutError before the budget expires.
+            # raises a typed TimeoutError, bounded by the per-read socket
+            # timeout (see read_capped's docstring for the mechanism).
             try:
                 body = read_capped(response, "oauth/v1/generate response",
                                    deadline=deadline)
