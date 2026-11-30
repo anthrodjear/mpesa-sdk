@@ -1,9 +1,12 @@
 # 0.11.0 (2026-11-30)
 
-# Unreleased
-
 - **Review findings fixed (all three engines, docs, CI).** Correctness/security: Go client value renders can no longer expose credentials; Go B2C/TxStatus/Balance `PartyA` now enforces shortcode shape, four `Remarks` fields reject control characters, QR `Size` requires ≤12 ASCII digits, out-of-range `Environment` values fail closed, `MPESA_ENVIRONMENT` is trimmed/lowercased; TypeScript rejects `https:///` callback URLs, omits an empty `TransactionID` from XOR payloads, trims shortcodes before password derivation, raises `MpesaDecodeError` from all async-result entry points, and re-checks the TLS-downgrade flag before each credential-bearing dispatch (including hand-built `TokenManager`s); a rejecting `cancel()` on the Content-Length over-cap path can no longer terminate the process; Python clones no longer share caller `hooks`/`params`, bounds the three previously-unbounded free-text fields, treats whitespace-only `MPESA_ENVIRONMENT` as unset, and documents the watchdog's actual mechanism. CI: gitleaks' noise allowlist is now value-scoped to the nine exact documented fake values (no path exemptions, with `.gitleaksignore` and inline-allow suppression neutralised) and a pinned `pip-audit` step gates Python dependencies. Docs: corrected the engine-scope table and several quick-start/typing defects (see the review ledger for per-finding evidence).
 - **Changelog line reference corrected:** the `NotDispatchedError` re-export is at `typescript/src/index.ts:86`.
+- **Release automation:** pushing `vX.Y.Z` now also creates the required `go/vX.Y.Z` module tag from the same commit; npm publishing is idempotent (absent → publish + verify, identical → skip, divergent → warn + skip, registry unavailable → fail).
+
+# Unreleased
+
+_Nothing yet._
 
 # 0.10.1 (2026-11-29)
 
