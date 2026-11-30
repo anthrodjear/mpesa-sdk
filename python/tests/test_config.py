@@ -5,6 +5,7 @@ import dataclasses
 import json
 import pickle
 import sys
+import types
 import typing
 from pathlib import Path
 
@@ -167,10 +168,30 @@ def test_asdict_boundary_is_documented_not_accidental(populated):
     assert raw["consumer_secret"] == SECRET_VALUE
 
 
-def test_pep604_hints_resolve_on_39():
+def test_pep604_hints_resolve_as_unions_with_none():
+    """Optional-field hints must RESOLVE and be a union that includes None.
+
+    Both spellings are accepted on purpose: ``typing.Optional[X]`` reports
+    ``typing.Union`` from ``typing.get_origin`` while the PEP 604
+    ``X | None`` spelling used throughout this module reports
+    ``types.UnionType`` (they compare equal, but they are not the same
+    object). Pinning either one alone would break the moment the spelling
+    was modernised -- which is exactly what happened here -- so the pin
+    tracks the CONTRACT: every optional field resolves out of its string
+    form and admits ``None`` alongside its value type.
+    """
     hints = typing.get_type_hints(Config)
-    assert typing.get_origin(hints["now"]) is typing.Union
-    assert typing.get_origin(hints["http_client"]) is typing.Union
+    for name in ("now", "http_client", "limits", "security_event_sink"):
+        args = typing.get_args(hints[name])
+        assert type(None) in args, name
+        assert typing.get_origin(hints[name]) in (typing.Union,
+                                                  types.UnionType), name
+    # The sink field goes through the module-level TypeAlias, so the alias
+    # must resolve too -- a typo there would leave the hint unresolvable.
+    from mpesa.config import SecurityEventSink
+
+    assert typing.get_args(hints["security_event_sink"]) == (
+        SecurityEventSink, type(None))
 
 
 def test_timeout_seconds_is_float():

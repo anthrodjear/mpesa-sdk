@@ -220,7 +220,11 @@ export function coerceWireString(value: unknown): string | null {
     out = value ? "true" : "false";
   } else if (typeof value === "number") {
     if (!Number.isFinite(value)) return null;
-    out = Number.isInteger(value) ? String(value) : String(value);
+    // One branch, not a dead ternary: `String()` already renders an integral
+    // float without a fractional tail (`3599.0` → `"3599"`) and a
+    // non-integral one verbatim, so both arms of the old
+    // `Number.isInteger(value) ? String(value) : String(value)` were identical.
+    out = String(value);
   } else {
     try {
       out = JSON.stringify(value) ?? "";

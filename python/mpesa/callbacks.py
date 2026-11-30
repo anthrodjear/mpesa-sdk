@@ -118,7 +118,7 @@ class StkCallbackResult:
     _items: tuple[MetadataItem, ...] = field(default=(), repr=False)
 
     @classmethod
-    def from_json(cls, data: "dict | bytes | str") -> "StkCallbackResult":
+    def from_json(cls, data: dict | bytes | str) -> StkCallbackResult:
         """Parse the full envelope. Loud about SHAPE (missing keys raise
         ValueError naming them), tolerant about TYPES and about absent
         CallbackMetadata. Bodies over 1 MiB (UTF-8 bytes) are rejected
@@ -193,10 +193,18 @@ class StkCallbackResult:
         return self._items
 
     def duplicate_keys(self) -> int:
-        """Count of items shadowed by an earlier same-named item."""
-        seen: set[str] = set()
-        return sum(1 for item in self._items
-                   if item.name in seen or seen.add(item.name))
+        """Count of items shadowed by an earlier same-named item.
+
+        Set-length arithmetic rather than a ``seen.add``-in-a-comprehension
+        trick: every item beyond the first occurrence of a name is shadowed,
+        so ``len(items) - len(set(names))`` is exactly that count. Names are
+        always ``str`` (:func:`_item_name` never returns anything else), so
+        they are hashable and the subtraction cannot raise -- and unlike the
+        idiom it replaces, the side effect (``set.add`` inside ``or``) is
+        gone while the returned count and its message are unchanged.
+        """
+        names = [item.name for item in self._items]
+        return len(names) - len(set(names))
 
     @cached_property
     def _metadata_map(self) -> dict[str, Any]:
@@ -222,7 +230,7 @@ class StkCallbackResult:
         """ADR-010 bucket for ``result_code`` (never auto-fail unknowns)."""
         return classify_result_code(self.result_code)
 
-    def amount(self) -> "Decimal | None":
+    def amount(self) -> Decimal | None:
         """Amount as a 2dp :class:`~decimal.Decimal` via the shared
         :func:`coerce_amount`; bools, values above 10**12, non-finite floats,
         non-zero fractions (including sub-cent), surrounding whitespace and
@@ -235,7 +243,7 @@ class StkCallbackResult:
         """
         return coerce_amount(self._metadata_map.get("Amount"))
 
-    def verify_amount(self, expected: "int | Decimal") -> bool:
+    def verify_amount(self, expected: int | Decimal) -> bool:
         """Safe settlement gate: does this callback match YOUR stored amount?
 
         A callback is UNSIGNED and its metadata is ADVISORY, so ``amount()``

@@ -159,7 +159,7 @@ class BalanceSegment:
 
 
 def parse_balance_segments(
-        text: str) -> "tuple[tuple[BalanceSegment, ...], int]":
+        text: str) -> tuple[tuple[BalanceSegment, ...], int]:
     """Split the balance blob (segments joined by '&', fields by '|').
 
     Tolerates trailing separators and unknown extra fields; MALFORMED
@@ -224,7 +224,7 @@ class AsyncResult:
     _reference_items: tuple[ReferenceItem, ...] = field(default=(), repr=False)
 
     @classmethod
-    def from_json(cls, data: "dict | bytes | str") -> "AsyncResult":
+    def from_json(cls, data: dict | bytes | str) -> AsyncResult:
         """Parse ``{"Result": {...}}`` loudly about SHAPE (dotted-path
         errors naming every missing scalar), tolerant about TYPES.
         Bodies over 1 MiB (UTF-8 bytes) are rejected before parsing."""
@@ -350,7 +350,7 @@ class AsyncResult:
         """
         return coerce_str(self._parameter_map.get("TransactionStatus"))
 
-    def amount(self) -> "Decimal | None":
+    def amount(self) -> Decimal | None:
         """TransactionAmount as a 2dp :class:`~decimal.Decimal` via the
         shared :func:`coerce_amount`; bools, values above 10**12,
         non-finite floats, non-zero fractions (including sub-cent),
@@ -365,7 +365,7 @@ class AsyncResult:
         """
         return coerce_amount(self._parameter_map.get("TransactionAmount"))
 
-    def verify_amount(self, expected: "int | Decimal") -> bool:
+    def verify_amount(self, expected: int | Decimal) -> bool:
         """Safe settlement gate mirroring
         :meth:`callbacks.StkCallbackResult.verify_amount`.
 
@@ -375,8 +375,13 @@ class AsyncResult:
         only after binding ``originator_conversation_id`` to that request,
         and settle only on the authoritative ResultCode "0".
         """
-        seen: set[str] = set()
-        if any(p.key in seen or seen.add(p.key) for p in self._parameters):
+        # Set-length arithmetic, not a ``seen.add``-in-a-comprehension trick:
+        # ANY repeated key means the first-wins map is ambiguous, so the gate
+        # must fail closed. Keys are always ``str`` (built with ``str(...)``
+        # in from_json), hence hashable, and the outcome -- False exactly when
+        # a key repeats -- is identical to the side-effecting idiom it replaces.
+        keys = [p.key for p in self._parameters]
+        if len(keys) != len(set(keys)):
             return False
         amount = self.amount()
         if amount is None or amount <= 0:

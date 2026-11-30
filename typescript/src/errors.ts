@@ -10,11 +10,13 @@
  *
  * **ERROR-BODY ISOLATION** (go/errors.go `parseError` parity): a body that
  * is not the envelope at all yields a GENERIC `errorMessage`. The upstream
- * bytes — the raw body, with its status and content type — are handed to
- * the OPT-IN {@link ErrorLogger} and DISCARDED otherwise. Rationale: an
- * exception object is logged by every logger on the call path, so embedding
- * upstream body text here would ship raw gateway payloads off-box (customer
- * MSISDNs, WAF internals) to whatever log sink happens to be configured.
+ * body is handed to the OPT-IN {@link ErrorLogger} as a SANITIZED, byte-capped
+ * and PII-scrubbed diagnostic snippet (see the sink body sanitizer below) and
+ * DISCARDED otherwise. Rationale: an exception object is logged by every
+ * logger on the call path, so embedding upstream body text here would ship
+ * raw gateway payloads off-box (customer MSISDNs, WAF internals) to whatever
+ * log sink happens to be configured — and an opt-in sink is still a sink, so
+ * even that bounded path strips controls, scrubs PII and caps the bytes.
  * Diagnostics are opt-in, never ambient.
  *
  * @packageDocumentation
@@ -22,6 +24,23 @@
 
 /** Per-field cap, in code points (parity: `_MAX_FIELD_CHARS`). */
 const MAX_FIELD_CHARS = 512;
+
+/**
+ * Byte cap for the body handed to the OPT-IN {@link ErrorLogger}, in UTF-8
+ * BYTES (parity: go `maxSnippetBytes` = 200, py `_MAX_SNIPPET_CHARS` = 200).
+ *
+ * The sink exists so a WAF page or HTML error page can be diagnosed without
+ * riding along inside the exception. Without a cap it is a firehose instead:
+ * a hostile/broken gateway can answer a 502 with a 1 MiB body, and whatever
+ * sink the caller wired up (usually the same log pipeline as everything
+ * else) receives all of it. 200 bytes is the snippet size the three engines
+ * already agreed on when this body used to be interpolated into the error
+ * message, so the diagnostic value is unchanged — the blast radius is not.
+ */
+const MAX_SNIPPET_BYTES = 200;
+
+/** Shared encoder for the byte cap — constructed once, not per field. */
+const SNIPPET_ENCODER = new TextEncoder();
 
 /**
  * Caller-facing text for a non-envelope body — verbatim the go/py wording
@@ -35,9 +54,14 @@ const UNPARSEABLE_MESSAGE = "unexpected error response from gateway";
  * mirror of Go's `ErrorLogger` interface (go/errors.go) and Python's
  * `error_logger` callable (python/mpesa/exceptions.py).
  *
- * Receives the RAW upstream body as `(statusCode, contentType, body)`. It is
- * invoked ONLY when the body was not a Daraja error envelope, so this sink is
- * the single place upstream bytes can surface.
+ * Receives `(statusCode, contentType, body)`. It is invoked ONLY when the
+ * body was not a Daraja error envelope, so this sink is the single place
+ * upstream content can surface — and the body it receives is a SANITIZED
+ * diagnostic rendering, not the raw bytes: Cc/Cf/Zl/Zp runes stripped (no
+ * forged log lines), MSISDN/receipt PII scrubbed, capped at
+ * {@link MAX_SNIPPET_BYTES} UTF-8 bytes. Callers that need the untouched
+ * payload (e.g. to persist a WAF page for forensics) must read it at the
+ * transport layer; this sink deliberately trades completeness for safety.
  *
  * A sink that THROWS (synchronously) or whose returned PROMISE REJECTS is
  * swallowed: it must never mask the gateway error the caller has to handle.
@@ -97,6 +121,49 @@ function sanitizeWireString(value: string, limit: number = MAX_FIELD_CHARS): str
 }
 
 /**
+ * Sanitize one raw upstream body for the OPT-IN {@link ErrorLogger}. The
+ * signature stays `(statusCode, contentType, body)`, but the body argument
+ * is no longer the raw bytes — it is a bounded diagnostic rendering:
+ *
+ * 1. **Control/format runes stripped** (Cc/Cf/Zl/Zp) via the same detector
+ *    the envelope fields use — a `\n`, CR, ANSI escape or U+2028 in a body
+ *    otherwise forges extra log lines in whatever sink rendered it.
+ * 2. **MSISDN / receipt PII scrubbed** via the existing
+ *    {@link scrubPiiFromMessage}. It runs BEFORE the byte cap so a
+ *    complete identifier straddling the cap is redacted, not truncated
+ *    into an 11-digit fragment that no longer matches the pattern.
+ *    Stripping first also matters on its own: a body that smuggles
+ *    `2547\u000712345678` yields `254712345678` once controls are gone,
+ *    and only then is the scrub able to see and mask it.
+ * 3. **UTF-8 bytes capped** at {@link MAX_SNIPPET_BYTES}. The cap counts
+ *    BYTES, not code points, so a body of 4-byte emoji cannot overshoot
+ *    the log budget the way a code-point cap would, and the walk breaks
+ *    before splitting a code point (never a half character at the edge).
+ *
+ * The raw bytes still never reach the returned {@link MpesaError} — this
+ * bounded string is the ONLY upstream content that can leave the process
+ * through the error path, and only when the caller opted in.
+ */
+function sanitizeLoggerBody(body: string | Uint8Array): string {
+  const text = typeof body === "string"
+    ? body : new TextDecoder("utf-8", { ignoreBOM: true }).decode(body);
+  let stripped = "";
+  for (const ch of text) {
+    if (!isControlCodePoint(ch.codePointAt(0)!)) stripped += ch;
+  }
+  const scrubbed = scrubPiiFromMessage(stripped);
+  let out = "";
+  let bytes = 0;
+  for (const ch of scrubbed) {
+    const size = SNIPPET_ENCODER.encode(ch).length;
+    if (bytes + size > MAX_SNIPPET_BYTES) break;
+    out += ch;
+    bytes += size;
+  }
+  return out;
+}
+
+/**
  * Lenient envelope-field coercion: strings pass through, numbers become
  * decimal strings, booleans become their JSON text ("true"/"false"), and
  * everything else (null, arrays, objects) counts as absent.
@@ -113,15 +180,44 @@ function coerceEnvelopeField(value: unknown): string {
 }
 
 /**
+ * The separator set a malformed, log-formatted or lossy-decoded gateway
+ * echo can insert INSIDE an identifier — character-for-character the set
+ * inside Python's `_SEPARATORS` class and Go's `piiSeparatorClass`
+ * (go/pii.go): whitespace (including the C1 NEL, the \x1c-\x1f information
+ * separators, NBSP, the U+2000–U+200A and U+3000 space runs and the
+ * U+2028/U+2029 line and paragraph separators), soft hyphen (U+00AD),
+ * zero-width characters (ZWSP/ZWNJ/ZWJ), the Unicode replacement character
+ * (U+FFFD — what a lossy UTF-8 decode emits for invalid bytes) and hyphen
+ * variants (U+2010/U+2011 plus ASCII `-`).
+ *
+ * A separator is never PII itself — an MSISDN or receipt SPLIT by one is
+ * still one identifier — but it is not part of the identifier either: the
+ * compacted token must still satisfy the digit, letter and length rules
+ * below, so "254 379", a 14-digit timestamp, a service name or an opaque
+ * lowercase key never masks.
+ */
+const PII_SEPARATOR_CLASS =
+  "[\\t\\n\\v\\f\\r \\x1c-\\x1f\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u00ad\\ufffd\\u200b\\u200c\\u200d\\u2010\\u2011-]";
+
+/**
  * Gateway `errorMessage` text sometimes echoes caller PII — a payer MSISDN
- * (`2547…` / `2541…` / `07…` / `01…`) or an M-Pesa receipt token. An
- * exception object is logged by every logger on the call path, so those
- * identifiers must never reach `MpesaError.message` (or the `errorMessage`
- * property callers log).
+ * (`2547…` / `2541…` / `07…` / `01…`) or an M-Pesa receipt token, possibly
+ * SPLIT by a separator on its way through a log-formatting or broken-UTF-8
+ * hop (`2547 05912645`, `NLJ7-RT61SV`). An exception object is logged by
+ * every logger on the call path, so those identifiers must never reach
+ * `MpesaError.message` (or the `errorMessage` property callers log).
  *
  * ONLY `errorMessage` is scrubbed: the HTTP status, gateway error code and
- * requestId are trace handles and stay byte-for-byte untouched; the raw
- * upstream body remains available only through the opt-in `ErrorLogger`.
+ * requestId are trace handles and stay byte-for-byte untouched; the upstream
+ * body surfaces only as a scrubbed, capped snippet through the opt-in
+ * `ErrorLogger`.
+ *
+ * Separator tolerance (Go `pii.go` and Python `_redaction.py` parity): an
+ * optional {@link PII_SEPARATOR_CLASS} character may sit between any two
+ * characters of an identifier. The compacted MSISDN is still exactly TEN
+ * ASCII digits, so "254 379" and 14-digit timestamps never mask; every
+ * digit class is ASCII, so a full-width MSISDN stays unredacted by design
+ * (the same rejection Go and Python implement).
  *
  * The leading `(^|[^0-9])` group is a DIGIT boundary, not a word boundary:
  * embedded numbers (`ref254712345678end`) are still PII and must be masked,
@@ -129,14 +225,74 @@ function coerceEnvelopeField(value: unknown): string {
  * 14-digit `YYYYMMDDHHMMSS` timestamp. The boundary character is preserved
  * in the replacement (Go `pii.go` `${1}[REDACTED]` parity).
  */
-const MSISDN_IN_TEXT_RE = /(^|[^0-9])(0[17]\d{8}|254[17]\d{8}|\+254[17]\d{8})/g;
-/** Uppercase alnum receipt shape (e.g. `NLJ7RT61SV`): ≥2 letters, a digit, 7-20 chars. */
-const RECEIPT_IN_TEXT_RE = /\b(?=[A-Z0-9]{7,20}\b)[A-Z]{2,6}\d[A-Z0-9]{3,14}\b/g;
+const MSISDN_IN_TEXT_RE = new RegExp(
+  "(^|[^0-9])(" +
+    `0[17](?:${PII_SEPARATOR_CLASS}?[0-9]){8}` +
+    `|254[17](?:${PII_SEPARATOR_CLASS}?[0-9]){8}` +
+    `|\\+254[17](?:${PII_SEPARATOR_CLASS}?[0-9]){8}` +
+  ")",
+  "g",
+);
+
+/**
+ * Wide receipt-shaped CANDIDATE (Python `_RECEIPT_RE` parity): an
+ * uppercase-alphanumeric run of 6-20 characters with an optional
+ * {@link PII_SEPARATOR_CLASS} character between any two characters
+ * (`NLJ7RT61SV`, `NLJ7-RT61SV`, `NLJ7\u200bRT61SV`), delimited by
+ * NON-alphanumeric boundaries so a run inside a longer word is not a
+ * candidate. This net alone redacts nothing: {@link maskReceiptCandidates}
+ * compacts the match and applies the real rule, so plain uppercase words,
+ * short service names, quarter values (`2024Q3`), all-digit runs
+ * (shortcodes, amounts, timestamps), dotted error codes (401.003.01) and
+ * lowercase opaque keys (`AG_20191219_000043f`) are all returned verbatim.
+ */
+const RECEIPT_CANDIDATE_RE = new RegExp(
+  `(?<![A-Za-z0-9])[A-Z0-9](?:${PII_SEPARATOR_CLASS}?[A-Z0-9]){5,19}(?![A-Za-z0-9])`,
+  "g",
+);
+
+/** The separator class alone, for compacting a candidate before checking it. */
+const RECEIPT_SEPARATOR_RE = new RegExp(PII_SEPARATOR_CLASS, "g");
+
+/**
+ * Mask receipt-shaped runs out of `value`, tolerating a separator join.
+ *
+ * A candidate is masked only when it COMPACTS to a real M-Pesa receipt
+ * token: 7-20 characters carrying at least two ASCII letters AND one ASCII
+ * digit, and LETTER-DOMINANT (more letters than digits). The compacted
+ * token is uppercase-alnum only, so length and the letter/digit census are
+ * plain code-point counts.
+ *
+ * The letter dominance mirrors what Python's `_mask_receipt` does plus one
+ * guard it does not (yet) apply: it keeps an amount with a currency word
+ * glued on by a separator (`250000 KES` → 3 letters, 6 digits) out of the
+ * redactor. This engine routes hand-raised limit diagnostics through
+ * `MpesaError` (unlike Python, whose limit errors bypass `scrub_text`), and
+ * the ceilings are the diagnostic value of those messages. Letter-dominant
+ * is also what every historical rule in the three engines enforced
+ * (TypeScript's 2-6 leading letters, Go's 2-4): a receipt is a letter-led
+ * token, never a bare digit run.
+ */
+function maskReceiptCandidates(value: string): string {
+  return value.replace(RECEIPT_CANDIDATE_RE, (candidate: string) => {
+    const compact = candidate.replace(RECEIPT_SEPARATOR_RE, "");
+    if (compact.length < 7 || compact.length > 20) return candidate;
+    let letters = 0;
+    let digits = 0;
+    for (let i = 0; i < compact.length; i++) {
+      const code = compact.charCodeAt(i);
+      if (code >= 0x41 && code <= 0x5a) letters += 1;
+      else if (code >= 0x30 && code <= 0x39) digits += 1;
+      else return candidate; // not uppercase-alnum once compacted
+    }
+    return letters >= 2 && digits >= 1 && letters > digits ? "[REDACTED]" : candidate;
+  });
+}
 
 export function scrubPiiFromMessage(value: string): string {
-  return value
-    .replace(MSISDN_IN_TEXT_RE, (_match, boundary: string) => `${boundary}[REDACTED]`)
-    .replace(RECEIPT_IN_TEXT_RE, "[REDACTED]");
+  return maskReceiptCandidates(
+    value.replace(MSISDN_IN_TEXT_RE, (_match, boundary: string) => `${boundary}[REDACTED]`),
+  );
 }
 
 /** Render the shared single-line form (go/py parity): `mpesa: HTTP n <msg> [<code>] requestId=<id>`. */
@@ -282,10 +438,11 @@ export class MpesaError extends Error {
  * @param statusCode - HTTP status of the failed response.
  * @param body - Raw response body; NEVER interpolated into the error.
  * @param contentType - Response `Content-Type` (diagnostics only).
- * @param errorLogger - OPT-IN sink for the raw upstream body, invoked ONLY
- *   when the body was not a Daraja error envelope. A sink that THROWS
- *   (synchronously) or whose returned PROMISE REJECTS is swallowed — it
- *   must never mask the gateway error.
+ * @param errorLogger - OPT-IN sink for upstream diagnostics, invoked ONLY
+ *   when the body was not a Daraja error envelope. It receives a sanitized,
+ *   byte-capped, PII-scrubbed rendering of the body — never the raw bytes.
+ *   A sink that THROWS (synchronously) or whose returned PROMISE REJECTS is
+ *   swallowed — it must never mask the gateway error.
  * @returns The typed error; never throws.
  *
  * @example Hostile gateway body → generic message, body only via the sink:
@@ -316,8 +473,11 @@ export class MpesaError extends Error {
     }
     // Not an envelope: the upstream bytes leave ONLY through the opt-in sink.
     if (errorLogger !== undefined) {
+      // Sanitized BEFORE the sink sees it: control/format runes stripped,
+      // MSISDN/receipt PII scrubbed, capped at MAX_SNIPPET_BYTES UTF-8
+      // bytes. The returned error still carries none of the body.
       try {
-        const outcome: unknown = errorLogger(statusCode, contentType, body);
+        const outcome: unknown = errorLogger(statusCode, sanitizeWireString(contentType), sanitizeLoggerBody(body));
         // An ASYNC sink returns a promise. The try/catch above only catches
         // a SYNCHRONOUS throw, so a rejected sink promise would otherwise
         // become an unhandled rejection -- which TERMINATES the Node

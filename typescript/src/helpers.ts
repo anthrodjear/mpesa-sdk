@@ -26,8 +26,7 @@
  * @packageDocumentation
  */
 
-import { randomBytes, constants } from "node:crypto";
-import { X509Certificate, publicEncrypt } from "node:crypto";
+import { constants, publicEncrypt, randomBytes, X509Certificate } from "node:crypto";
 
 // ---------------------------------------------------------------------------
 // EAT timezone constants
@@ -145,7 +144,7 @@ export function normalizePhone(raw: string): string {
   // Trim edges, then strip junk mid-string
   let stripped = raw.trim();
   for (const ch of [" ", "-", "(", ")"]) {
-    stripped = stripped.split(ch).join("");
+    stripped = stripped.replaceAll(ch, "");
   }
 
   // Normalize prefix

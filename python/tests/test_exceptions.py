@@ -14,7 +14,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mpesa.coercion import coerce_str
-from mpesa.exceptions import MpesaError, _envelope_value
+from mpesa.exceptions import (
+    _MAX_SNIPPET_CHARS,
+    MpesaError,
+    _diagnostic_body,
+    _envelope_value,
+)
 
 ENVELOPE = (
     b'{"requestId":"43169-3253970-1","errorCode":"500.001.1001",'
@@ -285,3 +290,187 @@ def test_non_finite_float_member_counts_as_absent():
         assert err.error_code is None, literal
         assert err.request_id == "r-1"
         assert err.error_message == "boom"
+
+
+# ---------------------------------------------------------------------------
+# The opt-in error_logger sink: sanitize BEFORE the handoff
+# ---------------------------------------------------------------------------
+
+
+def test_error_logger_body_strips_control_and_newline_injection():
+    """A hostile body must not carry newlines/escapes into the log sink.
+
+    The sink is developer-facing, but it is still a LOG SINK: a gateway
+    WAF page can smuggle CRLF, ANSI colour runs, an OSC window-title
+    escape, NUL/DEL bytes and zero-width/paragraph separators, and every
+    one of them would inject forged log lines (or corrupt the viewer) in
+    whatever the caller configured. Control/format runes are stripped
+    before the handoff, and the harmless text survives for diagnostics.
+    """
+    hostile = (
+        b"first line\r\n"
+        b"\x1b[31mRED\x1b[0m"
+        b"\x00\x07\x7f"
+        b"\x1b]0;window-title\x07"
+    ) + "zwsp\u200bsep\u2028end".encode("utf-8")
+    seen: list[tuple] = []
+
+    def sink(status_code, content_type, body):
+        seen.append((status_code, content_type, body))
+
+    err = MpesaError.from_response(502, hostile, "text/html; charset=utf-8",
+                                   error_logger=sink)
+    assert len(seen) == 1
+    status_code, content_type, body = seen[0]
+    assert (status_code, content_type) == (502, "text/html; charset=utf-8")
+    assert isinstance(body, bytes)           # signature is unchanged
+    text = body.decode("utf-8")
+    for forbidden in ("\r", "\n", "\x1b", "\x00", "\x07", "\x7f",
+                      "\u200b", "\u2028"):
+        assert forbidden not in text, forbidden
+    for kept in ("first line", "RED", "window-title"):
+        assert kept in text
+    # The typed error is untouched by the diagnostics path.
+    assert err.status_code == 502
+    assert err.error_message == "unexpected error response from gateway"
+
+
+def test_error_logger_body_is_capped_at_the_snippet_limit():
+    """An unbounded body must reach the sink capped at the snippet limit."""
+    seen: list[tuple] = []
+    big = b"<html>" + b"A" * 5000 + b"</html>"
+
+    def sink(status_code, content_type, body):
+        seen.append((status_code, content_type, body))
+
+    MpesaError.from_response(502, big, "text/html", error_logger=sink)
+    assert len(seen) == 1
+    (status_code, content_type, body), = seen
+    assert len(body) == _MAX_SNIPPET_CHARS
+    assert body == b"<html>" + b"A" * (_MAX_SNIPPET_CHARS - 6)
+
+
+def test_diagnostic_body_caps_bytes_on_a_rune_boundary():
+    """The snippet cap is counted in BYTES (Go ``maxSnippetBytes`` parity).
+
+    A 300-rune body of two-byte runes must return exactly
+    ``_MAX_SNIPPET_CHARS`` bytes with the straddling rune DROPPED, not cut
+    in half -- a half-rune tail would be undecodable garbage in the sink.
+    """
+    body = _diagnostic_body(("é" * 300).encode("utf-8"))
+    assert len(body) == _MAX_SNIPPET_CHARS
+    assert body == ("é" * 100).encode("utf-8")
+    body.decode("utf-8")                      # no rune was sliced
+
+
+def test_error_logger_body_scrubs_msisdn_and_receipt():
+    """Customer MSISDNs and receipt tokens are masked before the sink.
+
+    A gateway page often echoes the payer's number and the transaction
+    receipt back inside the body. The developer who opted in to log
+    diagnostics did not thereby opt in to writing customer PII, so the
+    same scrubber as the exception text runs over the snippet first.
+    """
+    body = (b'{"reason":"payer 254712345678 receipt NLJ7RT61SV '
+            b'failed to pay"}')
+    seen: list[tuple] = []
+
+    def sink(status_code, content_type, body):
+        seen.append((status_code, content_type, body))
+
+    err = MpesaError.from_response(502, body, "application/json",
+                                   error_logger=sink)
+    assert len(seen) == 1
+    (status_code, content_type, logged), = seen
+    assert b"254712345678" not in logged
+    assert b"NLJ7RT61SV" not in logged
+    assert logged.count(b"[REDACTED]") == 2
+    assert b"payer" in logged                   # diagnostics stay useful
+    # The typed error itself is unchanged by the scrub.
+    assert err.status_code == 502
+    assert err.error_code is None
+    assert err.error_message == "unexpected error response from gateway"
+
+
+def test_error_logger_scrubs_pii_before_applying_the_byte_cap():
+    """Masking runs BEFORE truncation, so a straddling token cannot leak.
+
+    The MSISDN starts at byte 194 and the cap is 200 bytes: mask-then-cap
+    replaces the whole identifier with ``[REDACTED]`` before truncation, while
+    cap-then-mask would keep the first six payer digits and half-expose them.
+    """
+    body = b"X" * 194 + b" 254712345678"
+    seen: list[tuple] = []
+
+    def sink(status_code, content_type, body):
+        seen.append((status_code, content_type, body))
+
+    MpesaError.from_response(502, body, "text/plain", error_logger=sink)
+    assert len(seen) == 1
+    (status_code, content_type, logged), = seen
+    assert b"2547" not in logged
+    assert logged.endswith(b"[REDA")
+    assert len(logged) <= _MAX_SNIPPET_CHARS
+
+
+@pytest.mark.parametrize("boom", [RuntimeError, ValueError, TypeError])
+def test_error_logger_that_raises_still_returns_the_typed_error(boom):
+    """A broken sink must never mask the error -- for any Exception type."""
+
+    def exploding_sink(status_code, content_type, body):
+        raise boom("sink is down")
+
+    err = MpesaError.from_response(503, b"<html>gateway down</html>",
+                                   "text/html", error_logger=exploding_sink)
+    assert err.status_code == 503
+    assert err.error_code is None
+    assert err.request_id is None
+    assert err.error_message == "unexpected error response from gateway"
+    assert "gateway down" not in str(err)
+
+
+def test_nil_error_logger_stays_silent():
+    """No sink configured: diagnostics are discarded, nothing is stashed."""
+    page = b"<html><body>Request blocked by WAF</body></html>"
+    err = MpesaError.from_response(502, page, "text/html; charset=utf-8")
+    assert err.status_code == 502
+    assert err.error_code is None
+    assert err.error_message == "unexpected error response from gateway"
+    # Nothing leaked onto the instance: same attributes as an error built
+    # with no response context at all.
+    assert vars(err) == vars(MpesaError.from_response(502, page))
+    explicit_nil = MpesaError.from_response(502, page,
+                                            "text/html; charset=utf-8",
+                                            error_logger=None)
+    assert vars(explicit_nil) == vars(err)
+
+
+def test_envelope_response_never_invokes_the_error_logger():
+    """The sink is for NON-envelope bodies only; fields stay untouched."""
+    seen: list[tuple] = []
+
+    def sink(status_code, content_type, body):
+        seen.append((status_code, content_type, body))
+
+    err = MpesaError.from_response(400, ENVELOPE, "application/json",
+                                   error_logger=sink)
+    assert seen == []
+    assert err.status_code == 400
+    assert err.error_code == "500.001.1001"
+    assert err.request_id == "43169-3253970-1"
+    assert err.error_message == "[MerchantValidate] - Wrong credentials"
+
+
+def test_logger_diagnostics_do_not_leak_into_the_exception():
+    """Configuring the sink changes nothing the caller can observe."""
+    page = b"<html><body>Request blocked by WAF</body></html>"
+    seen: list[tuple] = []
+
+    def sink(status_code, content_type, body):
+        seen.append((status_code, content_type, body))
+
+    err = MpesaError.from_response(502, page, "text/html; charset=utf-8",
+                                   error_logger=sink)
+    assert len(seen) == 1
+    assert vars(err) == vars(
+        MpesaError.from_response(502, page, "text/html; charset=utf-8"))

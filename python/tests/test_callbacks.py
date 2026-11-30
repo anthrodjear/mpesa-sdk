@@ -216,6 +216,42 @@ def test_duplicate_keys_zero_baseline():
     assert _meta_result(b'{"Name":"Amount","Value":5}').duplicate_keys() == 0
 
 
+def test_duplicate_keys_counts_every_shadowed_item():
+    """The COUNT is "shadowed items", not "is there a collision".
+
+    ``duplicate_keys`` used to accumulate a ``seen`` set inside the
+    comprehension that filtered it (``item.name in seen or
+    seen.add(item.name)``); the behaviour-neutral rewrite is
+    ``len(names) - len(set(names))``. That arithmetic only stays correct
+    if EVERY shadowed occurrence is counted, so three same-named items
+    must report 2 -- matching Go's ``DuplicateKeys``, which counts
+    shadowed entries rather than colliding names (go/callbacks.go).
+    """
+    res = _meta_result(b'{"Name":"Amount","Value":1},'
+                       b'{"Name":"Amount","Value":2},'
+                       b'{"Name":"Amount","Value":3}')
+    assert res.duplicate_keys() == 2
+    # The first-wins map is ambiguous, so the settlement gate still fails.
+    assert res.amount() == 1.0
+    assert res.verify_amount(1) is False
+
+
+def test_duplicate_keys_mixed_repeats_and_absent_metadata():
+    """5 items over 2 distinct names shadow 3; no metadata shadows none."""
+    res = _meta_result(b'{"Name":"Amount","Value":1},'
+                       b'{"Name":"Receipt","Value":"r"},'
+                       b'{"Name":"Amount","Value":2},'
+                       b'{"Name":"Receipt","Value":"r2"},'
+                       b'{"Name":"Amount","Value":3}')
+    assert len(res.items()) == 5
+    assert res.duplicate_keys() == 3
+    # Absent CallbackMetadata: an empty tuple, so the count is still an int.
+    bare = StkCallbackResult.from_json(
+        b'{"Body":{"stkCallback":{"MerchantRequestID":"m",'
+        b'"CheckoutRequestID":"c","ResultCode":0,"ResultDesc":"ok"}}}')
+    assert bare.items() == () and bare.duplicate_keys() == 0
+
+
 def test_absent_result_code_error_names_key():
     with pytest.raises(ValueError, match="ResultCode"):
         StkCallbackResult.from_json(b'{"Body":{"stkCallback":{}}}')

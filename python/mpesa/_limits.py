@@ -40,7 +40,8 @@ from __future__ import annotations
 
 import threading
 import time
-from typing import Any
+from collections.abc import Iterator
+from typing import Protocol
 
 __all__ = ["MAX_BODY_BYTES", "check_body_size", "read_capped", "_read_capped"]
 
@@ -48,7 +49,7 @@ __all__ = ["MAX_BODY_BYTES", "check_body_size", "read_capped", "_read_capped"]
 MAX_BODY_BYTES = 1_048_576
 
 
-def check_body_size(data: "bytes | bytearray | str",
+def check_body_size(data: bytes | bytearray | str,
                     label: str = "response body") -> None:
     """Reject bodies over :data:`MAX_BODY_BYTES`, measured in UTF-8 bytes.
 
@@ -81,8 +82,31 @@ def check_body_size(data: "bytes | bytearray | str",
             f"mpesa: {label} exceeds {MAX_BODY_BYTES} bytes")
 
 
-def read_capped(response: Any, label: str,
-                deadline: "float | None" = None) -> bytes:
+class _StreamableResponse(Protocol):
+    """The exact streaming-response contract :func:`read_capped` consumes.
+
+    STRUCTURAL, NOT NOMINAL: the real ``requests.Response`` satisfies it,
+    and so does every duck-typed fake in this suite (``iter_content`` plus
+    ``close``, nothing else) -- which is why the oversize abort below
+    happens before any ``.content``/``.json`` access and stays silent
+    about the rest of the response object. Replacing the old ``Any`` at
+    this SDK boundary gives a type checker a real contract to check
+    against, while the RUNTIME is unchanged: a plain ``Protocol`` performs
+    no runtime check (it is not ``runtime_checkable``) and no
+    ``isinstance``/``issubclass`` call is made against it anywhere.
+    """
+
+    def iter_content(self, chunk_size: int) -> Iterator[bytes]:
+        """Yield decoded chunks of at most *chunk_size* bytes."""
+        ...
+
+    def close(self) -> None:
+        """Release the underlying connection (abort paths included)."""
+        ...
+
+
+def read_capped(response: _StreamableResponse, label: str,
+                deadline: float | None = None) -> bytes:
     """Stream at most ``MAX_BODY_BYTES + 1`` bytes from *response*.
 
     The shared bounded reader for the OAuth leg (auth.py) and the
@@ -113,8 +137,10 @@ def read_capped(response: Any, label: str,
     they are already materialised).
 
     Args:
-        response: Streamed HTTP response exposing ``iter_content`` and
-            ``close`` (real ``requests.Response`` or a duck-typed fake).
+        response: Streamed HTTP response satisfying the small
+            :class:`_StreamableResponse` structural contract --
+            ``iter_content`` and ``close`` (real ``requests.Response`` or
+            a duck-typed fake, both accepted).
         label: Endpoint context for the oversize/timeout error, e.g.
             ``"oauth/v1/generate response"`` or ``"/mpesa/stkpush/..."``.
         deadline: Absolute ``time.monotonic()`` instant by which the read
@@ -135,7 +161,7 @@ def read_capped(response: Any, label: str,
     chunks: list[bytes] = []
     total = 0
     expired = False
-    timer: "threading.Timer | None" = None
+    timer: threading.Timer | None = None
 
     def _expire() -> None:
         # Runs on the watchdog thread: MARK expiry (seen by _check_deadline

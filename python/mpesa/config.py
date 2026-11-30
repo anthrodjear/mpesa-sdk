@@ -27,9 +27,10 @@ import math
 import re
 import threading
 import warnings
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Optional
+from typing import Any, TypeAlias
 
 import requests
 
@@ -79,13 +80,22 @@ class SecurityEvent:
     sequence: int = 0
     service: str = ""
     outcome: str = ""
-    status_code: Optional[int] = None
-    gateway_error_code: Optional[str] = None
-    generation: Optional[int] = None
-    amount_bucket: Optional[str] = None
+    status_code: int | None = None
+    gateway_error_code: str | None = None
+    generation: int | None = None
+    amount_bucket: str | None = None
 
 
-def amount_bucket(amount: object) -> Optional[str]:
+#: The sink contract for :data:`Config.security_event_sink`: one
+#: strictly-non-secret :class:`SecurityEvent`, no return value. Declared as a
+#: :data:`typing.TypeAlias` (PEP 613) so it reads as a type alias to a type
+#: checker rather than as an assignment; the arrow itself is
+#: :class:`collections.abc.Callable`, the collections.abc spelling that
+#: ``typing.Callable`` has been a deprecated alias of since Python 3.9.
+SecurityEventSink: TypeAlias = Callable[[SecurityEvent], None]
+
+
+def amount_bucket(amount: object) -> str | None:
     """Coarse power-of-ten band for *amount*, e.g. ``10^3`` == 1000-9999.
 
     Returns ``None`` for absent, non-numeric, non-finite or non-positive
@@ -120,9 +130,9 @@ class _SecurityEventEmitter:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._sequence = 0
-        self._sink: Optional[Callable[[SecurityEvent], None]] = None
+        self._sink: SecurityEventSink | None = None
 
-    def configure(self, sink: Optional[Callable[[SecurityEvent], None]]) -> None:
+    def configure(self, sink: SecurityEventSink | None) -> None:
         with self._lock:
             self._sink = sink
 
@@ -132,10 +142,10 @@ class _SecurityEventEmitter:
         *,
         service: str = "",
         outcome: str = "",
-        status_code: Optional[int] = None,
-        gateway_error_code: Optional[str] = None,
-        generation: Optional[int] = None,
-        amount_bucket: Optional[str] = None,
+        status_code: int | None = None,
+        gateway_error_code: str | None = None,
+        generation: int | None = None,
+        amount_bucket: str | None = None,
     ) -> None:
         if self._sink is None:  # fast path: opt-in means zero work when off
             return
@@ -169,7 +179,7 @@ _EMITTER = _SecurityEventEmitter()
 
 
 def configure_security_event_sink(
-        sink: Optional[Callable[[SecurityEvent], None]]) -> None:
+        sink: SecurityEventSink | None) -> None:
     """Register the process-wide observer, or pass ``None`` to unregister.
 
     Registration is process-wide so that pure helpers with no Config in scope
@@ -186,10 +196,10 @@ def emit_security_event(
     *,
     service: str = "",
     outcome: str = "",
-    status_code: Optional[int] = None,
-    gateway_error_code: Optional[str] = None,
-    generation: Optional[int] = None,
-    amount_bucket: Optional[str] = None,
+    status_code: int | None = None,
+    gateway_error_code: str | None = None,
+    generation: int | None = None,
+    amount_bucket: str | None = None,
 ) -> None:
     """Emit one fixed-shape :class:`SecurityEvent` to the configured sink."""
     _EMITTER.emit(
@@ -246,13 +256,13 @@ class Config:
     passkey: str = ""
     environment: Environment = Environment.SANDBOX
     timeout_seconds: float = 30.0
-    now: Optional[Callable[[], datetime]] = None
-    http_client: Optional[requests.Session] = None
+    now: Callable[[], datetime] | None = None
+    http_client: requests.Session | None = None
     #: PARTIAL per-service amount bounds. ``None`` means the documented
     #: :data:`~mpesa.limits.DEFAULT_TRANSACTION_LIMITS` baseline; a supplied
     #: :class:`~mpesa.limits.TransactionLimits` is merged per field onto
     #: that baseline, so only the services you name change.
-    limits: Optional[TransactionLimits] = None
+    limits: TransactionLimits | None = None
     #: Opt-in per-process daily accumulation (``max_per_day``). Off by default
     #: because one process cannot observe the other replicas sharing this
     #: shortcode, so a local counter under-counts and must never be treated
@@ -277,7 +287,7 @@ class Config:
     #: it synchronously (outside all internal locks) and swallows any
     #: ``Exception`` it raises. The sink never receives credentials, PII or
     #: raw request/response data.
-    security_event_sink: Optional[Callable[[SecurityEvent], None]] = None
+    security_event_sink: SecurityEventSink | None = None
 
     def __post_init__(self) -> None:
         # Fail fast on credential SHAPE (Go config.go Validate() parity):
@@ -347,7 +357,7 @@ class Config:
         """Platform root for the configured environment."""
         return self.environment.base_url
 
-    def log_safe(self) -> dict:
+    def log_safe(self) -> dict[str, Any]:
         """Secret-free, PII-scrubbed dict for structured logging."""
         return {
             "shortcode": scrub_text(self.shortcode),

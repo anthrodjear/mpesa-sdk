@@ -24,8 +24,8 @@ import base64
 import json
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
-from typing import Callable
 
 import requests
 
@@ -253,7 +253,7 @@ class TokenManager:
             self._token = None
             self._expires_at = None
 
-    def get_token_with_gen(self) -> "tuple[str, int]":
+    def get_token_with_gen(self) -> tuple[str, int]:
         """Return ``(token, gen)`` from ONE coherent snapshot.
 
         Single-flight WITHOUT holding the lock across the network: the
@@ -271,7 +271,7 @@ class TokenManager:
 
             token, gen = tm.get_token_with_gen()
         """
-        def recheck() -> "tuple[str, int] | None":
+        def recheck() -> tuple[str, int] | None:
             # Fast path. INVARIANT: refresh_after_invalid_token nulls
             # _token under this same lock BEFORE it claims its round, so
             # the token the gateway just rejected can never be served
@@ -315,7 +315,7 @@ class TokenManager:
 
             token = tm.refresh_after_invalid_token(gen)
         """
-        def recheck() -> "tuple[str, int] | None":
+        def recheck() -> tuple[str, int] | None:
             if self._gen != my_gen:
                 now = self._now()
                 if self._token and self._expires_at and now < self._expires_at:
@@ -331,7 +331,7 @@ class TokenManager:
 
     def _single_flight(
             self, forced: bool,
-            recheck: Callable[[], "tuple[str, int] | None"]) -> "tuple[str, int]":
+            recheck: Callable[[], tuple[str, int] | None]) -> tuple[str, int]:
         """The ONE leader/waiter protocol both refresh entry points share.
 
         Returns ``(token, gen)``. The caller supplies *recheck*, the

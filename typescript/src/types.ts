@@ -116,6 +116,27 @@ let securityEventSequence = 0;
 let securityEventSink: SecurityEventSink | null = null;
 
 /**
+ * Microtask scheduler used by the telemetry path.
+ *
+ * `queueMicrotask` is a runtime global, not an ES2022 library name, so under
+ * stricter lib/type combinations it can be reported as a missing identifier.
+ * Resolving it from `globalThis` with a structural cast keeps the name
+ * entirely out of the type graph while preserving the exact ordering
+ * guarantee (a sink never runs on the caller's stack). A missing or broken
+ * scheduler falls back to a promise microtask.
+ */
+const scheduleMicrotask: (callback: () => void) => void = (() => {
+  const globals = globalThis as { queueMicrotask?: (callback: () => void) => void };
+  const native = globals.queueMicrotask;
+  if (typeof native === "function") {
+    return native.bind(globals);
+  }
+  return (callback: () => void) => {
+    void Promise.resolve().then(callback);
+  };
+})();
+
+/**
  * Register the process-wide observer, or pass `null` to unregister.
  *
  * Constructing a client WITHOUT `securityEventSink` does not clear another
@@ -161,7 +182,7 @@ export function emitSecurityEvent(event: SecurityEventName, fields: SecurityEven
     amountBucket: fields.amountBucket ?? null,
   };
   try {
-    queueMicrotask(() => {
+    scheduleMicrotask(() => {
       try {
         sink(record);
       } catch {
@@ -169,7 +190,7 @@ export function emitSecurityEvent(event: SecurityEventName, fields: SecurityEven
       }
     });
   } catch {
-    // Even a broken queueMicrotask implementation cannot fail the request.
+    // Even a broken microtask scheduler cannot fail the request.
   }
 }
 
@@ -982,10 +1003,14 @@ export interface AsyncResultEnvelope {
  *   not string/number (message text unchanged).
  */
 export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
-  if (typeof body !== "object" || body === null) {
+  // Same plain-object gate {@link ParsedAsyncResult.parse} uses below (shared
+  // helper, no inline re-derivation, no `as` cast). The shared form also
+  // refuses an ARRAY body outright, where the previous `typeof` check let one
+  // fall through to the missing-`Result` branch.
+  if (!isPlainObject(body)) {
     throw new MpesaDecodeError("mpesa: invalid async result envelope");
   }
-  const outer = body as Record<string, unknown>;
+  const outer: Record<string, unknown> = body;
   const innerRaw = outer["Result"];
   // SECURITY: the wrapper is mandatory. Without it any attacker who learns
   // the callback URL could POST two fields and pass validation (ADR-010).
@@ -1008,15 +1033,22 @@ export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
   // `coerce_str` parity) so a multi-megabyte ResultDesc cannot reach a log
   // line or a settlement decision. Wire shape is unchanged: ResultCode and
   // ResultDesc are still strings, and the optional IDs still require strings.
+  //
+  // The optional IDs are coerced ONCE into a hoisted `string | null`, so the
+  // conditional spread carries an already-narrowed value — no non-null
+  // assertion on a `coerceWireString` result the compiler cannot prove is
+  // non-null (the input is a string here, so the `null` arm is defensive).
+  const merchantRequestID = typeof inner.MerchantRequestID === "string"
+    ? coerceWireString(inner.MerchantRequestID)
+    : null;
+  const checkoutRequestID = typeof inner.CheckoutRequestID === "string"
+    ? coerceWireString(inner.CheckoutRequestID)
+    : null;
   return {
     ResultCode: coerceWireString(rawCode) ?? "",
     ResultDesc: coerceWireString(rawDesc) ?? "",
-    ...(typeof inner.MerchantRequestID === "string" && {
-      MerchantRequestID: coerceWireString(inner.MerchantRequestID)!,
-    }),
-    ...(typeof inner.CheckoutRequestID === "string" && {
-      CheckoutRequestID: coerceWireString(inner.CheckoutRequestID)!,
-    }),
+    ...(merchantRequestID !== null && { MerchantRequestID: merchantRequestID }),
+    ...(checkoutRequestID !== null && { CheckoutRequestID: checkoutRequestID }),
   };
 }
 
@@ -1102,6 +1134,9 @@ export function parseAsyncResultJson(raw: string | Uint8Array): AsyncResultEnvel
  *
  * Local (not exported): the async-envelope strictness check — Python
  * `isinstance(inner, dict)` parity for the required `Result` wrapper.
+ * Shared by {@link parseAsyncResult}, {@link ParsedAsyncResult.parse} and the
+ * `ResultParameters` / `ReferenceData` walks, so the same gate decides "is a
+ * JSON object" everywhere in the async-result path.
  */
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -1206,10 +1241,10 @@ export class ParsedAsyncResult {
       new MpesaDecodeError(
         "mpesa: unexpected AsyncResult shape: missing or malformed Result",
       );
-    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    if (!isPlainObject(body)) {
       throw shapeError();
     }
-    const outer = body as Record<string, unknown>;
+    const outer: Record<string, unknown> = body;
     const innerRaw = outer["Result"];
     // Python parity: the {"Result": {...}} wrapper is REQUIRED — a bare
     // inner object (or no wrapper at all) is a shape failure, not an
@@ -1227,15 +1262,18 @@ export class ParsedAsyncResult {
       );
     }
 
-    // ResultParameters / ReferenceData walk.
+    // ResultParameters / ReferenceData walk. Every "is this a JSON object"
+    // test below routes through the SAME {@link isPlainObject} guard used for
+    // the envelope above, so a shape that is rejected in one place is
+    // rejected in all of them (and the value arrives already narrowed).
     const items: MetadataItem[] = [];
     const paramsRaw = inner["ResultParameters"];
-    if (typeof paramsRaw === "object" && paramsRaw !== null && !Array.isArray(paramsRaw)) {
-      const list = (paramsRaw as Record<string, unknown>)["ResultParameter"];
+    if (isPlainObject(paramsRaw)) {
+      const list = paramsRaw["ResultParameter"];
       if (Array.isArray(list)) {
         for (const entry of list) {
-          if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
-          const e = entry as Record<string, unknown>;
+          if (!isPlainObject(entry)) continue; // scalars/non-object items dropped
+          const e: Record<string, unknown> = entry;
           items.push({
             Name: coerceWireString(e["Key"]) ?? "",
             Value: e["Value"],
@@ -1246,15 +1284,15 @@ export class ParsedAsyncResult {
 
     const referenceItems: ReferenceItem[] = [];
     const refRaw = inner["ReferenceData"];
-    if (typeof refRaw === "object" && refRaw !== null && !Array.isArray(refRaw)) {
-      const list = (refRaw as Record<string, unknown>)["ReferenceItem"];
+    if (isPlainObject(refRaw)) {
+      const list = refRaw["ReferenceItem"];
       const entries: unknown[] =
-        typeof list === "object" && list !== null && !Array.isArray(list)
+        isPlainObject(list)
           ? [list] // single-object shape (b2c.md sample)
           : Array.isArray(list) ? list : [];
       for (const entry of entries) {
-        if (typeof entry !== "object" || entry === null || Array.isArray(entry)) continue;
-        const e = entry as Record<string, unknown>;
+        if (!isPlainObject(entry)) continue;
+        const e: Record<string, unknown> = entry;
         referenceItems.push({
           Key: coerceWireString(e["Key"]) ?? "",
           Value: coerceWireString(e["Value"]) ?? "",

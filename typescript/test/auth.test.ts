@@ -1052,6 +1052,29 @@ describe("TokenManager NaN/garbage expires_in", () => {
 // Concurrent refresh on an EXPIRED token — exactly one OAuth fetch
 // ---------------------------------------------------------------------------
 
+describe("TokenManager secret accessors fail closed on an uninitialized entry", () => {
+  it("throws an internal error instead of a null-read TypeError", () => {
+    // An instance that carries the prototype but never came through the
+    // constructor has no WeakMap entry, so the prototype accessors report the
+    // broken internal invariant instead of asserting the `T | undefined`
+    // lookup away.
+    const orphan = Object.create(TokenManager.prototype) as unknown as {
+      _consumerKey: string;
+      _consumerSecret: string;
+      _token: string | null;
+    };
+    expect(() => orphan._consumerKey).toThrow(/internal error: TokenManager credentials not initialized/);
+    expect(() => orphan._consumerSecret).toThrow(/internal error: TokenManager credentials not initialized/);
+    expect(() => orphan._token).toThrow(/internal error: TokenManager credentials not initialized/);
+  });
+
+  it("still reads the installed values for a real TokenManager", () => {
+    const tm = makeManager();
+    expect(tm.toString()).toBe("TokenManager(gen=0, cached=false)");
+    expect(tm.toJSON()).toEqual({ generation: 0, cached: false });
+  });
+});
+
 describe("TokenManager concurrent refresh (single-flight)", () => {
   it("8 callers on an expired token produce exactly ONE refresh fetch", async () => {
     let callCount = 0;

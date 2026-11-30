@@ -81,7 +81,7 @@ class _Response:
         return {attr: scrub_text(getattr(self, attr)) for attr in self._WIRE}
 
     @classmethod
-    def from_json(cls: type[_R], data: "dict | bytes | str") -> _R:
+    def from_json(cls: type[_R], data: dict | bytes | str) -> _R:
         if isinstance(data, (bytes, bytearray, str)):
             _check_body_size(data, f"{cls.__name__} response")
         if isinstance(data, (bytes, bytearray)):
@@ -279,7 +279,7 @@ class BillAckResponse(_Response):
     }
 
     @classmethod
-    def from_json(cls: type[_R], data: "dict | bytes | str") -> "BillAckResponse":
+    def from_json(cls: type[_R], data: dict | bytes | str) -> BillAckResponse:
         """Tolerate a gateway reply omitting ``BillRefNumber``.
 
         Mirrors :meth:`OAuthToken.from_json`'s tolerance pattern exactly:
@@ -366,7 +366,7 @@ class OAuthToken(_Response):
     _COERCE = {"access_token": coerce_token, "expires_in_seconds": coerce_int}
 
     @classmethod
-    def from_json(cls, data: "dict | bytes | str") -> "OAuthToken":
+    def from_json(cls, data: dict | bytes | str) -> OAuthToken:
         """Tolerate a gateway reply omitting ``expires_in``.
 
         Go leaves its FlexInt64 at 0 and TS maps a missing TTL to 0, both

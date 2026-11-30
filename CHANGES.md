@@ -1,6 +1,8 @@
 # Unreleased
 
-_Nothing yet._
+- **The Go module ships its own release history.** New `go/CHANGES.md` records the Go-relevant releases through `0.11.1` — cross-engine notes are summarized there rather than duplicated — so a `go get github.com/anthrodjear/mpesa-sdk/go` consumer has the history inside the module it pulls. This file remains the tri-language record.
+- **The Go module ships a condensed contract reference.** New `go/docs/CONTRACT.md` summarizes the supported endpoints, the auth/clock model, the callback hierarchy and its five controls, result-code classification and the critical wire-field casing (including Safaricom's `Occassion` / `RecieverIdentifierType` / `OriginatorCoversationID` misspellings). The per-endpoint contracts stay in `docs/apis/*.md`.
+- **Go documentation pointers fixed.** `go/README.md` and `go/doc.go` now point at the module-local `CHANGES.md` and `docs/CONTRACT.md` instead of dead-end repo-root `docs/apis/*.md` paths.
 
 # 0.11.1 (2026-11-30)
 

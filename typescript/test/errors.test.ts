@@ -7,7 +7,13 @@
  * garbage bytes.
  */
 import { describe, expect, it } from "vitest";
-import { MpesaDecodeError, MpesaError, decodeJsonObject, tryDecodeJsonObject } from "../src/errors.js";
+import {
+  MpesaDecodeError,
+  MpesaError,
+  decodeJsonObject,
+  scrubPiiFromMessage,
+  tryDecodeJsonObject,
+} from "../src/errors.js";
 
 const ENVELOPE =
   '{"requestId":"43169-3253970-1","errorCode":"500.001.1001",' +
@@ -94,8 +100,14 @@ describe("MpesaError.fromResponse — hostile inputs", () => {
 
 describe("MpesaError.fromResponse — non-envelope body isolation", () => {
   const WAF_PAGE = "<html><body>WAF block page mentioning 254712345678</body></html>";
+  /**
+   * What the sink is allowed to SEE: control/format runes stripped, the
+   * echoed MSISDN scrubbed, bytes capped at 200. NOT the raw body — the
+   * sink is opt-in diagnostics, not a raw-payload firehose.
+   */
+  const WAF_PAGE_SAFE = "<html><body>WAF block page mentioning [REDACTED]</body></html>";
 
-  it("hands the raw body to the opt-in sink with status and content type", () => {
+  it("hands a SANITIZED, capped, PII-scrubbed body to the opt-in sink", () => {
     const seen: Array<{ status: number; contentType: string; body: string | Uint8Array }> = [];
     MpesaError.fromResponse(502, WAF_PAGE, "text/html", (status, contentType, body) => {
       seen.push({ status, contentType, body });
@@ -103,16 +115,19 @@ describe("MpesaError.fromResponse — non-envelope body isolation", () => {
     expect(seen).toHaveLength(1);
     expect(seen[0]!.status).toBe(502);
     expect(seen[0]!.contentType).toBe("text/html");
-    expect(seen[0]!.body).toBe(WAF_PAGE);
+    expect(seen[0]!.body).toBe(WAF_PAGE_SAFE);
   });
 
-  it("passes a binary body through to the sink untouched", () => {
+  it("never hands the sink the RAW bytes — binary garbage becomes a safe string", () => {
     const bytes = new Uint8Array([0xff, 0xfe, 0x00, 0x67, 0x61, 0x72, 0x62]);
     let seenBody: string | Uint8Array | undefined;
     MpesaError.fromResponse(400, bytes, "application/octet-stream", (_s, _c, body) => {
       seenBody = body;
     });
-    expect(seenBody).toBe(bytes);
+    // 0xff/0xfe decode to U+FFFD, the 0x00 is a C0 control and is stripped.
+    expect(typeof seenBody).toBe("string");
+    expect(seenBody).toBe("\uFFFD\uFFFDgarb");
+    expect(new TextEncoder().encode(seenBody as string).length).toBeLessThanOrEqual(200);
   });
 
   it("swallows a sink that throws — a broken sink must never mask the error", () => {
@@ -140,6 +155,111 @@ describe("MpesaError.fromResponse — non-envelope body isolation", () => {
     expect(calls).toBe(0);
     MpesaError.fromResponse(500, '{"other": "field"}', "application/json", () => { calls += 1; });
     expect(calls).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The opt-in sink must not become a log-injection or PII blast radius: the
+// body it receives is sanitized BEFORE the sink sees it — Cc/Cf/Zl/Zp
+// stripped (no forged log lines / ANSI escapes), MSISDNs and receipt tokens
+// scrubbed, and the whole thing capped at 200 UTF-8 bytes so a 1 MiB WAF
+// dump cannot flood whatever sink the caller wired up.
+// ---------------------------------------------------------------------------
+
+describe("MpesaError.fromResponse — the sink body is sanitized, capped and scrubbed", () => {
+  const MSISDN = "254712345678";
+  const RECEIPT = "NLJ7RT61SV";
+
+  /** UTF-8 byte length of a string. */
+  function utf8Bytes(text: string): number {
+    return new TextEncoder().encode(text).length;
+  }
+
+  /** Feed one NON-ENVELOPE body through fromResponse; return the sink body. */
+  function sinkBodyFor(body: string | Uint8Array): string {
+    let seen: string | Uint8Array | undefined;
+    MpesaError.fromResponse(502, body, "text/html", (_s, _c, b) => { seen = b; });
+    expect(typeof seen).toBe("string");
+    return seen as string;
+  }
+
+  it("strips control and format characters — no log-line forgery reaches the sink", () => {
+    // Newlines, CR, ANSI escapes, Zl/Zp separators and ZWSP (Cf).
+    const hostile = "line1\nline2\r\x1b[31mred\x1b[0m\u2028para\u200bzwsp\x07bell";
+    const seen = sinkBodyFor(hostile);
+    for (const forbidden of ["\n", "\r", "\x1b", "\u2028", "\u200b", "\x07"]) {
+      expect(seen).not.toContain(forbidden);
+    }
+    expect(seen).toBe("line1line2[31mred[0mparazwspbell");
+  });
+
+  it("caps the sink body at 200 UTF-8 bytes, never splitting a code point", () => {
+    const ascii = sinkBodyFor("A".repeat(1000));
+    expect(ascii).toHaveLength(200);
+    expect(utf8Bytes(ascii)).toBe(200);
+
+    // Two-byte code points: exactly 100 of them fill the 200-byte budget.
+    const twoByte = sinkBodyFor("\u00e9".repeat(300));
+    expect(twoByte).toHaveLength(100);
+    expect(utf8Bytes(twoByte)).toBe(200);
+    expect(twoByte.endsWith("\u00e9")).toBe(true);
+
+    // Four-byte code points: 50 of them, and no half an emoji at the edge.
+    // `[...str]` counts CODE POINTS (`.length` would count 100 UTF-16 units).
+    const fourByte = sinkBodyFor("\u{1F389}".repeat(400));
+    expect([...fourByte]).toHaveLength(50);
+    expect(utf8Bytes(fourByte)).toBe(200);
+  });
+
+  it("scrubs MSISDNs and receipt tokens out of the sink body", () => {
+    const hostile = `payer ${MSISDN} receipt ${RECEIPT} failed; local 0712345678 intl +254712345678`;
+    const seen = sinkBodyFor(hostile);
+    for (const pii of [MSISDN, RECEIPT, "0712345678", "+254712345678"]) {
+      expect(seen).not.toContain(pii);
+    }
+    expect(seen).toContain("[REDACTED]");
+    // Ordinary diagnostic text survives the scrub.
+    expect(seen).toContain("payer");
+    expect(seen).toContain("failed");
+  });
+
+  it("keeps a long PII-bearing body under the byte cap after scrubbing", () => {
+    const seen = sinkBodyFor(`payer ${MSISDN} receipt ${RECEIPT} ` + "x".repeat(500));
+    expect(utf8Bytes(seen)).toBeLessThanOrEqual(200);
+    expect(seen).not.toContain(MSISDN);
+    expect(seen).not.toContain(RECEIPT);
+  });
+
+  it("sanitizes BEFORE the sink runs — a throwing sink still saw the safe body", () => {
+    let seen: string | Uint8Array | undefined;
+    const err = MpesaError.fromResponse(502, "line1\npayer 254712345678", "text/html", (_s, _c, b) => {
+      seen = b;
+      throw new Error("sink exploded after sanitizing");
+    });
+    expect(seen).toBe("line1payer [REDACTED]");
+    expect(err).toBeInstanceOf(MpesaError);
+    expect(err.statusCode).toBe(502);
+    expect(err.errorMessage).toBe("unexpected error response from gateway");
+  });
+
+  it("an omitted logger stays silent — same typed error, nothing thrown", () => {
+    const err = MpesaError.fromResponse(502, `payer ${MSISDN}`, "text/html");
+    expect(err).toBeInstanceOf(MpesaError);
+    expect(err.statusCode).toBe(502);
+    expect(err.requestId).toBeNull();
+    expect(err.errorCode).toBeNull();
+    expect(err.errorMessage).toBe("unexpected error response from gateway");
+    expect(err.message).toBe("mpesa: HTTP 502 unexpected error response from gateway");
+    expect(err.message).not.toContain(MSISDN);
+  });
+
+  it("preserves statusCode / errorCode / requestId / message on the non-envelope branch", () => {
+    const err = MpesaError.fromResponse(503, "upstream down\n\x1b[31m", "text/plain");
+    expect(err.statusCode).toBe(503);
+    expect(err.requestId).toBeNull();
+    expect(err.errorCode).toBeNull();
+    expect(err.errorMessage).toBe("unexpected error response from gateway");
+    expect(err.message).toBe("mpesa: HTTP 503 unexpected error response from gateway");
   });
 });
 
@@ -325,3 +445,181 @@ describe("tryDecodeJsonObject", () => {
     expect(tryDecodeJsonObject('{"errorCode":"401.003.01"}')).toEqual({ errorCode: "401.003.01" });
   });
 });
+// ---------------------------------------------------------------------------
+// Separator-tolerant scrubbing — go/pii.go and python/mpesa/_redaction.py
+// parity.
+//
+// A gateway echo can split an identifier on its way through a log-formatting
+// or broken-UTF-8 hop: whitespace, hyphen variants, soft hyphen, zero-width
+// characters, or the U+FFFD replacement a lossy decode leaves behind. A
+// censored identifier must be masked as ONE token, and the diagnostics that
+// merely LOOK like identifiers (timestamps, shortcodes, amounts with a
+// currency word, error codes) must survive byte-for-byte.
+// ---------------------------------------------------------------------------
+
+describe("scrubPiiFromMessage — MSISDN separator tolerance", () => {
+  it("masks MSISDNs split by whitespace, hyphens, soft hyphen, zero-width and replacement characters", () => {
+    for (const token of [
+      "2547\u200b05912645", // zero-width space (Cf)
+      "2547 05912645", // plain space
+      "2547-05912645", // ASCII hyphen
+      "2547\u201005912645", // Unicode hyphen U+2010
+      "2547\u201105912645", // Unicode hyphen U+2011
+      "+254712\u200a345678",
+      "071234\u00ad5678", // soft hyphen (Cf)
+      "2547\ufffd05912645", // replacement char (invalid byte)
+    ]) {
+      const scrubbed = scrubPiiFromMessage(`payer ${token} end`);
+      expect(scrubbed, token).toContain("[REDACTED]");
+      // Neither the split spelling nor its compacted form survives.
+      expect(scrubbed, token).not.toContain(token);
+      expect(scrubbed, token).not.toContain("254705912645");
+      expect(scrubbed, token).not.toContain("0706410159");
+      // The surrounding diagnostic text is preserved.
+      expect(scrubbed.startsWith("payer "), token).toBe(true);
+      expect(scrubbed.endsWith(" end"), token).toBe(true);
+    }
+  });
+
+  it("keeps every canonical spelling redacted (the tolerance must not narrow the rule)", () => {
+    for (const value of [
+      "254712345678",
+      "254112345678",
+      "0712345678",
+      "0112345678",
+      "+254712345678",
+      "ref254712345678end",
+    ]) {
+      const scrubbed = scrubPiiFromMessage(`payer ${value} end`);
+      expect(scrubbed, value).toContain("[REDACTED]");
+      expect(scrubbed, value).not.toContain(value);
+    }
+  });
+
+  it("pins the exact renders, so replacement semantics cannot regress", () => {
+    expect(scrubPiiFromMessage("2547 05912645")).toBe("[REDACTED]");
+    expect(scrubPiiFromMessage("payer 2547\u200b05912645 end")).toBe("payer [REDACTED] end");
+    expect(scrubPiiFromMessage("ref254712345678end")).toBe("ref[REDACTED]end");
+    expect(scrubPiiFromMessage("x0712345678 y")).toBe("x[REDACTED] y");
+    expect(scrubPiiFromMessage("two 254712345678 and 0712345678 here")).toBe(
+      "two [REDACTED] and [REDACTED] here",
+    );
+  });
+
+  it("does NOT redact full-width digits (ASCII-digit rejection, Go/Python parity)", () => {
+    const fullWidth = "\uFF12\uFF15\uFF14\uFF17\uFF10\uFF15\uFF19\uFF11\uFF12\uFF16\uFF14\uFF15";
+    expect(scrubPiiFromMessage(fullWidth)).toBe(fullWidth);
+    expect(scrubPiiFromMessage(`payer ${fullWidth} end`)).toBe(`payer ${fullWidth} end`);
+  });
+});
+
+describe("scrubPiiFromMessage — receipt separator tolerance", () => {
+  it("masks receipt tokens split by a separator", () => {
+    expect(scrubPiiFromMessage("NLJ7-RT61SV")).toBe("[REDACTED]");
+    expect(scrubPiiFromMessage("NLJ7\u200bRT61SV")).toBe("[REDACTED]");
+    expect(scrubPiiFromMessage("NLJ7RT61SV")).toBe("[REDACTED]");
+    expect(scrubPiiFromMessage("receipt NLJ7-RT61SV")).toBe("receipt [REDACTED]");
+    expect(scrubPiiFromMessage("SG632NMUAB")).toBe("[REDACTED]");
+    expect(scrubPiiFromMessage("QJG7X2K0QI")).toBe("[REDACTED]");
+  });
+
+  it("applies the compacted shape rules: short, digit-free and digit-dominant runs survive", () => {
+    for (const value of [
+      "2024Q3", // quarter value: compacted too short
+      "AAA111", // compacted too short
+      "TAILMARKER", // letters only, no digit
+      "20241231123059", // all-digit run (timestamp)
+      "250000 KES", // amount + currency word: digit-dominant
+      "1000 KES",
+      "AG_20191219_000043f", // opaque lowercase key
+      "401.003.01", // dotted error code
+    ]) {
+      expect(scrubPiiFromMessage(value), value).toBe(value);
+    }
+    // A letter-dominant token with a separator IS a receipt (Python parity).
+    expect(scrubPiiFromMessage("ACCOUNT-42")).toBe("[REDACTED]");
+  });
+
+  it("leaves ordinary diagnostic text byte-for-byte unchanged", () => {
+    for (const value of [
+      "The service request is processed successfully.",
+      "gateway timeout",
+      "Bad Request - Invalid BusinessShortCode",
+      "[MerchantValidate] - Wrong credentials",
+      "254 379", // split shortcode — never an MSISDN
+      "20241231235959", // 14-digit timestamp
+      "Order42", // mixed-case identifier
+      "ts 20241231235959 code 401.003.01 order Order123 ref AG_20191219_000043f",
+      "payer 250000 KES exceeds the configured per-transaction limit of 250000 KES (raise limits.stk.maxPerTransaction in Config; 0 = unlimited)",
+      "daily limit reached: 300000 KES already spent today, + 1000 KES would exceed the configured maxPerDay of 500000 KES (raise limits.stk.maxPerDay in Config; 0 = unlimited)",
+    ]) {
+      expect(scrubPiiFromMessage(value), value).toBe(value);
+    }
+  });
+
+  it("is idempotent: the marker cannot be re-rendered", () => {
+    const once = scrubPiiFromMessage("payer 2547 05912645 receipt NLJ7-RT61SV failed");
+    expect(once).toBe("payer [REDACTED] receipt [REDACTED] failed");
+    expect(scrubPiiFromMessage(once)).toBe(once);
+  });
+});
+
+describe("MpesaError — separator tolerance on the caller-facing surfaces", () => {
+  it("scrubs split tokens out of envelope fields while wire diagnostics survive", () => {
+    const err = MpesaError.fromResponse(
+      400,
+      JSON.stringify({
+        requestId: "req-1",
+        errorCode: "400.002.02",
+        errorMessage: "payer 2547 05912645 receipt NLJ7-RT61SV rejected",
+      }),
+    );
+    expect(err.errorMessage).toBe("payer [REDACTED] receipt [REDACTED] rejected");
+    expect(err.errorCode).toBe("400.002.02");
+    expect(err.requestId).toBe("req-1");
+    expect(err.statusCode).toBe(400);
+    for (const secret of ["254705912645", "NLJ7RT61SV", "NLJ7-RT61SV"]) {
+      expect(err.message).not.toContain(secret);
+    }
+  });
+
+  it("hands the sink a snippet with split tokens masked, controls stripped, bytes capped", () => {
+    let seen: string | Uint8Array | undefined;
+    MpesaError.fromResponse(
+      502,
+      "<html>error for 2547 05912645 receipt NLJ7-RT61SV payer 2547\ufffd05912646 and " +
+        "x".repeat(400) +
+        " tail</html>",
+      "text/html",
+      (_s, _c, body) => {
+        seen = body;
+      },
+    );
+    const got = seen as string;
+    for (const secret of [
+      "254705912645",
+      "254705912646",
+      "NLJ7RT61SV",
+      "NLJ7-RT61SV",
+      "2547 05912645",
+    ]) {
+      expect(got).not.toContain(secret);
+    }
+    // The separators never reached the log: they rode inside masked tokens
+    // (or were stripped by the control pass before the scrub ran).
+    expect(got).not.toContain("\ufffd");
+    expect(got).toContain("[REDACTED]");
+    expect(new TextEncoder().encode(got).length).toBeLessThanOrEqual(200);
+    expect(got.startsWith("<html>error for ")).toBe(true);
+  });
+
+  it("scrubs split tokens out of hand-raised error messages too", () => {
+    const err = new MpesaError(402, null, null, "payer 2547 05912645 receipt NLJ7-RT61SV failed");
+    expect(err.errorMessage).toBe("payer [REDACTED] receipt [REDACTED] failed");
+    expect(err.message).toBe("mpesa: HTTP 402 payer [REDACTED] receipt [REDACTED] failed");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MpesaDecodeError + the guarded decoders
+// ---------------------------------------------------------------------------

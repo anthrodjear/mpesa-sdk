@@ -26,6 +26,27 @@ const (
 	// coercion._MAX_STR_LEN (4096 characters) and TypeScript's callback
 	// scalar caps. "bytes" is the unit used consistently in Go error text.
 	maxScalarLen = 4096
+
+	// piiSeparatorClass is the BODY of the character class of separators a
+	// malformed, log-formatted or lossy-decoded gateway echo can insert
+	// INSIDE an identifier: Unicode whitespace (including the C1 NEL, the
+	// \x1c-\x1f information separators and the U+2000–U+200A / U+3000 space
+	// runs), soft hyphen (U+00AD), zero-width characters (ZWSP/ZWNJ/ZWJ),
+	// the Unicode replacement character (U+FFFD — what a lossy UTF-8 decode
+	// emits for invalid bytes) and hyphen variants (ASCII "-" plus
+	// U+2010/U+2011).
+	//
+	// Character-for-character the set inside Python's _SEPARATORS class
+	// (python/mpesa/_redaction.py) and TypeScript's PII_SEPARATOR_CLASS
+	// (typescript/src/errors.ts): Go's RE2 \s is ASCII-only, so the Unicode
+	// whitespace Python's \s covers is enumerated here instead. A separator
+	// is never PII itself — an MSISDN or receipt SPLIT by one is still one
+	// identifier ("2547 05912645", "NLJ7-RT61SV") — but it is not part of
+	// the identifier either: the compacted token must still satisfy the
+	// full digit, letter and length rules below, so "254 379", a 14-digit
+	// timestamp, a service name or an opaque lowercase key never masks.
+	// (RE2 hex escapes are \x{...}; there is no \uXXXX form.)
+	piiSeparatorClass = `\t\n\v\f\r \x1c-\x1f\x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{ad}\x{fffd}\x{200b}\x{200c}\x{200d}\x{2010}\x{2011}-`
 )
 
 var (
@@ -39,14 +60,40 @@ var (
 	// there too. The preceding character is captured (and preserved) only to
 	// avoid cutting a 10-digit slice out of a longer digit run such as a
 	// 14-digit Timestamp; letters and symbols are valid boundaries.
-	msisdnPattern = regexp.MustCompile(`(^|[^0-9])(0[17]\d{8}|254[17]\d{8}|\+254[17]\d{8})`)
+	//
+	// Separator tolerance (python/mpesa/_redaction.py and
+	// typescript/src/errors.ts parity): an optional piiSeparatorClass
+	// character is allowed between any two digits, so a token the gateway
+	// split on its way through a log-formatting or broken-UTF-8 hop
+	// ("2547 05912645", "2547\u200b05912645", "2547\ufffd05912645") is
+	// masked, not left in cleartext. Separators are not digits: the
+	// compacted token is still exactly TEN ASCII digits, so "254 379" and
+	// timestamps never mask. Every digit class is ASCII ([0-9]): a
+	// full-width MSISDN stays unredacted by design, the same rejection
+	// Python and TypeScript implement.
+	msisdnPattern = regexp.MustCompile(
+		`(^|[^0-9])(0[17](?:[` + piiSeparatorClass + `]?[0-9]){8}` +
+			`|254[17](?:[` + piiSeparatorClass + `]?[0-9]){8}` +
+			`|\+254[17](?:[` + piiSeparatorClass + `]?[0-9]){8})`)
 
-	// receiptPattern matches Safaricom receipt-like tokens: 2-4 leading
-	// uppercase letters followed by 5-10 alphanumerics with at least one
-	// digit (e.g. NLJ7RT61SV, QLD7F1A2B4). The digit requirement keeps plain
-	// uppercase words out of the redactor; the bounded length keeps short
-	// error codes (401.003.01) and 3-letter service names intact.
-	receiptPattern = regexp.MustCompile(`[A-Z]{2,4}[0-9A-Z]{5,10}`)
+	// receiptPattern is a deliberately WIDE candidate, not the receipt rule:
+	// an uppercase-alphanumeric run of 6-20 characters with an optional
+	// piiSeparatorClass character between any two characters (NLJ7RT61SV,
+	// NLJ7-RT61SV, NLJ7\u200bRT61SV). scrubReceipt compacts the candidate and
+	// applies the real rules — 7-20 characters carrying at least two ASCII
+	// letters AND one ASCII digit AND letter-dominant (python _mask_receipt
+	// parity plus the letter-dominance guard isReceiptShaped documents) — so
+	// plain uppercase words, short service names, quarter values ("2024Q3"),
+	// all-digit runs (shortcodes, amounts, timestamps), amount+currency text
+	// ("250000 KES") and dotted error codes (401.003.01) are returned
+	// verbatim. The class is uppercase-only, so the lowercase/digit segments
+	// of opaque keys ("AG_20191219_000043f") keep their existing safe-render
+	// behaviour.
+	receiptPattern = regexp.MustCompile(`[A-Z0-9](?:[` + piiSeparatorClass + `]?[A-Z0-9]){5,19}`)
+
+	// separatorPattern strips the separator class from a receipt candidate
+	// so its compacted length and letter/digit mix can be checked.
+	separatorPattern = regexp.MustCompile("[" + piiSeparatorClass + "]")
 
 	// correlationKeys are documented join keys intentionally visible in logs
 	// so support can correlate a line to an order; only the MSISDN scrub is
@@ -84,15 +131,49 @@ func hasDigit(s string) bool {
 }
 
 // scrubReceipt redacts receipt-like tokens in s. Error codes/status text are
-// preserved: they are dotted numerics or short words that cannot match the
-// pattern.
+// preserved: dotted numerics and short words either cannot match the wide
+// candidate pattern at all, or do not compact to the receipt shape
+// (isReceiptShaped).
 func scrubReceipt(s string) string {
 	return receiptPattern.ReplaceAllStringFunc(s, func(m string) string {
-		if hasDigit(m) {
+		if isReceiptShaped(m) {
 			return redactedMarker
 		}
 		return m
 	})
+}
+
+// isReceiptShaped reports whether a separator-joined candidate compacts to a
+// real M-Pesa receipt token: 7-20 characters carrying at least two ASCII
+// letters AND one ASCII digit, and LETTER-DOMINANT (more letters than
+// digits). Mirrors python _mask_receipt, plus one guard Python does not (yet)
+// apply: the letter dominance keeps an amount with a currency word glued on
+// by a separator ("250000 KES" → 3 letters, 6 digits) out of the redactor.
+// Python never sees that text — its limit diagnostics are not routed through
+// scrub_text — while THIS engine's MpesaError does scrub hand-raised
+// messages, and the limit ceilings are the diagnostic value of those
+// messages. Letter-dominant is also what every historical rule in the three
+// engines enforced (Go's 2-4 leading letters, TypeScript's 2-6 leading
+// letters): a receipt is a letter-led token, never a bare digit run.
+func isReceiptShaped(candidate string) bool {
+	compact := separatorPattern.ReplaceAllString(candidate, "")
+	if len(compact) < 7 || len(compact) > 20 {
+		return false
+	}
+	letters, digits := 0, 0
+	for i := 0; i < len(compact); i++ {
+		switch c := compact[i]; {
+		case c >= 'A' && c <= 'Z':
+			letters++
+		case c >= '0' && c <= '9':
+			digits++
+		default:
+			// The candidate class is [A-Z0-9] + separators, so a compacted
+			// anything-else cannot occur; fail closed anyway.
+			return false
+		}
+	}
+	return letters >= 2 && digits >= 1 && letters > digits
 }
 
 // scrubPII redacts both MSISDNs and receipt-like tokens. Use it for strings

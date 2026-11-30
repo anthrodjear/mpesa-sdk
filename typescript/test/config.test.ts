@@ -725,6 +725,35 @@ describe("Config — hidden secrets (WeakMap)", () => {
 });
 
 // ---------------------------------------------------------------------------
+// WeakMap read invariant — fail closed, never assert
+// ---------------------------------------------------------------------------
+
+describe("Config credential accessors fail closed on an uninitialized entry", () => {
+  it("throws an internal error instead of a null-read TypeError", () => {
+    // An object that carries the prototype but never came through the
+    // constructor has no WeakMap entry. The getters report the broken
+    // internal invariant rather than asserting the `T | undefined` lookup
+    // away (which surfaced as "Cannot read properties of undefined").
+    const orphan = Object.create(Config.prototype) as Config;
+    expect(() => orphan.consumerKey).toThrow(/internal error: Config credentials not initialized/);
+    expect(() => orphan.consumerSecret).toThrow(/internal error: Config credentials not initialized/);
+    expect(() => orphan.passkey).toThrow(/internal error: Config credentials not initialized/);
+  });
+
+  it("still returns the installed values for a real Config", () => {
+    const cfg = new Config({
+      consumerKey: "abcdefgh",
+      consumerSecret: "ijklmnop",
+      shortcode: "174379",
+      passkey: "qrstuvwx",
+    });
+    expect(cfg.consumerKey).toBe("abcdefgh");
+    expect(cfg.consumerSecret).toBe("ijklmnop");
+    expect(cfg.passkey).toBe("qrstuvwx");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Trusted base URL allowlist
 // ---------------------------------------------------------------------------
 

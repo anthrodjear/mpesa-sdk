@@ -65,6 +65,29 @@ type ServiceLimits struct {
 // pushes callers toward plain int64 fields, which cannot express nil-vs-0.
 func Limit(v int64) *int64 { return &v }
 
+// LimitFromConfig maps a PLAIN int64 config value onto the three-state
+// ServiceLimits grammar, for configs whose zero value must mean "unset":
+//
+//	LimitFromConfig(0)    → nil      (INHERIT the Safaricom baseline)
+//	LimitFromConfig(-1)   → nil      (INHERIT: a negative config is unset)
+//	LimitFromConfig(700000) → Limit(700000)  (the ceiling)
+//
+// A plain int64 cannot express nil, so 0 is ambiguous — and resolving it to
+// "unlimited" would silently disarm a ceiling on a config a caller never
+// filled in, which is exactly the failure mode the pointer grammar exists to
+// prevent. Use Limit(0) for an EXPLICIT unlimited, and LimitFromConfig for a
+// value that is only a ceiling when the caller actually set it (env vars,
+// flags, JSON config files, per-deployment overrides).
+//
+// Like Limit, it takes v BY VALUE and returns a pointer to its own copy, so
+// the result never aliases caller-owned memory.
+func LimitFromConfig(v int64) *int64 {
+	if v <= 0 {
+		return nil
+	}
+	return Limit(v)
+}
+
 // ceiling returns the enforced ceiling: nil, 0 and every negative value all
 // map to UNLIMITED (0 is what a typo produces, and "reject everything" would
 // brick an integration over a mistake). ONE resolution rule, shared by the
