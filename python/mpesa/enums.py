@@ -46,7 +46,7 @@ class Environment(enum.Enum):
         return self.value
 
     @classmethod
-    def from_config(cls, raw: object) -> "Environment":
+    def from_config(cls, raw: object) -> Environment:
         """Resolve config input to an Environment member via a fixed whitelist.
 
         Accepts ``None`` (zero-config default: SANDBOX, mirroring go/enums.go's
@@ -87,7 +87,7 @@ class _WireEnum(str, enum.Enum):
         return self.value.__format__(format_spec)
 
     @classmethod
-    def coerce(cls, raw: object) -> "_WireEnum":
+    def coerce(cls, raw: object) -> _WireEnum:
         """Exact-match lookup of *raw* -- never trimmed, case-folded or fuzzy."""
         try:
             return cls(raw)  # type: ignore[return-value]

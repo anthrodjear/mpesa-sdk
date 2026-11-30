@@ -3,6 +3,7 @@ account-balance.md fixtures."""
 
 import json
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -67,6 +68,40 @@ def test_parameters_first_wins_and_absent_section():
                                  b'"ConversationID":"c","TransactionID":"t"}}')
     assert bare.parameters() == {}
     assert bare.reference_items() == ()
+
+
+def test_verify_amount_refuses_any_repeated_parameter_key():
+    """Same set-length arithmetic as the callback twin (go/results.go).
+
+    ``verify_amount`` used to detect repeats with
+    ``p.key in seen or seen.add(p.key)`` inside ``any(...)``; the rewrite
+    compares ``len(keys)`` with ``len(set(keys))``. Both must refuse a
+    body where ANY key repeats -- here the same key three times plus a
+    repeated sibling, so the count of shadowed entries is 3 and the
+    first-wins parameter map cannot be treated as authoritative.
+    """
+    raw = (b'{"Result":{"ResultType":0,"ResultCode":0,"ResultDesc":"ok",'
+           b'"OriginatorConversationID":"o","ConversationID":"c",'
+           b'"TransactionID":"t","ResultParameters":{"ResultParameter":['
+           b'{"Key":"TransactionAmount","Value":100},'
+           b'{"Key":"TransactionReceipt","Value":"R1"},'
+           b'{"Key":"TransactionAmount","Value":100},'
+           b'{"Key":"TransactionReceipt","Value":"R2"},'
+           b'{"Key":"TransactionAmount","Value":100}]}}}')
+    res = AsyncResult.from_json(raw)
+    assert len(res.parameters()) == 2          # first wins, map is lossy
+    assert res.amount() == Decimal("100.00")   # amount() deliberately unchanged
+    assert res.verify_amount(100) is False
+
+
+def test_verify_amount_allows_every_distinct_key():
+    raw = (b'{"Result":{"ResultType":0,"ResultCode":0,"ResultDesc":"ok",'
+           b'"OriginatorConversationID":"o","ConversationID":"c",'
+           b'"TransactionID":"t","ResultParameters":{"ResultParameter":['
+           b'{"Key":"TransactionAmount","Value":100},'
+           b'{"Key":"TransactionReceipt","Value":"R1"},'
+           b'{"Key":"TransactionStatus","Value":"ok"}]}}}')
+    assert AsyncResult.from_json(raw).verify_amount(100) is True
 
 
 def test_reference_data_single_object_and_list_shapes():

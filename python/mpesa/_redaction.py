@@ -38,7 +38,17 @@ PII_FIELDS = frozenset({
 #: Kenyan MSISDNs in normalized gateway form. ``2541`` (paybill-side) is
 #: covered as well as ``2547``; no word guard -- a number embedded in a
 #: longer caller string is still PII and must be masked there too.
-_MSISDN_RE = re.compile(r"254[17]\d{8}", re.ASCII)
+#: The gap between digits tolerates the separators a malformed/log-formatted
+#: gateway echo can insert (space, hyphen, en/em dash, soft hyphen, ZWSP,
+#: U+FFFD replacement). The separator class is NOT part of the digits: the
+#: compacted token still has to be exactly TEN digits, so "254 379" or a
+#: timestamp is never masked.
+_SEPARATORS = r"[\s\u00ad\ufffd\u200b\u200c\u200d\u2010\u2011-]"
+_MSISDN_RE = re.compile(
+    rf"(?<![0-9])0[17](?:{_SEPARATORS}?[0-9]){{8}}"
+    rf"|(?<![0-9])254[17](?:{_SEPARATORS}?[0-9]){{8}}"
+    rf"|\+254[17](?:{_SEPARATORS}?[0-9]){{8}}",
+)
 
 #: Receipt-like tokens: an UPPERCASE alphanumeric run of 6-12 characters
 #: carrying at least TWO letters AND one digit (the shape of Safaricom
@@ -58,13 +68,34 @@ _MSISDN_RE = re.compile(r"254[17]\d{8}", re.ASCII)
 #: above is already redacted by the request renderers, so this helper only
 #: masks its own matches.
 _RECEIPT_RE = re.compile(
-    r"(?<![A-Za-z0-9])"
-    r"(?=[A-Z0-9]{6,12})"
-    r"(?=(?:[A-Z0-9]*[A-Z]){2})"
-    r"(?=[A-Z0-9]*[0-9])"
-    r"[A-Z0-9]{6,12}"
-    r"(?![A-Za-z0-9])"
+    rf"(?<![A-Za-z0-9])"
+    rf"[A-Z0-9](?:{_SEPARATORS}?[A-Z0-9]){{5,19}}"
+    rf"(?![A-Za-z0-9])"
 )
+
+
+def _mask_receipt(match: re.Match[str]) -> str:
+    """Mask a receipt-shaped run even when a separator splits it.
+
+    The separator-tolerant match above is deliberately wide; this callback
+    compactes the run and applies the ORIGINAL "receipt shape" rules, so
+    quarter-style values ("2024Q3"), short service names and lowercase opaque
+    keys keep their existing safe-repr behaviour.
+    """
+    token = match.group(0)
+    compact = _SEP_RE.sub("", token)
+    if not 6 <= len(compact) <= 20:
+        return token
+    if "-" in token and len(compact) < 8:
+        return token
+    if sum(c.isascii() and c.isalpha() for c in compact) < 2:
+        return token
+    if not any(c.isdigit() for c in compact):
+        return token
+    return _REDACTED
+
+
+_SEP_RE = re.compile(_SEPARATORS)
 _REDACTED = "[REDACTED]"
 
 
@@ -84,7 +115,7 @@ def scrub_text(value: object) -> str:
         except Exception:  # hostile __repr__ must never break a safe renderer
             text = "<unrenderable>"
     text = _MSISDN_RE.sub(_REDACTED, text)
-    return _RECEIPT_RE.sub(_REDACTED, text)
+    return _RECEIPT_RE.sub(_mask_receipt, text)
 
 
 def safe_repr(value: object) -> str:

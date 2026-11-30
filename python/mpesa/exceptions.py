@@ -9,13 +9,15 @@ so corrupted gateway output can never inject newlines or ANSI escapes into
 logs.
 
 ERROR-BODY ISOLATION (go/errors.go ``parseError`` parity): a body that is
-not the envelope at all yields a GENERIC ``error_message``. The upstream
-bytes -- content type, length and a printable-ASCII snippet -- are handed
-to the optional ``error_logger`` and DISCARDED otherwise. Rationale: an
-exception object is logged by every ``logger.exception`` on the call
-path, so embedding upstream body text here would ship raw gateway payloads
-off-box (customer MSISDNs, WAF internals) to whatever log sink happens to
-be configured. Diagnostics are opt-in, never ambient.
+not the envelope at all yields a GENERIC ``error_message``. Diagnostics
+for it go to the optional ``error_logger`` and are DISCARDED otherwise.
+Rationale: an exception object is logged by every ``logger.exception`` on
+the call path, so embedding upstream body text here would ship raw gateway
+payloads off-box (customer MSISDNs, WAF internals) to whatever log sink
+happens to be configured. Diagnostics are opt-in, never ambient -- and the
+body handed to the sink is not the raw payload either: it is control-
+stripped, PII-scrubbed and capped at the 200-byte snippet limit
+(``_diagnostic_body``), because that sink is a log sink too.
 
 Raise/catch::
 
@@ -36,7 +38,8 @@ from __future__ import annotations
 import json
 import math
 import unicodedata
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any, TypeAlias
 
 from ._redaction import scrub_text
 
@@ -52,8 +55,12 @@ _MAX_SNIPPET_CHARS = 200
 _MONEY_MAGNITUDE = 2 ** 53
 #: Caller-facing text for a non-envelope body (go/errors.go verbatim).
 _UNPARSEABLE_MESSAGE = "unexpected error response from gateway"
-#: Opt-in diagnostic sink: (status_code, content_type, raw body).
-ErrorLogger = Callable[[int, str, bytes], None]
+#: Opt-in diagnostic sink: (status_code, content_type, SANITIZED body). The
+#: body handed over is control-stripped, PII-scrubbed and capped at
+#: ``_MAX_SNIPPET_CHARS`` bytes by ``_diagnostic_body`` -- a log sink must
+#: never be handed newlines, ANSI escapes or customer data even when the
+#: caller explicitly opted into diagnostics.
+ErrorLogger: TypeAlias = Callable[[int, str, bytes], None]
 
 
 def _sanitize(value: str, limit: int = _MAX_FIELD_CHARS) -> str:
@@ -93,6 +100,51 @@ def _ascii_snippet(text: str, limit: int = _MAX_SNIPPET_CHARS) -> str:
         if len(out) < limit and " " <= ch <= "~":
             out.append(ch)
     return "".join(out)
+
+
+def _diagnostic_body(body: bytes) -> bytes:
+    """Sanitize an upstream body for the OPT-IN ``error_logger`` sink.
+
+    The sink is developer-facing, but it is still a LOG sink: a gateway
+    WAF page can carry newlines, ANSI escapes or a customer MSISDN, and
+    handing it the raw bytes would write exactly the content the envelope
+    members are protected against into whatever log the caller
+    configured -- the envelope rules, applied at this boundary too.
+
+    Three steps, in this order:
+
+    * ``_sanitize`` strips Unicode ``Cc``/``Cf`` control and ``Zl``/``Zp``
+      separator runes. It runs over the WHOLE body first: a rune removed
+      from the middle of a digit run can join two halves into a
+      matchable MSISDN, so the scrub below is only complete on
+      already-stripped text.
+    * ``_redaction.scrub_text`` masks every MSISDN- or receipt-shaped
+      token, so a gateway echo of the payer cannot put customer PII into
+      a developer's diagnostics log.
+    * the result is capped at the diagnostics snippet limit
+      (:data:`_MAX_SNIPPET_CHARS`) counted in BYTES ON A RUNE BOUNDARY --
+      the cap rule Go's ``sanitizeWireString`` applies, so the sink can
+      never be handed an unbounded payload or a half-rune tail.
+
+    Scrubbing runs BEFORE the cap: an identifier straddling the limit is
+    masked whole rather than half-exposed, which cap-then-scrub would
+    leave in the log.
+
+    Returns the sanitized snippet as bytes -- the ``error_logger``
+    contract is ``(status_code, content_type, body: bytes)``.
+    """
+    text = _sanitize(body.decode("utf-8", errors="replace"),
+                     limit=len(body))
+    text = scrub_text(text)
+    kept: list[str] = []
+    used = 0
+    for ch in text:
+        size = len(ch.encode("utf-8"))
+        if used + size > _MAX_SNIPPET_CHARS:
+            break
+        kept.append(ch)
+        used += size
+    return "".join(kept).encode("utf-8")
 
 
 def _envelope_value(raw: Any) -> str:
@@ -210,25 +262,30 @@ class MpesaError(Exception):
     @classmethod
     def from_response(cls, status_code: int, body: bytes,
                       content_type: str = "",
-                      error_logger: "ErrorLogger | None" = None) -> "MpesaError":
+                      error_logger: ErrorLogger | None = None) -> MpesaError:
         """Build an :class:`MpesaError` from raw non-2xx *body* bytes.
 
         Never raises: malformed JSON, wrong shapes and binary garbage all fall
         through to an instance whose ``error_message`` is the generic
-        :data:`_UNPARSEABLE_MESSAGE`. Diagnostics (status, content type, byte
-        length, printable-ASCII snippet) go to the OPT-IN *error_logger*
-        only -- ``(status_code, content_type, body)`` -- and are discarded
-        when it is omitted, so a hostile upstream body can never travel off-box
-        inside the exception text. A member that arrives as a STRING or a
-        SCALAR (number, boolean) is coerced to its wire string form; a
-        member that arrives as null, an array or an object counts as absent.
+        :data:`_UNPARSEABLE_MESSAGE`. Diagnostics go to the OPT-IN
+        *error_logger* only -- ``(status_code, content_type, body)``, with
+        ``body`` sanitized, PII-scrubbed and capped at the 200-byte snippet
+        limit by ``_diagnostic_body`` -- and are discarded when it is omitted,
+        so a hostile upstream body can never travel off-box inside the
+        exception text OR through a diagnostics sink that was only handed a
+        snippet. A member that arrives as a STRING or a SCALAR (number,
+        boolean) is coerced to its wire string form; a member that arrives
+        as null, an array or an object counts as absent.
 
         Args:
             status_code: HTTP status of the failed response.
             body: Raw response bytes (never interpolated into the error).
             content_type: Response ``Content-Type`` (diagnostics only).
-            error_logger: Optional sink for upstream diagnostics; a logger
-                that itself raises is swallowed and never masks this error.
+            error_logger: Optional sink for upstream diagnostics. It receives
+                the SANITIZED body -- control runes stripped, MSISDNs and
+                receipt tokens masked, capped at the snippet limit -- because
+                it is a log sink too; a logger that itself raises is
+                swallowed and never masks this error.
         """
         raw = {"requestId": "", "errorCode": "", "errorMessage": ""}
         try:
@@ -248,7 +305,9 @@ class MpesaError(Exception):
             err.error_message = _UNPARSEABLE_MESSAGE
             if error_logger is not None:
                 try:
-                    error_logger(status_code, content_type, body)
+                    error_logger(status_code,
+                                 _sanitize(content_type or "", _MAX_SNIPPET_CHARS),
+                                 _diagnostic_body(body))
                 except Exception:  # a broken sink must never mask the error
                     pass
         return err
