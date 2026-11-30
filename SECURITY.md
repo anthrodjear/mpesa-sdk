@@ -2,13 +2,13 @@
 
 ## Supported Versions
 
-The source tree tracks `0.10.1` in all three engines; the last published release is `0.9.0` (npm/Go publication of `0.10.1` is a separate, explicitly authorised owner action). Security fixes are applied to the **latest line only** — older patch lines do not receive backports.
+The source tree tracks `0.11.0` in all three engines; the last published release is `0.10.1` (PyPI, npm and both `v0.10.1` / `go/v0.10.1` tags). Publishing `0.11.0` is a separate, explicitly authorised owner action after promotion to `main`. Security fixes are applied to the **latest line only** — older patch lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|
-| Go         | `go/`        | 0.9.0   | :white_check_mark: latest only     |
-| Python     | `python/`    | 0.9.0   | :white_check_mark: latest only     |
-| TypeScript | `typescript/`| 0.9.0   | :white_check_mark: latest only     |
+| Go         | `go/`        | 0.10.1  | :white_check_mark: latest only     |
+| Python     | `python/`    | 0.10.1  | :white_check_mark: latest only     |
+| TypeScript | `typescript/`| 0.10.1  | :white_check_mark: latest only     |
 
 ## Reporting a Vulnerability
 
