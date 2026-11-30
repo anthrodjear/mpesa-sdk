@@ -221,7 +221,39 @@ opaque custom `RoundTripper`. `Config.AllowOpaqueHTTPTransport` is an
 off-by-default power-user opt-in for genuinely opaque wrappers or test doubles:
 it relaxes only that inspection check, so the caller then owns TLS verification
 and it does **not** relax insecure TLS, the base-URL allowlist or
-`TLSPinningEnabled`. See [SECURITY.md](../SECURITY.md).
+`TLSPinningEnabled`. See
+[SECURITY.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/SECURITY.md).
+
+## Error surface
+
+Every failure the client returns is one of the shapes below. Match with
+`errors.As` / `errors.Is` — never by string comparison on the message.
+
+| Error | Returned when | Detect it with |
+|---|---|---|
+| `*MpesaError` | a non-2xx response, parsed from Daraja's `{requestId, errorCode, errorMessage}` envelope. A body that is **not** that envelope (`{}`, `null`, a WAF page, an HTML error page) yields the generic `ErrorMessage` `unexpected error response from gateway`; the raw diagnostic goes to `Config.ErrorLogger` instead of into the error. | `errors.As(err, &mpesaErr)`, then read `StatusCode`, `RequestID`, `ErrorCode`, `ErrorMessage` |
+| `*LimitError` | an amount above the configured per-transaction ceiling (before any network I/O) or above the daily ceiling while `Config.TrackDaily` is on | `errors.As`; fields `Service`, `Kind` (`MaxPerTransaction` / `MaxPerDay`), `Amount`, `Max`, `ConfigPath` |
+| `*OversizeError` | a response body larger than 1 MiB — HTTP 413 semantics; `Path` names the oversized endpoint | `errors.As` |
+| `ErrNotDispatched` | the request provably never received a gateway **answer**: the transport refused the connection, the context was cancelled, or the OAuth leg failed before any business request left the process | `errors.Is` |
+| `ErrClientClosed` | an operation on a client whose `Close()` has already run | `errors.Is` |
+| plain `fmt.Errorf("mpesa: refresh rate limited …")` | a **non-forced** OAuth refresh attempted while 3 consecutive refresh failures sit inside the 5 s window | `strings.Contains(err.Error(), "refresh rate limited")` — the one failure shape with no sentinel type yet |
+
+`mpesa.Error` is a deprecated alias for `MpesaError`, kept for compatibility;
+new code should use `*MpesaError`.
+
+### Refund semantics of `ErrNotDispatched`
+
+The daily ledger (`Config.TrackDaily`) refunds a reservation **only** for
+`ErrNotDispatched`-shaped failures. An `*OversizeError` and an undecodable 2xx
+both prove the gateway **answered**, so their quota is kept: refunding it would
+let real day-spend exceed `MaxPerDay` without bound, which is the opposite of
+what the ledger exists to enforce. Python's parity rule is the same positive
+classifier (a `requests` `RequestException` means "never answered"), and any
+error type added later therefore fails closed in the keep direction.
+
+The wrapper preserves the caller-visible message byte-for-byte while joining
+the cause into the `Unwrap` chain, so one cancelled call can satisfy both
+`errors.Is(err, ErrNotDispatched)` and `errors.Is(err, context.DeadlineExceeded)`.
 
 ## Testing
 
@@ -238,8 +270,19 @@ cd go && go vet ./... && go test -race -v -count=1 ./...
 
 ## Documentation
 
-Per-endpoint wire contracts are the source of truth:
+Start with what ships inside the module:
+
+- [docs/CONTRACT.md](docs/CONTRACT.md) — the condensed contract reference:
+  supported endpoints, the auth/clock model, the callback hierarchy and its
+  five controls, the critical wire-field casing (including Safaricom's
+  misspellings), and result-code classification.
+- [CHANGES.md](CHANGES.md) — the Go engine's release history through `0.11.1`,
+  with cross-engine notes summarized rather than duplicated.
+
+The full per-endpoint wire contracts — field-by-field schemas and the complete
+result-code catalogs — live in the repository:
 [docs/apis/](https://github.com/anthrodjear/mpesa-sdk/tree/main/docs/apis) ·
+[SECURITY.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/SECURITY.md) ·
 full package docs on
 [pkg.go.dev](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go).
 

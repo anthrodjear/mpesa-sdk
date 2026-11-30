@@ -19,11 +19,20 @@
 //
 // # The authoritative contract
 //
-// Exact field casing, endpoint versions and result-code catalogs live in
-// docs/apis/*.md at the repository root. Safaricom's gateway is
-// case-sensitive and misspells several wire fields (OriginatorCoversationID,
-// RecieverIdentifierType, Occassion); this SDK reproduces them verbatim on
-// the wire while exposing correctly spelled Go identifiers.
+// A condensed contract reference ships INSIDE this module at docs/CONTRACT.md
+// (supported endpoints, the auth/clock model, the callback hierarchy and its
+// five controls, the critical wire-field casing and a result-code
+// classification summary); the Go engine's release history is in CHANGES.md
+// next to it, and README.md carries the install/quick-start and the error
+// surface. The authoritative per-endpoint contracts — exact field casing,
+// endpoint versions and the full result-code catalogs — live in
+// docs/apis/*.md at the repository root
+// (https://github.com/anthrodjear/mpesa-sdk/tree/main/docs/apis).
+//
+// Safaricom's gateway is case-sensitive and misspells several wire fields
+// (OriginatorCoversationID, RecieverIdentifierType, Occassion); this SDK
+// reproduces them verbatim on the wire while exposing correctly spelled Go
+// identifiers.
 //
 // # Safety notes
 //
