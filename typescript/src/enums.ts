@@ -64,14 +64,19 @@ export class MpesaEnum<T extends string> {
    * Strict exact-match lookup — never trimmed, case-folded or fuzzy.
    * Throws a descriptive `TypeError` on invalid input; never returns undefined.
    *
+   * Membership is resolved with a `find` type predicate, so the accepted
+   * member is returned already typed `T` — no `as` cast on the raw
+   * caller-supplied string that the type system cannot prove.
+   *
    * @example
    * ```ts
    * const cmd = MpesaEnum.coerce(rawInput, CommandID.ALL.map(e => e.value));
    * ```
    */
   static coerce<T extends string>(value: unknown, validSet: readonly T[]): T {
-    if (typeof value === "string" && validSet.includes(value as T)) {
-      return value as T;
+    if (typeof value === "string") {
+      const match = validSet.find((candidate): candidate is T => candidate === value);
+      if (match !== undefined) return match;
     }
     throw new TypeError(
       `invalid enum value: expected one of ${JSON.stringify(validSet)}, got ${safeStringify(value)}`,

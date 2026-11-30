@@ -63,36 +63,34 @@ import {
 import { NotDispatchedError, TokenManager, isNotDispatchedError } from "./auth.js";
 import { readBodyBounded, bodyTooLargeError } from "./_bounded-read.js";
 import { assertTLSVerificationEnabled } from "./tls-guard.js";
-import type {
-  STKPushRequest,
-  STKQueryRequest,
-  B2CRequest,
-  B2BPaymentRequest,
-  TaxRemittanceRequest,
-  BillRegisterRequest,
-  BillQueryRequest,
-  BillUpdateRequest,
-  BillDeleteRequest,
-  TransactionStatusRequest,
-  AccountBalanceRequest,
-  ReversalRequest,
-  C2BRegisterRequest,
-  C2BSimulateRequest,
-  DynamicQRRequest,
-  STKPushResponse,
-  STKQueryResponse,
-  ConversationResponse,
-  BillAckResponse,
-  C2BAckResponse,
-  QRCodeResponse,
-} from "./types.js";
 import {
+  type SecurityEventSink,
+  type STKPushRequest,
+  type STKQueryRequest,
+  type B2CRequest,
+  type B2BPaymentRequest,
+  type TaxRemittanceRequest,
+  type BillRegisterRequest,
+  type BillQueryRequest,
+  type BillUpdateRequest,
+  type BillDeleteRequest,
+  type TransactionStatusRequest,
+  type AccountBalanceRequest,
+  type ReversalRequest,
+  type C2BRegisterRequest,
+  type C2BSimulateRequest,
+  type DynamicQRRequest,
+  type STKPushResponse,
+  type STKQueryResponse,
+  type ConversationResponse,
+  type BillAckResponse,
+  type C2BAckResponse,
+  type QRCodeResponse,
   configureSecurityEventSink,
   emitSecurityEvent,
   securityAmountBucket,
   decodeQRCodeResponse,
 } from "./types.js";
-import type { SecurityEventSink } from "./types.js";
 // Re-exported so consumers of client.js (and the package barrel in index.ts,
 // which already re-exports MpesaClientOptions from here) can name the sink
 // contract without reaching into an internal module.
@@ -508,10 +506,17 @@ function isBlockedIP(host: string): boolean {
   if (mappedDotted?.[1] !== undefined) return isBlockedIPv4(mappedDotted[1]);
   const mappedHex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
   if (mappedHex) {
-    const hi = Number.parseInt(mappedHex[1] as string, 16);
-    const lo = Number.parseInt(mappedHex[2] as string, 16);
-    const embedded = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    return isBlockedIPv4(embedded);
+    // Destructured with an undefined guard (noUncheckedIndexedAccess) instead
+    // of asserting the capture groups away: the anchored pattern makes both
+    // groups mandatory, so the guard is defensive only and never changes the
+    // classification below.
+    const [, hiHex, loHex] = mappedHex;
+    if (hiHex !== undefined && loHex !== undefined) {
+      const hi = Number.parseInt(hiHex, 16);
+      const lo = Number.parseInt(loHex, 16);
+      const embedded = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return isBlockedIPv4(embedded);
+    }
   }
   if (h.includes(":")) {
     // Any ":" means an IP literal (DNS names never contain ":").
@@ -869,8 +874,9 @@ function sharedTokenManager(
  *   `false` to surface the 401 immediately with NO second fetch and NO
  *   forced token refresh (callers that mint their own credentials per
  *   request, or that must not invalidate sibling tokens, opt out).
- * @property errorLogger - OPT-IN diagnostic sink for the RAW body of a
- *   non-2xx response whose body is NOT a Daraja error envelope (a WAF page,
+ * @property errorLogger - OPT-IN diagnostic sink for a SANITIZED, byte-capped and
+ *   PII-scrubbed snippet of a non-2xx response whose body is NOT a Daraja error
+ *   envelope (a WAF page,
  *   an HTML error page, a truncated body). The exception text itself stays
  *   generic — "unexpected error response from gateway" — because an
  *   exception object is logged by every logger on the call path and must
@@ -1017,8 +1023,12 @@ export class MpesaClient {
     assertTLSVerificationEnabled();
     this._config = opts.config;
     this._baseUrl = normalizeBaseUrl(opts.config.environment.baseUrl);
-    this._timeoutMs = Number.isFinite(opts.timeoutMs) && (opts.timeoutMs ?? 0) > 0
-      ? opts.timeoutMs!
+    // Explicit narrowing instead of a non-null assertion on the SAME optional
+    // in the branch condition: absent / non-finite / non-positive values fall
+    // back to DEFAULT_TIMEOUT_MS exactly as before.
+    const timeoutMs = opts.timeoutMs;
+    this._timeoutMs = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
       : DEFAULT_TIMEOUT_MS;
     this._now = opts.now ?? (() => Date.now());
     this._fetch = opts.fetch ?? globalThis.fetch.bind(globalThis);

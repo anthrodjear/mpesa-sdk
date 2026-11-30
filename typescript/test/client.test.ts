@@ -1374,7 +1374,7 @@ describe("Error envelope", () => {
 // ---------------------------------------------------------------------------
 
 describe("MpesaClient errorLogger option", () => {
-  it("receives the raw body of a non-2xx response with a non-envelope body", async () => {
+  it("receives a sanitized snippet of a non-2xx response with a non-envelope body", async () => {
     const seen: Array<{ status: number; contentType: string; body: string | Uint8Array }> = [];
     fetchMock.mockImplementation(async (url: string) => {
       const path = new URL(url).pathname;

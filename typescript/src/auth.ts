@@ -43,11 +43,33 @@ import { assertTLSVerificationEnabled } from "./tls-guard.js";
  * `console.dir(tm, { showHidden:true })` walks all own properties, including
  * non-enumerable ones. Prototype accessors below keep read-back unchanged.
  */
-const TM_SECRETS = new WeakMap<TokenManager, {
+type TokenManagerSecrets = {
   consumerKey: string;
   consumerSecret: string;
   token: string | null;
-}>();
+};
+
+const TM_SECRETS = new WeakMap<TokenManager, TokenManagerSecrets>();
+
+/**
+ * WeakMap read that fails CLOSED instead of asserting.
+ *
+ * The constructor installs the entry before any accessor can run (and before
+ * the instance is used at all), so a miss means an accessor was invoked on an
+ * object that never came through that constructor — a broken internal
+ * invariant. Throwing here keeps the `_consumerKey` / `_consumerSecret` /
+ * `_token` accessors honest without a non-null assertion on a lookup whose
+ * type is `T | undefined`.
+ */
+function secretsOf(tm: TokenManager): TokenManagerSecrets {
+  const entry = TM_SECRETS.get(tm);
+  if (entry === undefined) {
+    throw new Error(
+      "mpesa: internal error: TokenManager credentials not initialized (constructed outside this module?)",
+    );
+  }
+  return entry;
+}
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -237,11 +259,11 @@ export class TokenManager {
    * Secret fields are WeakMap-backed (see {@link TM_SECRETS}), so they are
    * prototype accessors — never own properties a `showHidden` walk can see.
    */
-  private get _consumerKey(): string { return TM_SECRETS.get(this)!.consumerKey; }
-  private get _consumerSecret(): string { return TM_SECRETS.get(this)!.consumerSecret; }
+  private get _consumerKey(): string { return secretsOf(this).consumerKey; }
+  private get _consumerSecret(): string { return secretsOf(this).consumerSecret; }
   /** Cached bearer token (null until first fetch). */
-  private get _token(): string | null { return TM_SECRETS.get(this)!.token; }
-  private set _token(value: string | null) { TM_SECRETS.get(this)!.token = value; }
+  private get _token(): string | null { return secretsOf(this).token; }
+  private set _token(value: string | null) { secretsOf(this).token = value; }
   /** Wall-clock expiry of the cached token (ms epoch). */
   private _expiresAt: number = 0;
   /** Generation counter — bumped on every successful refresh. */
@@ -296,8 +318,12 @@ export class TokenManager {
     // own properties including non-enumerable ones and would print them.
     // The prototype accessors above keep read-back and the public API intact.
     TM_SECRETS.set(this, { consumerKey: key, consumerSecret: secret, token: null });
-    this._timeoutMs = Number.isFinite(opts.timeoutMs) && (opts.timeoutMs ?? 0) > 0
-      ? opts.timeoutMs!
+    // Explicit narrowing instead of a non-null assertion on the SAME optional
+    // in the branch condition: absent / non-finite / non-positive values fall
+    // back to DEFAULT_TIMEOUT_MS exactly as before.
+    const timeoutMs = opts.timeoutMs;
+    this._timeoutMs = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
       : DEFAULT_TIMEOUT_MS;
     this._now = opts.now ?? (() => Date.now());
     this._fetch = opts.fetch ?? globalThis.fetch.bind(globalThis);

@@ -702,6 +702,16 @@ describe("parseAsyncResult", () => {
     ).toThrow(/missing Result wrapper/);
   });
 
+  it("rejects a non-plain-object body (array) at the envelope gate", () => {
+    // The shared isPlainObject guard refuses arrays outright, matching
+    // ParsedAsyncResult.parse — an array body never reaches the missing-Result
+    // branch, and the failure is still a typed MpesaDecodeError.
+    expect(() => parseAsyncResult([{ ResultCode: "0" }])).toThrow(
+      /invalid async result envelope/,
+    );
+    expect(() => parseAsyncResult([])).toThrow(/invalid async result envelope/);
+  });
+
   it("parses and unwraps { Result: { ... } } envelope (Daraja wire shape)", () => {
     const result = parseAsyncResult({
       Result: {

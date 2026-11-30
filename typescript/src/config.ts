@@ -46,6 +46,15 @@
  * @packageDocumentation
  */
 
+import {
+  DEFAULT_TRANSACTION_LIMITS,
+  LIMIT_SERVICE_KEYS,
+  isValidCeiling,
+  resolveTransactionLimits,
+  type PartialTransactionLimits,
+  type TransactionLimits,
+} from "./limits.js";
+
 /**
  * Daraja platform environment — sandbox or production.
  *
@@ -102,15 +111,6 @@ function validateField(value: unknown, name: string, check: (v: string) => boole
   if (typeof value !== "string" || !check(value)) throw new ConfigError(`mpesa: ${name}: ${reason}`);
 }
 
-import {
-  DEFAULT_TRANSACTION_LIMITS,
-  LIMIT_SERVICE_KEYS,
-  isValidCeiling,
-  resolveTransactionLimits,
-  type PartialTransactionLimits,
-  type TransactionLimits,
-} from "./limits.js";
-
 /**
  * Daraja platform base URLs this SDK is willing to mint tokens against.
  * The base URL MUST arrive from trusted config (Environment.SANDBOX or
@@ -165,11 +165,33 @@ function maskCredential(value: string): string {
  * so the only reliable hiding place is a key held outside the object. The
  * public read API is preserved by prototype getters on the class below.
  */
-const CONFIG_SECRETS = new WeakMap<Config, {
+type ConfigSecrets = {
   consumerKey: string;
   consumerSecret: string;
   passkey: string;
-}>();
+};
+
+const CONFIG_SECRETS = new WeakMap<Config, ConfigSecrets>();
+
+/**
+ * WeakMap read that fails CLOSED instead of asserting.
+ *
+ * The constructor installs the entry before `validate()` runs (and before the
+ * instance is frozen), so a miss means a prototype getter was invoked on an
+ * object that never came through that constructor — a broken internal
+ * invariant, never a caller-reachable {@link ConfigError}. Throwing here keeps
+ * the getters honest without a non-null assertion on a lookup whose type is
+ * `T | undefined`.
+ */
+function secretsOf(cfg: Config): ConfigSecrets {
+  const entry = CONFIG_SECRETS.get(cfg);
+  if (entry === undefined) {
+    throw new Error(
+      "mpesa: internal error: Config credentials not initialized (constructed outside this module?)",
+    );
+  }
+  return entry;
+}
 
 /**
  * Strip trailing slashes from a base URL in linear time. The previous
@@ -211,13 +233,13 @@ export class Config {
    * surface it. The value stays readable as `cfg.consumerKey`; use
    * {@link Config.maskedConsumerKey} for a log-safe rendering.
    */
-  get consumerKey(): string { return CONFIG_SECRETS.get(this)!.consumerKey; }
+  get consumerKey(): string { return secretsOf(this).consumerKey; }
   /**
    * OAuth consumer secret — non-empty string. WeakMap-backed via a prototype
    * getter, so it is never an own property and cannot leak through any
    * inspect walk or `{ ...cfg }`. Readable as `cfg.consumerSecret`.
    */
-  get consumerSecret(): string { return CONFIG_SECRETS.get(this)!.consumerSecret; }
+  get consumerSecret(): string { return secretsOf(this).consumerSecret; }
   /**
    * M-Pesa shortcode — digits-only, 5 to 10 characters, OR empty.
    * Empty is allowed (Go/Py parity) for callers that pass the shortcode
@@ -236,7 +258,7 @@ export class Config {
    * never an own property, so it cannot leak through `console.dir(cfg,
    * { showHidden: true })` or `{ ...cfg }`.
    */
-  get passkey(): string { return CONFIG_SECRETS.get(this)!.passkey; }
+  get passkey(): string { return secretsOf(this).passkey; }
   /** Target environment (defaults to SANDBOX). */
   readonly environment: Environment;
   /**
