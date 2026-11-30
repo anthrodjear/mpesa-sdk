@@ -3,6 +3,7 @@ package mpesa
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // captureLogger is a test ErrorLogger that records the last diagnostic.
@@ -108,6 +109,8 @@ func TestParseErrorArrayFieldFallsBackToGeneric(t *testing.T) {
 
 // When an ErrorLogger is configured, it must receive the full diagnostic
 // (status, content-type, body) even though the caller sees a generic message.
+// A CLEAN, short body arrives byte-for-byte; hostile/PII/oversize bodies are
+// bounded (see the tests below), so the raw handle never escapes this path.
 func TestParseErrorLoggerReceivesDiagnostics(t *testing.T) {
 	body := []byte("<html><body>WAF Blocked</body></html>")
 	var logger captureLogger
@@ -155,6 +158,191 @@ func TestParseErrorEnvelopeNoLoggerCall(t *testing.T) {
 	}
 	if logger.called {
 		t.Error("ErrorLogger.LogError must not be called for standard envelope responses")
+	}
+}
+
+// The opt-in diagnostic body must be sanitized before it reaches an
+// ErrorLogger: the same control-rune/Unicode strip applied to envelope fields.
+// A WAF page carrying newlines, CR, ANSI escapes, BEL or NUL must not be able
+// to inject new log lines (log forging) or terminal escapes into an operator's
+// viewer, and the caller-facing error must stay untouched by all of it.
+func TestParseErrorLoggerBodySanitized(t *testing.T) {
+	body := []byte("<html>\nblocked\r\n\x1b[31mFATAL\x1b[0m\x07\x00by WAF\u2028line2\u200B</html>")
+	var logger captureLogger
+	err := parseError(502, "text/html", body, &logger)
+
+	if !logger.called {
+		t.Fatal("ErrorLogger.LogError was not called for the non-envelope body")
+	}
+	for _, rn := range []string{"\n", "\r", "\x1b", "\x07", "\x00", "\u2028", "\u200B"} {
+		if strings.Contains(string(logger.body), rn) {
+			t.Errorf("logger body %q retains %q: log injection surface", logger.body, rn)
+		}
+	}
+	// The sanitized snippet is still a diagnostic, not an empty stub.
+	if strings.TrimSpace(string(logger.body)) == "" {
+		t.Error("sanitizer stripped the whole body: the diagnostic is now useless")
+	}
+	// Status and content-type still travel with it, untouched.
+	if logger.status != 502 || logger.contentType != "text/html" {
+		t.Errorf("logger diagnostics = (%d, %q), want (502, text/html)", logger.status, logger.contentType)
+	}
+	// The caller-visible error is the generic message, byte-for-byte.
+	e, ok := err.(*Error)
+	if !ok {
+		t.Fatalf("parseError returned %T, want *Error", err)
+	}
+	if e.ErrorMessage != "unexpected error response from gateway" {
+		t.Errorf("ErrorMessage = %q, want the generic message", e.ErrorMessage)
+	}
+	if msg := e.Error(); strings.ContainsAny(msg, "\n\r\x1b") {
+		t.Errorf("Error() = %q renders control characters", msg)
+	}
+}
+
+// The diagnostic body is hard-capped at maxSnippetBytes: a hostile or broken
+// gateway must not be able to push an unbounded blob (or a whole 1 MiB
+// response) into whatever sink the logger writes to.
+func TestParseErrorLoggerBodyByteCapped(t *testing.T) {
+	cases := []struct {
+		name string
+		body []byte
+	}{
+		{"long ASCII", []byte(strings.Repeat("A", maxSnippetBytes*8) + "TAIL-MARKER")},
+		{"long multi-byte", []byte(strings.Repeat("é", maxSnippetBytes*4))},
+		{"long hostile", []byte(strings.Repeat("254705912645\n", 200))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logger captureLogger
+			_ = parseError(502, "text/html", tc.body, &logger)
+			if !logger.called {
+				t.Fatal("ErrorLogger.LogError was not called")
+			}
+			if len(logger.body) > maxSnippetBytes {
+				t.Fatalf("logger body = %d bytes, want <= %d", len(logger.body), maxSnippetBytes)
+			}
+			// Truncation must land on a rune boundary, never mid-rune.
+			if !utf8.Valid(logger.body) {
+				t.Errorf("logger body is not valid UTF-8 after capping: %q", logger.body)
+			}
+		})
+	}
+	// A body that fits is forwarded whole (no needless truncation).
+	short := []byte("<html>short</html>")
+	var logger captureLogger
+	_ = parseError(502, "text/html", short, &logger)
+	if string(logger.body) != string(short) {
+		t.Errorf("logger body = %q, want %q byte-for-byte", logger.body, short)
+	}
+}
+
+// The diagnostic body is scrubbed for PII with the SAME scrubbers the envelope
+// fields use: a gateway echoing an MSISDN or a receipt token inside an HTML
+// error page must not write customer PII into an operator's log.
+func TestParseErrorLoggerBodyPIIScrubbed(t *testing.T) {
+	body := []byte(`<html>failed for 254705912645 receipt NLJ7RT61SV from 0712345678</html>`)
+	var logger captureLogger
+	_ = parseError(502, "text/html", body, &logger)
+
+	if !logger.called {
+		t.Fatal("ErrorLogger.LogError was not called")
+	}
+	got := string(logger.body)
+	for _, secret := range []string{"254705912645", "0712345678", "NLJ7RT61SV"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("logger body %q leaks %q", got, secret)
+		}
+	}
+	if !strings.Contains(got, "[REDACTED]") {
+		t.Errorf("logger body = %q, want the [REDACTED] marker", got)
+	}
+}
+
+// A MSISDN or receipt token split by invisible gateway characters must be
+// masked, not reconstituted by the sanitizer. This pins the strip → scrub
+// → final sanitize order.
+func TestParseErrorLoggerBodyPIIScrubbedControlSplit(t *testing.T) {
+	body := []byte("<html>error for 2547\u200b05912645 receipt NLJ7\u200bRT61SV " +
+		"and 254705912\n645</html>")
+	var logger captureLogger
+	_ = parseError(502, "text/html", body, &logger)
+
+	if !logger.called {
+		t.Fatal("ErrorLogger.LogError was not called")
+	}
+	got := string(logger.body)
+	for _, secret := range []string{"254705912645", "NLJ7RT61SV"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("logger body %q leaks %q (control-split scrub bypass)", got, secret)
+		}
+	}
+	if strings.ContainsAny(got, "\u200b\n\r\x1b") {
+		t.Errorf("logger body %q still contains an invisible or control character", got)
+	}
+	if !strings.Contains(got, "[REDACTED]") {
+		t.Errorf("logger body = %q, want the [REDACTED] marker", got)
+	}
+}
+
+// The gateway-controlled Content-Type header is a log channel too: strip
+// control and format characters before handing it to the sink.
+func TestParseErrorLoggerContentTypeSanitized(t *testing.T) {
+	var logger captureLogger
+	_ = parseError(502, "text/html; charset=\u200b utf-8\x1b[31m", []byte("<html>x"), &logger)
+
+	if !logger.called {
+		t.Fatal("ErrorLogger.LogError was not called")
+	}
+	if strings.ContainsAny(logger.contentType, "\u200b\x1b\n\r") {
+		t.Errorf("logger contentType = %q, want a sanitized header value", logger.contentType)
+	}
+	if !strings.Contains(logger.contentType, "text/html") {
+		t.Errorf("logger contentType = %q, want the harmless prefix preserved", logger.contentType)
+	}
+}
+
+// A nil logger stays silent on a hostile body: no panic, no panic path, and
+// the caller still gets the generic message.
+func TestParseErrorNilLoggerSilentOnHostileBody(t *testing.T) {
+	body := []byte("<html>\n\x1b[31m254705912645" + strings.Repeat("A", maxResponseLen) + "</html>")
+	err := parseError(502, "text/html", body, nil)
+
+	e, ok := err.(*Error)
+	if !ok {
+		t.Fatalf("parseError returned %T, want *Error", err)
+	}
+	if e.StatusCode != 502 || e.ErrorMessage != "unexpected error response from gateway" {
+		t.Errorf("error = %+v, want the generic 502 message", e)
+	}
+}
+
+// The snippet cap is for the LOGGER path only: a standard envelope never
+// reaches the logger, and its ErrorCode/StatusCode survive byte-for-byte
+// (the 401 retry probe keys on the exact wire code). The envelope fields keep
+// their own, larger maxWireFieldBytes cap.
+func TestParseErrorEnvelopeUnaffectedBySnippetCap(t *testing.T) {
+	body := []byte(`{"requestId":"27504-1","errorCode":"500.001.11","errorMessage":"` +
+		strings.Repeat("e", maxSnippetBytes*4) + `"}`)
+	var logger captureLogger
+	err := parseError(500, "application/json", body, &logger)
+
+	e, ok := err.(*Error)
+	if !ok {
+		t.Fatalf("parseError returned %T, want *Error", err)
+	}
+	if logger.called {
+		t.Error("ErrorLogger.LogError must not be called for a standard envelope response")
+	}
+	if e.StatusCode != 500 {
+		t.Errorf("StatusCode = %d, want 500 untouched", e.StatusCode)
+	}
+	if e.ErrorCode != "500.001.11" {
+		t.Errorf("ErrorCode = %q, want %q untouched (not snippet-capped)", e.ErrorCode, "500.001.11")
+	}
+	// The envelope's own cap is maxWireFieldBytes, NOT maxSnippetBytes.
+	if len(e.ErrorMessage) != maxWireFieldBytes {
+		t.Errorf("len(ErrorMessage) = %d, want %d", len(e.ErrorMessage), maxWireFieldBytes)
 	}
 }
 

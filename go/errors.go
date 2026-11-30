@@ -131,7 +131,10 @@ type ErrorLogger interface {
 //   - "not JSON at all" (WAF pages, HTML, truncated bodies, bare scalars,
 //     arrays) — json.Unmarshal into errorEnvelope fails and the caller sees a
 //     generic message, while detailed diagnostics (content-type, byte length,
-//     ASCII snippet) are forwarded to the optional logger.
+//     ASCII snippet) are forwarded to the optional logger. The logger body is
+//     the ONE surface that sees raw gateway bytes, so it is sanitized, PII-
+//     scrubbed and byte-capped first (see errorLogSnippet) — a hostile page
+//     cannot use it to forge log lines or leak customer PII.
 //   - "JSON with wrong types" — the tolerant FlexString fields absorb the
 //     mismatch, so whatever survived decoding still reaches the caller. Only a
 //     body that decodes as JSON but carries NO envelope field at all ("null",
@@ -148,10 +151,32 @@ func parseError(status int, contentType string, body []byte, logger ErrorLogger)
 	if notJSON || (env.ErrorCode == "" && env.ErrorMessage == "" && env.RequestID == "") {
 		e.ErrorMessage = "unexpected error response from gateway"
 		if logger != nil {
-			logger.LogError(status, contentType, body)
+			// The logger is the ONE surface that sees raw gateway bytes, so
+			// it is the surface that needs the most protection: hand it a
+			// sanitized, scrubbed, byte-capped snippet, never the raw body.
+			logger.LogError(status, sanitizeWireString(contentType, maxWireFieldBytes), errorLogSnippet(body))
 		}
 	}
 	return e
+}
+
+// errorLogSnippet renders a non-envelope body for the optional ErrorLogger.
+// The logger is the only surface that receives raw gateway bytes, so it goes
+// through the SAME defences the envelope fields get — control-rune and
+// Unicode format stripping (so a WAF page cannot inject newlines or terminal
+// escapes into an operator's log), PII scrubbing (so a gateway echo cannot
+// write an MSISDN or receipt token into the sink) — and then a hard cap at
+// maxSnippetBytes, so neither a hostile nor merely huge body can flood it.
+//
+// Order is strip → scrub → final sanitize+cap: stripping first rejoins a token
+// split by an invisible character (so `2547\u200b05912645` is scrubbed, not
+// reconstituted by the sanitizer), scrubbing next masks the token, and the
+// final pass enforces the byte cap on rune boundaries. The [REDACTED] marker is
+// printable ASCII, so it survives the cap unchanged.
+func errorLogSnippet(body []byte) []byte {
+	stripped := sanitizeWireString(string(body), maxResponseLen)
+	scrubbed := scrubPII(stripped)
+	return []byte(sanitizeWireString(scrubbed, maxSnippetBytes))
 }
 
 // sanitizeWireString strips control runes — the C0 range and DEL, plus the
