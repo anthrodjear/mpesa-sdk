@@ -4,14 +4,14 @@
 > Capslock capability analysis of the Go SDK **as shipped at v0.5.1**. Every
 > count, control statement and assessment below describes that release only.
 > **B2B Express Checkout, Tax Remittance and Bill Manager shipped in 0.7.0**
-> (see `CHANGES.md`) and the current source version is **0.11.1** (last published release: 0.9.0); those code paths
+> (see `CHANGES.md`) and the current source version is **0.12.0** (last published release: 0.12.0); those code paths
 > did not exist when these numbers were measured and have **not** been
 > re-measured by Capslock here. A fresh 0.8.0 capability run is recorded in
 > `docs/security-audit-0.8.0.md`. The 2026-11-02 addendum records a
 > subsequent source review, but it is not a fresh capability run. Do not
-> read the counts here as a statement about the 0.11.1 capability footprint.
+> read the counts here as a statement about the 0.12.0 capability footprint.
 
-**Version:** v0.5.1 (historical — superseded by 0.10.1)\
+**Version:** v0.5.1 (historical — superseded by 0.12.0)\
 **Date:** 2026-10-22  
 **Module:** `github.com/anthrodjear/mpesa-sdk/go`  
 **Analysis Tool:** [Google Capslock](https://github.com/google/capslock) v0.3.4
@@ -171,7 +171,8 @@ defect reproduced from freshly compiled current source before any fix) found and
 following. **No new capability CLASS was introduced**: the changed code is input validation, error
 classification and string redaction inside paths that already held the NETWORK / UNSAFE_POINTER /
 REFLECT capabilities listed above — nothing reaches the filesystem, spawns processes, or opens a
-new sink. A fresh Capslock run is nonetheless scheduled for the next release, and the control
+new sink. The fresh Capslock run that was scheduled here has since been performed for the
+`0.12.0` line and is recorded in `docs/security-audit-0.12.0.md`; the control
 matrix above is unchanged except as noted.
 
 | # | Sev | Defect (pre-0.6.0) | Fix | New capability |
