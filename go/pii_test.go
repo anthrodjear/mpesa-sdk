@@ -151,13 +151,13 @@ func TestScrubPIILeavesDiagnosticsUnchanged(t *testing.T) {
 // patterns is ASCII, so a full-width MSISDN is not redacted (the same
 // rejection Python and TypeScript implement).
 func TestFullWidthMSISDNIsNotRedacted(t *testing.T) {
-	fullWidth := "ï¼’ï¼•ï¼”ï¼—ï¼ï¼•ï¼™ï¼‘ï¼’ï¼–ï¼”ï¼•"
+	fullWidth := "\uff12\uff15\uff14\uff17\uff10\uff15\uff19\uff11\uff12\uff16\uff14\uff15"
 	if got := scrubPII(fullWidth); got != fullWidth {
 		t.Errorf("scrubPII(%q) = %q: a full-width MSISDN must stay unredacted (ASCII-digit rejection)", fullWidth, got)
 	}
 	// A full-width prefix followed by ASCII digits is likewise not an
 	// MSISDN: the compacted token is not ten ASCII digits.
-	mixed := "ï¼’ï¼•ï¼”ï¼—05912645"
+	mixed := "\uff12\uff15\uff14\uff17" + "05912645"
 	if got := scrubPII(mixed); got != mixed {
 		t.Errorf("scrubPII(%q) = %q: mixed-script digits must not mask", mixed, got)
 	}

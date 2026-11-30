@@ -54,8 +54,11 @@ func TestLimitFromConfigDoesNotAliasCallerMemory(t *testing.T) {
 	if got == nil || *got != 700_000 {
 		t.Fatalf("LimitFromConfig(700000) = %v, want a 700000 ceiling", got)
 	}
-	// Mutate the caller's variable AFTER the call.
+	// Mutate the caller's variable AFTER the call. Reading v again keeps
+	// the mutation meaningful to linters; the point is that got's pointee
+	// must not follow a later write to the caller's own copy.
 	v = 1
+	_ = v
 	if *got != 700_000 {
 		t.Fatalf("LimitFromConfig aliased the caller's variable: pointee moved to %d", *got)
 	}
