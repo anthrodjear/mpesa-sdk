@@ -81,6 +81,16 @@ is enforced across all six version literals by CI.
   exists"), and `go/README.md` now names `LogSafe()` in its Credential-hygiene
   section. Closing it would require a dedicated redacting wire codec — a
   breaking change, deferred.
+- **Documentation corrections.** `NewOriginatorID`'s stale "never returned"
+  claim is fixed (the effective key is echoed in the ACK), the persist-and-reuse
+  retry guidance now covers B2B and Tax alongside B2C, and `doc.go` states the
+  caller-side payout-idempotency contract. `ErrNotDispatched` is explicitly
+  answer-based, not proof of non-payment, with the `context.DeadlineExceeded`
+  pointer. The README gains `LogSafe()`, an `ErrorLogger` example, an
+  "Observability" section and the testing-proxy corollary; the callback example
+  method-gates POST first; the auth section states the multi-replica one-owner
+  rule; the `Config.Now` comment states the rate-limit gate reads a raw
+  monotonic clock. See `json.Marshal` limitation bullet above.
 
 # 0.11.1 (2026-11-30)
 
