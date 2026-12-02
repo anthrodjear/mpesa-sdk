@@ -43,6 +43,18 @@ is enforced across all six version literals by CI.
   cap still runs first. Callers who relied on `{}` or a flat body parsing
   successfully now get an error; that is the point of the tightening,
   because an unsigned, structurally-invalid body is never a callback.
+- **The refresh rate limit now has a sentinel type.** `ErrRefreshRateLimited`
+  is exported and joined into the gate failure with `%w`, so
+  `errors.Is(err, mpesa.ErrRefreshRateLimited)` classifies it — the shape
+  the README error table previously called out as the one failure with no
+  sentinel, forcing callers to `strings.Contains` the message. The
+  caller-visible text is unchanged:
+  `mpesa: refresh rate limited after N consecutive failures (last attempt … ago,
+  need …)` keeps its exact rendering and only gains the
+  `: mpesa: refresh rate limited` suffix that `fmt.Errorf` appends, so
+  message-based log matching and pinned tests keep working. Parity: Python
+  still raises the typed `RefreshRateLimitedError`
+  (`python/mpesa/exceptions.py`) and TypeScript still `MpesaError(429)`.
 
 # 0.12.0 (2026-11-30)
 

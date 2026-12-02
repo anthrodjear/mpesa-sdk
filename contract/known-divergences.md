@@ -93,9 +93,13 @@ non-2xx gateway response in all three engines. It does NOT hold for:
   `context.DeadlineExceeded` or a `Timeout` as an SDK error.
 - **OAuth decode failure** — Go: bare `fmt.Errorf`; Python: `ValueError`;
   TypeScript: typed `MpesaDecodeError` (TS is the only typed one).
-- **Refresh-rate-limited** — Go: bare `fmt.Errorf`; Python: typed
-  `RefreshRateLimitedError` but without the four envelope fields;
-  TypeScript: `MpesaError(429)` with the envelope fields null.
+- **Refresh-rate-limited** — Go: `ErrRefreshRateLimited`, joined into the
+  error with `%w` so `errors.Is` classifies it, with the historical
+  `mpesa: refresh rate limited after N consecutive failures …` message
+  kept byte-for-byte (only a `: mpesa: refresh rate limited` suffix is
+  added); Python: typed `RefreshRateLimitedError` but without the four
+  envelope fields; TypeScript: `MpesaError(429)` with the envelope fields
+  null.
 - **Oversize response** — Go: `*OversizeError` (typed but not `MpesaError`,
   and carries only `Path`); Python/TS: `MpesaError(413)` with the full shape.
 

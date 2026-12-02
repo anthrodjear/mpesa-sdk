@@ -80,8 +80,8 @@ network I/O:
   refuses further *unforced* OAuth attempts for a 5 s window. A 401-triggered
   forced refresh bypasses the gate and advances the failure clock. The gate
   reads MONOTONIC time, so a backward clock step cannot spuriously throttle.
-  A refused refresh is a plain-string error (`refresh rate limited`), not a
-  typed one.
+  A refused refresh is `ErrRefreshRateLimited` (match with `errors.Is`); the
+  caller-visible message keeps its historical prefix.
 - **Credentials.** `SecurityCredential(certPEMorDER, initiatorPassword)` is
   RSA/ECB/PKCS#1 v1.5 — Daraja-mandated, so OAEP is deliberately not used.
   RSA keys below 2048 bits are refused, as are passwords over 245 UTF-8 bytes.
@@ -203,6 +203,6 @@ The money-path rules that sit next to classification:
   value whose zero means "unset" onto `nil` (inherit the baseline).
 
 The error surface — `*MpesaError`, `*LimitError`, `*OversizeError`,
-`ErrNotDispatched`, `ErrClientClosed` and the plain-string refresh-rate-limited
-path, with the daily-ledger refund semantics — is documented in the "Error
-surface" section of [../README.md](../README.md).
+`ErrNotDispatched`, `ErrClientClosed` and `ErrRefreshRateLimited`
+(match with `errors.Is`), with the daily-ledger refund semantics — is
+documented in the "Error surface" section of [../README.md](../README.md).

@@ -1453,8 +1453,13 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 	}
 	if limited {
 		c.events.emit("refresh_rate_limited", "OAuth", "limited", 0, "", 0, 0)
-		return "", fmt.Errorf("mpesa: refresh rate limited after %d consecutive failures (last attempt %v ago, need %v)",
-			failures, since.Round(time.Millisecond), refreshRateLimit)
+		// %w joins ErrRefreshRateLimited so errors.Is can classify a refused
+		// refresh; the format string below is unchanged, so the message keeps
+		// its historical prefix byte-for-byte (log parsers and pinned tests
+		// both depend on it) and only gains the ": mpesa: refresh rate
+		// limited" suffix fmt.Errorf appends.
+		return "", fmt.Errorf("mpesa: refresh rate limited after %d consecutive failures (last attempt %v ago, need %v): %w",
+			failures, since.Round(time.Millisecond), refreshRateLimit, ErrRefreshRateLimited)
 	}
 
 	// A failed refresh must never leave a token the gateway has already

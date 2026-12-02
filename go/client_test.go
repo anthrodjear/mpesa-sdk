@@ -1328,6 +1328,16 @@ func TestRefreshRateLimit(t *testing.T) {
 	if !strings.Contains(err.Error(), "rate limited") {
 		t.Fatalf("error = %v, want rate limit error", err)
 	}
+	// The gate failure is a typed sentinel, not only a message: errors.Is
+	// must classify it. The caller-visible text must keep its historical
+	// prefix byte-for-byte (see the README error table), so both assertions
+	// are pinned here.
+	if !errors.Is(err, ErrRefreshRateLimited) {
+		t.Errorf("errors.Is(err, ErrRefreshRateLimited) = false, want true; err = %v", err)
+	}
+	if !strings.Contains(err.Error(), "mpesa: refresh rate limited after") {
+		t.Errorf("error = %v, want it to keep the \"mpesa: refresh rate limited after\" prefix", err)
+	}
 	if oauthHits != 3 {
 		t.Fatalf("oauthHits = %d, want still 3 (rate limited)", oauthHits)
 	}
