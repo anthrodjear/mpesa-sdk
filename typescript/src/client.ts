@@ -1198,12 +1198,29 @@ export class MpesaClient {
   /**
    * Cached bearer token, refreshing single-flight when stale.
    *
+   * Fails closed after {@link MpesaClient.close}: a closed client mints no
+   * new bearer and dispatches no OAuth round-trip — it throws a
+   * `NotDispatchedError` with the same message the endpoint `_post` guard
+   * uses, so the Basic credential never goes back on the wire. Go parity
+   * (`ErrClientClosed` on every path after `Close()`); Python parity
+   * (`MpesaClient.token()` refuses after `close()`).
+   *
+   * @throws {NotDispatchedError} When the client has been closed.
+   *
    * @example
    * ```ts
    * const token = await client.token();
    * ```
    */
   async token(): Promise<string> {
+    // Fail closed BEFORE the token manager is touched: on a pure-default
+    // client the shared process-wide manager is left intact by `close()`,
+    // and on an injected client the private cache was cleared — either way
+    // falling through would mint a fresh bearer and put the Basic
+    // credential back on the wire.
+    if (this._closed) {
+      throw new NotDispatchedError("mpesa: MpesaClient is closed; no further requests are accepted");
+    }
     return this._tokens.getToken();
   }
 
