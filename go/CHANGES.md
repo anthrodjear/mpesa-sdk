@@ -19,6 +19,31 @@ The current released version is the `Version` constant in `version.go`
 (`0.12.0`). This file adds no version literal of its own; the coordinated bump
 is enforced across all six version literals by CI.
 
+# Unreleased
+
+- **The `{"Result":{…}}` async wrapper is now ENFORCED (fail-closed).**
+  `ParseAsyncResultBody` keeps its 1 MiB pre-parse cap, then structurally
+  probes the top-level shape BEFORE the typed decode: a body carrying no
+  `Result` object — `{}`, a flat forged envelope
+  (`{"ResultType":0,"ResultCode":0,"ResultDesc":"ok","ConversationID":…}`,
+  exactly what a forged `ResultURL` POST would send), or a non-object
+  `"Result"` (`null`, `[]`, a string, a number) — is rejected with a hard
+  error instead of parsing with NO error into a zero-value
+  `AsyncResult.Result`. Python (`AsyncResult.from_json`,
+  `python/mpesa/results.py:256-262`) and TypeScript
+  (`parseAsyncResultBody`, `typescript/src/types.ts:1010-1021`) already
+  refuse these shapes, so the "required in all three engines" claim of the
+  0.10.0 entry above was not exact for Go until now. A forged flat async
+  envelope can no longer reach the zero-value path, and a decoding failure
+  still wraps the underlying `*json.SyntaxError` / `*json.UnmarshalTypeError`
+  for `errors.As` classification. A present-but-empty `{"Result":{}}`
+  object stays accepted: it is the wrapper shape itself.
+  **No valid caller breaks** — every genuine Result envelope has always
+  carried the `"Result"` object, the signature is unchanged, and the 1 MiB
+  cap still runs first. Callers who relied on `{}` or a flat body parsing
+  successfully now get an error; that is the point of the tightening,
+  because an unsigned, structurally-invalid body is never a callback.
+
 # 0.12.0 (2026-11-30)
 
 - **Bounded, sanitized `ErrorLogger` diagnostics.** `Config.ErrorLogger` — the

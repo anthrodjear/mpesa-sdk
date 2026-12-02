@@ -413,7 +413,7 @@ function settle(order: Order, receipt: string | null, amount: number | null): bo
 
 The sync reply is only a **queue ack**. The verdict arrives later as a `{"Result": {…}}` envelope on your `ResultURL`; `QueueTimeOutURL` gets a timeout *notice* (not a failure receipt — treat it as indeterminate and reconcile). Parse it with `AsyncResult.Parameters()` / `parse_balance_segments` equivalents.
 
-**The `{"Result": {…}}` wrapper is mandatory.** TypeScript (`parseAsyncResultBody` / `parseAsyncResult` / `parseAsyncResultJson`, `typescript/src/types.ts`) and Python (`AsyncResult.from_json`, `python/mpesa/results.py`) reject a **flat, unwrapped** `{ResultCode, ResultDesc}` body outright — a forged two-field POST never survives structural validation. Go's entry point is the 1 MiB-capped `mpesa.ParseAsyncResultBody` (`go/results.go`), which decodes the wrapper into `AsyncResult.Result`; a flat body leaves that zero-valued, so `ResultCode` is empty and `Classify()` is INDETERMINATE, never SUCCESS:
+**The `{"Result": {…}}` wrapper is mandatory.** TypeScript (`parseAsyncResultBody` / `parseAsyncResult` / `parseAsyncResultJson`, `typescript/src/types.ts`) and Python (`AsyncResult.from_json`, `python/mpesa/results.py`) reject a **flat, unwrapped** `{ResultCode, ResultDesc}` body outright — a forged two-field POST never survives structural validation. Go's entry point is the 1 MiB-capped `mpesa.ParseAsyncResultBody` (`go/results.go`), which requires the `Result` wrapper **before** unmarshal and rejects a flat body outright — the same fail-closed shape in every engine:
 
 ```python
 result = AsyncResult.from_json(raw_body)

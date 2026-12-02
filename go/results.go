@@ -338,10 +338,41 @@ const maxAsyncResultBodyBytes = 1 << 20
 // shapes. Binding OriginatorConversationID and confirming the authoritative
 // transaction status remain the caller's responsibility; a parsed Result is
 // unsigned and never proof of payment.
+//
+// The top-level shape is `{"Result":{…}}` and ONLY that: a body without a
+// Result object — `{}`, a flat forged `{ResultCode,…}` envelope, or a
+// null/non-object `"Result"` — is rejected before the typed decode, so no
+// attacker-forged POST can parse into a zero-value AsyncResult and travel on
+// as if it were a real callback. This is the wrapper rule Python
+// (AsyncResult.from_json, results.py:256-262) and TypeScript
+// (parseAsyncResultBody, types.ts:1010-1021) already enforce, making the
+// "required in all three engines" claim exact. A present-but-empty
+// `{"Result":{}}` object is still accepted: it IS the wrapper shape.
 func ParseAsyncResultBody(body []byte) (*AsyncResult, error) {
 	if len(body) > maxAsyncResultBodyBytes {
 		return nil, fmt.Errorf("mpesa: async result body too large (%d bytes, max %d)",
 			len(body), maxAsyncResultBodyBytes)
+	}
+	// Structural probe BEFORE the typed decode: json.Unmarshal into
+	// AsyncResult leaves a missing wrapper as a zero-value Result WITH no
+	// error, which is exactly what a forged flat body needs. Requiring the
+	// Result object first makes the boundary fail closed. The probe's decode
+	// error is the same wrapped error the typed decode would have produced.
+	var probe struct {
+		Result json.RawMessage `json:"Result"`
+	}
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return nil, fmt.Errorf("mpesa: parse async result body: %w", err)
+	}
+	// An absent key and a literal null Result both mean "no Result object
+	// present"; null into a map field decodes without error, so it is named
+	// explicitly here.
+	if len(probe.Result) == 0 || string(probe.Result) == "null" {
+		return nil, fmt.Errorf("mpesa: async result body missing Result wrapper")
+	}
+	var resultObj map[string]json.RawMessage
+	if err := json.Unmarshal(probe.Result, &resultObj); err != nil {
+		return nil, fmt.Errorf("mpesa: async result body: Result must be an object")
 	}
 	var res AsyncResult
 	if err := json.Unmarshal(body, &res); err != nil {
