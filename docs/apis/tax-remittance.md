@@ -13,7 +13,10 @@
 
 ## Request
 
-Same core as [B2B](b2b.md) — `OriginatorConversationID`, `Initiator`,
+Same core as [B2B](b2b.md) — `OriginatorConversationID` (optional —
+auto-generated (16-char CSPRNG) when empty; **persist the ACK's effective
+`OriginatorConversationID` and reuse it on every retry** — the gateway
+de-duplicates on it), `Initiator`,
 `SecurityCredential`, `SenderIdentifierType`/`ReceiverIdentifierType`
 (default `"4"`), `Amount`, `PartyA` (your shortcode), `PartyB` (the authority
 shortcode), `AccountReference`, `Remarks`, `QueueTimeOutURL`, `ResultURL` —

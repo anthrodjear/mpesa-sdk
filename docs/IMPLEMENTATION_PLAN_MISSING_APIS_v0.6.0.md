@@ -39,7 +39,9 @@
 | **D6** | TS `console.log(config)` leaked secrets | No `util.inspect.custom` hook | Added inspect hook | **All TS config: Add `inspect.custom` hook** |
 | **D7** | TS raw body in error messages | Embedded body in `MpesaError.message` | Generic message + opt-in sink | **All error paths: Generic + opt-in sink** |
 | **D8** | Changelog documented non-existent options | Copy-paste error | Verify each option exists | **Verify every documented option exists in code** |
-| **D8** | Python `close()` didn't zero token | Only closed session | Documented limitation | Document token lifecycle clearly |
+| ~~**D8**~~ **CLOSED** | ~~Python `close()` didn't zero token~~ | Only closed session | `close()` now clears the token and every endpoint fails closed (`ClientClosedError`); residual limitation is Python's immutable `str` (no byte zeroing possible), documented | Document token lifecycle clearly |
+
+> Note: two rows carry the ID `D8` (this one and the changelog-accuracy row above) — a pre-existing ID collision, recorded here rather than renumbered so existing ID references keep resolving. Follow-up: assign distinct IDs before this table is next revised.
 | **D9** | Rollback ignored day boundary | No day check in `_rollback_daily` | Capture accrual day, skip on day change | **All daily counters: Track accrual day** |
 | **D10** | Lock held during HTTP | `_refresh_locked` held lock during HTTP | Leader/waiter pattern | **Never hold lock during I/O** |
 | **Go 1.26.9** | CVE GO-2026-6809 | Updated to 1.26.10 | CI updated | **Pin Go version in CI & go.mod** |

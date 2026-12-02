@@ -86,6 +86,10 @@ network I/O:
   RSA/ECB/PKCS#1 v1.5 — Daraja-mandated, so OAEP is deliberately not used.
   RSA keys below 2048 bits are refused, as are passwords over 245 UTF-8 bytes.
   `Config` and every credential-bearing type render redacted.
+  `SecurityCredential(cert, password)` parses the certificate and performs the
+  RSA encryption on every call and does **not** cache; build the credential
+  **once per process** (read the cert once, call `SecurityCredential` once) and
+  reuse the returned string for every credentialed request, as the examples do.
 - **One clock, rendered in EAT (UTC+3).** STK `Password` and `Timestamp` MUST
   derive from one shared instant — the two-clock bug causes intermittent
   `500.001.1001`. `Config.Now` is the injectable seam used by token freshness,

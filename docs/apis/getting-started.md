@@ -38,6 +38,11 @@ Authoritative algorithm (official "Algorithm for Generating Security Credentials
 
 These certs are for API security credentials only — NOT for the M-PESA Organization portal login.
 
+`SecurityCredential(cert, password)` parses the certificate and performs the
+RSA encryption on every call and does **not** cache; build the credential
+**once per process** (read the cert once, call `SecurityCredential` once) and
+reuse the returned string for every credentialed request, as the examples do.
+
 ## Callback URLs & Server Requirements
 
 ### Callback URL validation (client-side)

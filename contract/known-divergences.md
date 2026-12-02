@@ -562,3 +562,65 @@ remain are presentational, not policy gaps:
 - **Pre-existing, unchanged.** Python still accepts a signed numeric host
   (e.g. `-1`) as a DNS name where Go/TS fail closed. DNS rebinding at connect
   time is an application/egress-proxy control in all three engines.
+
+## ResultCode " 0 " (padded-quoted) classification — no fixture
+
+**The divergence.** A STK callback (or async result) whose `ResultCode`
+carries the padded, double-quoted shape `'" 0 "'` (whitespace INSIDE the
+quotes; the outer-space spelling `' " 0 " '` divides identically):
+
+- **Go** — `go/classification.go:42` trims in the order **spaces → quotes →
+  spaces** (`strings.TrimSpace(strings.Trim(strings.TrimSpace(code),
+  "\""))`), so `'" 0 "'` normalizes to `0` and classifies **SUCCESS**. The
+  order is deliberate and documented in the comment above it
+  (`go/classification.go:36-41`), which records the old trim-quotes-first
+  order misclassifying this exact shape as indeterminate.
+- **Python** — `python/mpesa/coercion.py:203-206` (`coerce_int`) strips
+  whitespace (`:203`), then strips ONE quote pair and inner-strips what
+  remains (`text[1:-1].strip()`, `:205`), so `'" 0 "'` also reaches `0` and
+  classifies **SUCCESS** — a single quote-pair strip plus an inner strip.
+- **TypeScript** — `typescript/src/classification.ts:110-118` trims the outer
+  whitespace (`:108`) and strips the surrounding quote run in a single pass,
+  then deliberately
+  does NOT re-trim: the `hadQuotes && raw !== raw.trim()` check at `:125-127`
+  returns **INDETERMINATE** for a quote-wrapped code whose inner padding
+  survived the strip (the residual whitespace would fail the ASCII gate at
+  `:130` anyway). The behaviour is deliberate and documented in the jsdoc at
+  `typescript/src/classification.ts:81-84`.
+
+So one engine fails in the SAFE direction — an unknown code is never
+auto-failed (ADR-010) — and settlement in every engine still requires the
+authoritative query round-trip for that leg: `stkQuery` bound to your stored
+`CheckoutRequestID` for the STK callback (`go/doc.go`: "Callbacks carry no
+HMAC signature: settle only via STKQuery bound to YOUR CheckoutRequestID
+record"), a `transactionStatus` query Result for an async result
+(`go/results.go`: "never settle on a bare ResultCode \"0\" … confirm the
+authoritative transaction status with a query before any irreversible
+action") — each additionally gated by the stored-amount check — so the
+difference changes no settlement outcome: only the advisory classification of
+ONE malformed shape differs, Go and Python settling `'" 0 "'` as success while
+TypeScript keeps it indeterminate.
+
+**Why it is not a fixture.** This is not a wire-contract divergence to
+normalize: the shape is malformed input (a result code is a wire integer or
+a clean quoted integer, not a space-padded quoted integer) that a hostile or
+buggy gateway could emit, and the engines answer it with a DELIBERATE
+strictness difference — TypeScript refusing to guess at hidden padding,
+Go/Python trimming it away. A corpus fixture asserts one expected class per
+body; a body whose whole meaning is "the engines intentionally disagree
+about how much to clean up" has no engine-independent expectation to assert,
+and a fixture that weakened its expectation until it asserted nothing would
+be worse than no fixture at all. Go's and TypeScript's answers are pinned by
+their own engine-specific tests (`go/security_hardening_test.go` and
+`typescript/test/classification.test.ts`); Python's rests on the trim order
+in `coercion.py` and has no classification-level pin yet.
+
+**Status: no fix planned.** A forged callback cannot exploit the difference:
+no engine settles a payout from a callback classification — settlement goes
+through the authoritative query round-trip in all three (STK callback:
+`stkQuery` bound to your stored `CheckoutRequestID`; async result: a
+`transactionStatus` query Result) — and the divergent answer is the
+conservative one. Recorded here so the difference is not rediscovered as a
+bug in a future audit. Follow-up: add a Python classification-level pin
+(`classify_result_code('" 0 "') is ResultClass.SUCCESS`) so all three engines
+assert the documented answer.
