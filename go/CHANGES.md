@@ -72,6 +72,15 @@ is enforced across all six version literals by CI.
   `@mpesa-sdk/core@0.12.0`, PyPI serves `mpesa-daraja-core==0.12.0`, and the
   Go module proxy serves `go@v0.12.0` from the same commit as the `v0.12.0`
   tag.
+- **`json.Marshal` on request types still leaks — by design, pinned as such.** A
+  request struct IS the wire payload, so a redacting `MarshalJSON` would corrupt
+  the actual API call; the redaction hooks cover the fmt verbs (`%v`/`%+v`/`%#v`),
+  not JSON, and `LogSafe()` is the sanctioned structured-logging path. The leak is pinned as
+  an intentional precondition by `go/security_hardening_test.go` (the test
+  asserts the credential appears in a raw marshal — "that is why LogSafe
+  exists"), and `go/README.md` now names `LogSafe()` in its Credential-hygiene
+  section. Closing it would require a dedicated redacting wire codec — a
+  breaking change, deferred.
 
 # 0.11.1 (2026-11-30)
 
