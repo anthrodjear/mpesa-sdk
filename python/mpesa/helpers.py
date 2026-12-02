@@ -46,7 +46,8 @@ def generate_password(shortcode: str, passkey: str, at: datetime) -> tuple[str, 
     Timestamp renders in EAT as ``YYYYMMDDHHmmss`` (microseconds truncated)
     and MUST travel verbatim beside the password -- split clocks cause
     intermittent ``500.001.1001`` (two-clock bug). Naive datetimes are
-    rejected: unzoned clocks silently shift by three hours.
+    rejected: unzoned clocks silently shift by three hours. So is the
+    calendar-minimum instant, which Go refuses as a zero ``time.Time``.
 
     Golden example (2021-06-28T09:24:08Z -> EAT "20210628122408")::
 
@@ -55,7 +56,8 @@ def generate_password(shortcode: str, passkey: str, at: datetime) -> tuple[str, 
         # -> ("MTc0Mzc5...MTIyNDA4", "20210628122408")
 
     Raises:
-        ValueError: if *at* is naive, or if *passkey* is empty/whitespace.
+        ValueError: if *at* is naive, at or below the calendar minimum
+            (year 1), or if *passkey* is empty/whitespace.
             An empty passkey would silently produce a credential derived
             from shortcode+timestamp alone -- the gateway would reject it
             with an opaque ``500.001.1001``, and the real cause (missing
@@ -64,6 +66,14 @@ def generate_password(shortcode: str, passkey: str, at: datetime) -> tuple[str, 
     """
     if at.tzinfo is None:
         raise ValueError("mpesa: timestamp must be timezone-aware")
+    # Go parity: it refuses a zero time.Time (go/helpers.go) so the calendar
+    # minimum never renders as well-formed "00010101030000". Python's
+    # datetime has no zero value -- datetime.MINYEAR is as low as it goes --
+    # so an instant at or below year 1 stands in for "unset clock". The
+    # check reads the input's own year: EAT is UTC+3, so conversion can only
+    # push the year UP, never below the one being rejected here.
+    if at.year <= 1:
+        raise ValueError("mpesa: zero time cannot produce an EAT timestamp")
     # Go's TrimSpace / TS's .trim() parity: a whitespace-only passkey is a
     # misconfigured one, and all three engines now refuse it identically.
     if not (passkey or "").strip():

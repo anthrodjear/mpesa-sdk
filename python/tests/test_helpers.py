@@ -11,6 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mpesa.helpers import (
+    EAT,
     generate_password,
     new_originator_id,
     normalize_phone,
@@ -38,6 +39,21 @@ def test_generate_password_golden_vector():
 def test_generate_password_rejects_naive_datetime():
     with pytest.raises(ValueError, match="timezone-aware"):
         generate_password(SHORTCODE, PASSKEY, datetime(2021, 6, 28, 9, 24, 8))
+
+
+@pytest.mark.parametrize(
+    "at",
+    [
+        datetime(1, 1, 1, tzinfo=timezone.utc),          # calendar minimum, UTC
+        datetime(1, 1, 1, tzinfo=EAT),                    # ... and zoned in EAT
+    ],
+)
+def test_generate_password_rejects_zero_time(at):
+    """Go refuses a zero time.Time (helpers_test.go:73-84); Python must too,
+    else the calendar minimum renders as well-formed "00010101030000".
+    """
+    with pytest.raises(ValueError, match="zero time"):
+        generate_password(SHORTCODE, PASSKEY, at)
 
 
 def test_generate_password_rejects_empty_passkey():

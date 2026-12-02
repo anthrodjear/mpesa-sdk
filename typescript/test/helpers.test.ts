@@ -126,6 +126,17 @@ describe("generatePassword", () => {
     ).toThrow("mpesa: invalid Date");
   });
 
+  it("rejects the calendar-minimum (zero) time", () => {
+    // Go refuses a zero time.Time (helpers_test.go:73-84); without the same
+    // rejection here the instant renders as well-formed "00010101030000".
+    expect(() =>
+      generatePassword(SHORTCODE, PASSKEY, new Date("0001-01-01T00:00:00Z")),
+    ).toThrow(/zero time/);
+    expect(() =>
+      generatePassword(SHORTCODE, PASSKEY, new Date(-62135596800001)),
+    ).toThrow(/zero time/);
+  });
+
   it("rejects empty, whitespace-only and non-string passkeys before derivation", () => {
     for (const passkey of ["", " ", "\t", "\n", "   "]) {
       expect(() =>
