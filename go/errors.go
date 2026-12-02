@@ -25,6 +25,17 @@ import (
 // oversize body (MpesaError 413) or a decode failure (ValueError) keeps
 // the reservation. A NEW error type added later therefore also fails closed
 // in the keep direction.
+//
+// NOTE — answer-based, not payment-based: "never received a gateway answer"
+// does NOT prove nothing was paid. A timeout or cancellation after the
+// request left this process produces ErrNotDispatched while Safaricom may
+// still process the payout. Never retry B2C/B2B/Tax on ErrNotDispatched
+// without reusing the same OriginatorConversationID. One cancelled call can
+// satisfy both errors.Is(err, ErrNotDispatched) and
+// errors.Is(err, context.DeadlineExceeded); use the latter to distinguish an
+// ambiguous timeout from a provable pre-send failure. (The error NAME
+// "request was never dispatched" refers to the client-side dispatch answer,
+// not to gateway-side processing.)
 var ErrNotDispatched = errors.New("mpesa: request was never dispatched")
 
 // notDispatchedError preserves the caller-visible message of a transport

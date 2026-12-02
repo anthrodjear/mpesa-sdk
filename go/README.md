@@ -234,7 +234,7 @@ Every failure the client returns is one of the shapes below. Match with
 | `*MpesaError` | a non-2xx response, parsed from Daraja's `{requestId, errorCode, errorMessage}` envelope. A body that is **not** that envelope (`{}`, `null`, a WAF page, an HTML error page) yields the generic `ErrorMessage` `unexpected error response from gateway`; a bounded diagnostic snippet — control runes stripped, PII-scrubbed, capped at 200 bytes — goes to `Config.ErrorLogger` (when one is configured) instead of into the error. | `errors.As(err, &mpesaErr)`, then read `StatusCode`, `RequestID`, `ErrorCode`, `ErrorMessage` |
 | `*LimitError` | an amount above the configured per-transaction ceiling (before any network I/O) or above the daily ceiling while `Config.TrackDaily` is on | `errors.As`; fields `Service`, `Kind` (`MaxPerTransaction` / `MaxPerDay`), `Amount`, `Max`, `ConfigPath` |
 | `*OversizeError` | a response body larger than 1 MiB — HTTP 413 semantics; `Path` names the oversized endpoint | `errors.As` |
-| `ErrNotDispatched` | the request provably never received a gateway **answer**: the transport refused the connection, the context was cancelled, or the OAuth leg failed before any business request left the process | `errors.Is` |
+| `ErrNotDispatched` | the request provably never received a gateway **answer**: the transport refused the connection, the context was cancelled, or the OAuth leg failed before any business request left the process. **Answer-based, not payment-based:** a timeout or cancellation after dispatch may still have paid — never retry B2C/B2B/Tax on it without reusing the same `OriginatorConversationID`; `errors.Is(err, context.DeadlineExceeded)` distinguishes the ambiguous case | `errors.Is` (or context.DeadlineExceeded) |
 | `ErrClientClosed` | an operation on a client whose `Close()` has already run | `errors.Is` |
 | plain `fmt.Errorf("mpesa: refresh rate limited …")` | a **non-forced** OAuth refresh attempted while 3 consecutive refresh failures sit inside the 5 s window | `strings.Contains(err.Error(), "refresh rate limited")` — the one failure shape with no sentinel type yet |
 
@@ -254,6 +254,14 @@ error type added later therefore fails closed in the keep direction.
 The wrapper preserves the caller-visible message byte-for-byte while joining
 the cause into the `Unwrap` chain, so one cancelled call can satisfy both
 `errors.Is(err, ErrNotDispatched)` and `errors.Is(err, context.DeadlineExceeded)`.
+
+The caveat that matters for payouts: `ErrNotDispatched` is an **answer-based**
+classifier, so a `Config.Timeout` or a late cancellation after the request
+left this process lands in it while Safaricom may still have paid. Never
+retry B2C/B2B/Tax on it without reusing the same `OriginatorConversationID`
+(see `NewOriginatorID`); `errors.Is(err, context.DeadlineExceeded)` is
+available on the same wrapper to tell an ambiguous timeout from a provable
+pre-send failure.
 
 ## Testing
 
