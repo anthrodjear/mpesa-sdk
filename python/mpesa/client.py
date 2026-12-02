@@ -449,11 +449,29 @@ class MpesaClient:
         the long-lived Basic-auth credential on the wire again. A refresh
         already in flight cannot be recalled, but the cache is emptied here
         and every endpoint re-checks the flag before dispatch. Idempotent.
+
+        ORDERING GUARANTEE (flag -> ``tokens.mark_closed()`` -> ``clear()`` ->
+        session close): once this method returns the client is closed AND its
+        ``TokenManager`` is flagged closed, so no NEW mint can start and an
+        in-flight refresh cannot publish a bearer afterwards -- it raises
+        ``TokenManagerClosedError`` from the manager's commit re-check. The
+        manager is flagged closed BEFORE the cache is cleared so a mint that
+        races close is refused outright rather than served a stale bearer.
+
+        TWO-LOCK ORDERING: this method holds only ``_state_lock`` briefly (to
+        flip ``self._closed``), releases it, then takes the manager's own
+        ``_lock`` through ``mark_closed()``/``clear()`` -- never both at once,
+        and always in the order ``_state_lock`` then manager ``_lock``. The
+        manager's own critical sections never reach back for ``_state_lock``,
+        so the two locks are strictly ordered and cannot deadlock; holding
+        ``_state_lock`` across the manager work would instead serialise every
+        ``_check_open()`` against the token cache for no benefit.
         """
         with self._state_lock:
             if self._closed:
                 return
             self._closed = True
+        self._tokens.mark_closed()
         self._tokens.clear()
         closer = getattr(self._session, "close", None)
         if callable(closer):
