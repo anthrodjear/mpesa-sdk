@@ -212,7 +212,10 @@ exactly once after a forced refresh on `401.003.01`. Opt out with
 - **Credential hygiene** — `Config`, `Client`, `oauthTokenResponse` and every
   credential-bearing type (including the STK Query dispatch payload) render
   redacted under `%v`/`%+v`/`%#v` via `GoString`/`Format`; `Close()` zeroes the
-  cached bearer.
+  cached bearer. For **structured** logging use `LogSafe()` on credential-bearing
+  requests: never `json.Marshal` a request for logging — the struct *is* the
+  wire payload and a raw marshal emits the secret (a callback URL is a callback
+  credential).
 
 `Config.HTTPClient` should expose an inspectable `*http.Transport` — configure
 `Proxy`, `DialContext`, etc. on it directly: `NewClient` deep-clones it and
@@ -223,6 +226,53 @@ it relaxes only that inspection check, so the caller then owns TLS verification
 and it does **not** relax insecure TLS, the base-URL allowlist or
 `TLSPinningEnabled`. See
 [SECURITY.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/SECURITY.md).
+
+## Observability
+
+Three ways to observe a live client without giving up the SDK's TLS
+inspection guarantee:
+
+- **Keep the transport inspectable.** An `Unwrap() http.RoundTripper` method — or a
+  field whose declared type is `http.RoundTripper` (or a concrete RoundTripper
+  such as `*http.Transport`) — keeps `NewClient` from refusing it, no opt-in
+  needed. A closure or func field, a slice, or any other shape that hides the
+  inner transport is refused by default: that is the fail-closed default, not a
+  bug. Set `Proxy`, `DialContext` and `RootCAs` on that transport, not on the
+  wrapper.
+- **Pin with your own verifier.** `Config.TLSPinningEnabled` covers the concrete
+  `*http.Transport` the client uses — the SDK's own, or one you inject — but a
+  custom wrapper RoundTripper is refused while pinning is on, so do not combine
+  the flag with a wrapper. For a wrapper-based setup, install
+  `mpesa.SPKIVerifier(hostname, pins)` as `VerifyPeerCertificate` on your own
+  `*http.Transport` instead; the `*Client` method `SPKIVerifierWithEvents`
+  exposes the same refusal path observably.
+- **Stay inside the SDK.** `Config.SecurityEventSink` receives the
+  fixed-schema, non-secret event stream and `Config.ErrorLogger` receives a
+  bounded diagnostic snippet for non-envelope gateway errors — neither
+  touches HTTP at all.
+
+`Config.AllowOpaqueHTTPTransport` is the last resort: it relaxes only the
+inspection check, so you then own TLS verification, and it does not relax
+insecure TLS, the base-URL allowlist, `TLSPinningEnabled` or an insecure
+process-wide `http.DefaultTransport` (still refused, `go/config.go:44-45`).
+
+```go
+// ErrorLogger is an interface — one small adapter is all it takes:
+type slogErrorLogger struct{}
+
+func (slogErrorLogger) LogError(status int, contentType string, snippet []byte) {
+	slog.Warn("mpesa.non_envelope_error", "status", status,
+		"content_type", contentType, "snippet", string(snippet))
+	// snippet is control-rune-stripped, PII-scrubbed and capped at 200 bytes
+}
+
+func main() {
+	mpesa.NewClient(mpesa.Config{
+		// …,
+		ErrorLogger: slogErrorLogger{},
+	})
+}
+```
 
 ## Error surface
 
@@ -269,6 +319,10 @@ Transport and clock are injectable (`Config.HTTPClient`, `Config.Now`), and
 the base URL is a two-entry allowlist by design — so point your tests at a
 mock through the injected `*http.Client` rather than a custom base URL. See
 [testing.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/docs/testing.md).
+The allowlist does not block egress control: the SDK-cloned default transport
+still uses `http.ProxyFromEnvironment` and the system dialer, and an injected
+`*http.Transport` keeps its `Proxy`/`DialContext`, so OS-level and
+proxy-level rerouting works unchanged.
 
 Run the suite:
 
