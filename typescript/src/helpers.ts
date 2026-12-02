@@ -290,21 +290,29 @@ export function securityCredential(
   }
 
   const passwordBytes = Buffer.from(initiatorPassword, "utf-8");
-  if (passwordBytes.byteLength > MAX_RSA_PLAINTEXT_BYTES) {
-    throw new Error(
-      `mpesa: initiator password too long for RSA-2048 PKCS#1 v1.5 ` +
-        `(${passwordBytes.byteLength} bytes, max ${MAX_RSA_PLAINTEXT_BYTES})`,
-    );
-  }
-
   let ciphertext: Buffer;
   try {
-    ciphertext = publicEncrypt(
-      { key: publicKey, padding: constants.RSA_PKCS1_PADDING },
-      passwordBytes,
-    );
-  } catch {
-    throw new Error("mpesa: encrypt security credential");
+    if (passwordBytes.byteLength > MAX_RSA_PLAINTEXT_BYTES) {
+      throw new Error(
+        `mpesa: initiator password too long for RSA-2048 PKCS#1 v1.5 ` +
+          `(${passwordBytes.byteLength} bytes, max ${MAX_RSA_PLAINTEXT_BYTES})`,
+      );
+    }
+
+    try {
+      ciphertext = publicEncrypt(
+        { key: publicKey, padding: constants.RSA_PKCS1_PADDING },
+        passwordBytes,
+      );
+    } catch {
+      throw new Error("mpesa: encrypt security credential");
+    }
+  } finally {
+    // Go parity: go/helpers.go zeroes pwBytes in a defer after encryption
+    // (go/helpers.go:129-136). Python cannot (str is immutable); TypeScript's
+    // Buffer is mutable, so the plaintext copy can be scrubbed the same way
+    // on every path after the buffer exists.
+    passwordBytes.fill(0);
   }
 
   return ciphertext.toString("base64");
