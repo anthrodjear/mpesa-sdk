@@ -165,7 +165,14 @@ func newOriginatorID() (string, error) {
 // NewOriginatorID mints a fresh <20-char idempotency key for async APIs.
 // Python and TypeScript already export the same helper. Callers that may
 // RETRY a payout after an ambiguous timeout should generate the key ONCE per
-// business operation and reuse it on every attempt: the auto-generated key
-// applied when the request field is empty is minted on the client's value
-// copy and is never returned, so a retry would otherwise be a new payout.
+// business operation and reuse it on every attempt: the gateway de-duplicates
+// on it, so a reused key cannot pay twice.
+//
+// Leaving OriginatorConversationID empty lets the client mint one on a value
+// copy; the effective key is then echoed in the response ACK (see B2CPayout,
+// B2BPayment, TaxRemittance). Persist that ACK key before relying on it: an
+// attempt that receives no ACK at all (a timeout after dispatch) leaves a
+// minted key unrecoverable, and a retry would mint a new one. (Formerly this
+// comment claimed the auto-generated key "is never returned"; that was true
+// before the ACK echo shipped and is no longer.)
 func NewOriginatorID() (string, error) { return newOriginatorID() }
