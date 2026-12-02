@@ -193,7 +193,11 @@ bearer, refreshes eagerly on an `expires_in`-derived cadence (TTL − 60 s,
 clamped to `[60s, 50min]`; for TTLs ≤ 60 s it uses half the TTL so an
 expired bearer is never served) under a single-flight leader, and retries a call
 exactly once after a forced refresh on `401.003.01`. Opt out with
-`Config.DisableRetryOnUnauthorized`.
+`Config.DisableRetryOnUnauthorized`. Across replicas, treat **one** process as
+the logical token owner per credential per deployment: Daraja invalidates every
+previously issued token when any process mints a new one, so sibling refreshes
+invalidate each other's cached tokens by design. The SDK has no pluggable shared
+token store; the same one-owner rule is stated in the package doc (`doc.go`).
 
 ## What the SDK handles for you
 
