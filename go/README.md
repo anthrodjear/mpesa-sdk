@@ -67,11 +67,17 @@ verdict arrives on your `CallBackURL` — or poll `STKQuery`. See
 
 A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. Keep the established four-layer hierarchy intact — settle only via `STKQuery` bound to your stored `CheckoutRequestID`; gate the endpoint with `NewCallbackToken()`/`CallbackTokenEqual()`; bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route (`429` + `Retry-After`) and log **structured identifiers only** (`checkout_request_id`, result code, event key) — never full bodies, tokens or secrets.
 
-**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `ParseSTKCallback` only parses and validates.
+**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler method-gates, token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `ParseSTKCallback` only parses and validates.
 
 ```go
 // tokenOnFile was generated with mpesa.NewCallbackToken() and stored with the order.
 func stkCallback(w http.ResponseWriter, r *http.Request) {
+	// Cheapest gate first: reject non-POST before parsing any path or body.
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	got := strings.TrimPrefix(r.URL.Path, "/mpesa/callback/")
 	if !mpesa.CallbackTokenEqual(tokenOnFile, got) {
 		http.NotFound(w, r) // identical answer for wrong and unknown paths
