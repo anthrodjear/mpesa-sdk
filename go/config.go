@@ -25,9 +25,11 @@ type Config struct {
 	Environment    Environment
 	Timeout        time.Duration
 	// Now is an optional clock override. A Client is safe for concurrent use,
-	// and calls Now from token-freshness, rate-limit, daily-ledger and
-	// password-generation paths on arbitrary goroutines. An injected Now MUST
-	// therefore be safe for concurrent use (same contract as ErrorLogger).
+	// and calls Now from token-freshness, daily-ledger and password-generation
+	// paths on arbitrary goroutines. The OAuth refresh rate-limit gate
+	// deliberately reads a raw time.Now() monotonic reading, NOT this injected
+	// clock. An injected Now MUST therefore be safe for concurrent use (same
+	// contract as ErrorLogger).
 	Now               func() time.Time
 	HTTPClient        *http.Client
 	TLSPinningEnabled bool

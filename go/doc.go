@@ -47,6 +47,13 @@
 // origin. SECURITY.md at the repository root documents the callback and
 // indeterminate-safety design this section summarizes.
 //
+// Payout idempotency is caller-side: mint one OriginatorConversationID per
+// business operation (NewOriginatorID) and reuse it on every retry; the
+// gateway de-duplicates on it, and a timeout after dispatch is not proof
+// nothing was paid. ErrNotDispatched means no gateway ANSWER was received —
+// not that a payout did not happen — so never retry a B2C/B2B/Tax call on it
+// without reusing the same OriginatorConversationID.
+//
 // # Token caching across replicas
 //
 // Exactly one goroutine per process performs a refresh at a time; it runs the

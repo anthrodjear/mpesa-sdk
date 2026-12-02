@@ -37,7 +37,9 @@
 | D6: TS `console.log` leak | Secrets in logs | `util.inspect.custom` hook | Contract fixtures |
 | D7: Raw body in TS errors | Log leakage | Generic message + opt-in sink | Contract fixtures |
 | D8: Changelog lies | Broken docs | Fix + verify | CI check |
-| D8: Python `close()` no token zero | Memory leak | Documented gap | Document gap |
+| ~~D8: Python `close()` no token zero~~ **CLOSED** | Memory leak | `close()` now clears the token and every endpoint fails closed (`ClientClosedError`); residual limitation is Python's immutable `str` (no byte zeroing possible), documented | Document token lifecycle |
+
+> Note: two rows carry the ID `D8` (this one and "D8: Changelog lies" above) — a pre-existing ID collision; the second D8 was retired first and is recorded here as closed, not renumbered. Follow-up: assign distinct IDs before this table is next revised.
 | D9: Rollback ignores day | Extra quota | Day-aware rollback | Contract fixtures |
 | D10: Lock held during HTTP | Thread stall | Leader/waiter pattern | Contract fixtures |
 

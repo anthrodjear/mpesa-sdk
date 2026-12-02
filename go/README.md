@@ -67,11 +67,17 @@ verdict arrives on your `CallBackURL` — or poll `STKQuery`. See
 
 A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. Keep the established four-layer hierarchy intact — settle only via `STKQuery` bound to your stored `CheckoutRequestID`; gate the endpoint with `NewCallbackToken()`/`CallbackTokenEqual()`; bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route (`429` + `Retry-After`) and log **structured identifiers only** (`checkout_request_id`, result code, event key) — never full bodies, tokens or secrets.
 
-**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `ParseSTKCallback` only parses and validates.
+**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler method-gates, token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `ParseSTKCallback` only parses and validates.
 
 ```go
 // tokenOnFile was generated with mpesa.NewCallbackToken() and stored with the order.
 func stkCallback(w http.ResponseWriter, r *http.Request) {
+	// Cheapest gate first: reject non-POST before parsing any path or body.
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	got := strings.TrimPrefix(r.URL.Path, "/mpesa/callback/")
 	if !mpesa.CallbackTokenEqual(tokenOnFile, got) {
 		http.NotFound(w, r) // identical answer for wrong and unknown paths
@@ -187,7 +193,11 @@ bearer, refreshes eagerly on an `expires_in`-derived cadence (TTL − 60 s,
 clamped to `[60s, 50min]`; for TTLs ≤ 60 s it uses half the TTL so an
 expired bearer is never served) under a single-flight leader, and retries a call
 exactly once after a forced refresh on `401.003.01`. Opt out with
-`Config.DisableRetryOnUnauthorized`.
+`Config.DisableRetryOnUnauthorized`. Across replicas, treat **one** process as
+the logical token owner per credential per deployment: Daraja invalidates every
+previously issued token when any process mints a new one, so sibling refreshes
+invalidate each other's cached tokens by design. The SDK has no pluggable shared
+token store; the same one-owner rule is stated in the package doc (`doc.go`).
 
 ## What the SDK handles for you
 
@@ -212,7 +222,10 @@ exactly once after a forced refresh on `401.003.01`. Opt out with
 - **Credential hygiene** — `Config`, `Client`, `oauthTokenResponse` and every
   credential-bearing type (including the STK Query dispatch payload) render
   redacted under `%v`/`%+v`/`%#v` via `GoString`/`Format`; `Close()` zeroes the
-  cached bearer.
+  cached bearer. For **structured** logging use `LogSafe()` on credential-bearing
+  requests: never `json.Marshal` a request for logging — the struct *is* the
+  wire payload and a raw marshal emits the secret (a callback URL is a callback
+  credential).
 
 `Config.HTTPClient` should expose an inspectable `*http.Transport` — configure
 `Proxy`, `DialContext`, etc. on it directly: `NewClient` deep-clones it and
@@ -224,6 +237,53 @@ and it does **not** relax insecure TLS, the base-URL allowlist or
 `TLSPinningEnabled`. See
 [SECURITY.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/SECURITY.md).
 
+## Observability
+
+Three ways to observe a live client without giving up the SDK's TLS
+inspection guarantee:
+
+- **Keep the transport inspectable.** An `Unwrap() http.RoundTripper` method — or a
+  field whose declared type is `http.RoundTripper` (or a concrete RoundTripper
+  such as `*http.Transport`) — keeps `NewClient` from refusing it, no opt-in
+  needed. A closure or func field, a slice, or any other shape that hides the
+  inner transport is refused by default: that is the fail-closed default, not a
+  bug. Set `Proxy`, `DialContext` and `RootCAs` on that transport, not on the
+  wrapper.
+- **Pin with your own verifier.** `Config.TLSPinningEnabled` covers the concrete
+  `*http.Transport` the client uses — the SDK's own, or one you inject — but a
+  custom wrapper RoundTripper is refused while pinning is on, so do not combine
+  the flag with a wrapper. For a wrapper-based setup, install
+  `mpesa.SPKIVerifier(hostname, pins)` as `VerifyPeerCertificate` on your own
+  `*http.Transport` instead; the `*Client` method `SPKIVerifierWithEvents`
+  exposes the same refusal path observably.
+- **Stay inside the SDK.** `Config.SecurityEventSink` receives the
+  fixed-schema, non-secret event stream and `Config.ErrorLogger` receives a
+  bounded diagnostic snippet for non-envelope gateway errors — neither
+  touches HTTP at all.
+
+`Config.AllowOpaqueHTTPTransport` is the last resort: it relaxes only the
+inspection check, so you then own TLS verification, and it does not relax
+insecure TLS, the base-URL allowlist, `TLSPinningEnabled` or an insecure
+process-wide `http.DefaultTransport` (still refused, `go/config.go:44-45`).
+
+```go
+// ErrorLogger is an interface — one small adapter is all it takes:
+type slogErrorLogger struct{}
+
+func (slogErrorLogger) LogError(status int, contentType string, snippet []byte) {
+	slog.Warn("mpesa.non_envelope_error", "status", status,
+		"content_type", contentType, "snippet", string(snippet))
+	// snippet is control-rune-stripped, PII-scrubbed and capped at 200 bytes
+}
+
+func main() {
+	mpesa.NewClient(mpesa.Config{
+		// …,
+		ErrorLogger: slogErrorLogger{},
+	})
+}
+```
+
 ## Error surface
 
 Every failure the client returns is one of the shapes below. Match with
@@ -234,7 +294,7 @@ Every failure the client returns is one of the shapes below. Match with
 | `*MpesaError` | a non-2xx response, parsed from Daraja's `{requestId, errorCode, errorMessage}` envelope. A body that is **not** that envelope (`{}`, `null`, a WAF page, an HTML error page) yields the generic `ErrorMessage` `unexpected error response from gateway`; a bounded diagnostic snippet — control runes stripped, PII-scrubbed, capped at 200 bytes — goes to `Config.ErrorLogger` (when one is configured) instead of into the error. | `errors.As(err, &mpesaErr)`, then read `StatusCode`, `RequestID`, `ErrorCode`, `ErrorMessage` |
 | `*LimitError` | an amount above the configured per-transaction ceiling (before any network I/O) or above the daily ceiling while `Config.TrackDaily` is on | `errors.As`; fields `Service`, `Kind` (`MaxPerTransaction` / `MaxPerDay`), `Amount`, `Max`, `ConfigPath` |
 | `*OversizeError` | a response body larger than 1 MiB — HTTP 413 semantics; `Path` names the oversized endpoint | `errors.As` |
-| `ErrNotDispatched` | the request provably never received a gateway **answer**: the transport refused the connection, the context was cancelled, or the OAuth leg failed before any business request left the process | `errors.Is` |
+| `ErrNotDispatched` | the request provably never received a gateway **answer**: the transport refused the connection, the context was cancelled, or the OAuth leg failed before any business request left the process. **Answer-based, not payment-based:** a timeout or cancellation after dispatch may still have paid — never retry B2C/B2B/Tax on it without reusing the same `OriginatorConversationID`; `errors.Is(err, context.DeadlineExceeded)` distinguishes the ambiguous case | `errors.Is` (or context.DeadlineExceeded) |
 | `ErrClientClosed` | an operation on a client whose `Close()` has already run | `errors.Is` |
 | plain `fmt.Errorf("mpesa: refresh rate limited …")` | a **non-forced** OAuth refresh attempted while 3 consecutive refresh failures sit inside the 5 s window | `strings.Contains(err.Error(), "refresh rate limited")` — the one failure shape with no sentinel type yet |
 
@@ -255,12 +315,24 @@ The wrapper preserves the caller-visible message byte-for-byte while joining
 the cause into the `Unwrap` chain, so one cancelled call can satisfy both
 `errors.Is(err, ErrNotDispatched)` and `errors.Is(err, context.DeadlineExceeded)`.
 
+The caveat that matters for payouts: `ErrNotDispatched` is an **answer-based**
+classifier, so a `Config.Timeout` or a late cancellation after the request
+left this process lands in it while Safaricom may still have paid. Never
+retry B2C/B2B/Tax on it without reusing the same `OriginatorConversationID`
+(see `NewOriginatorID`); `errors.Is(err, context.DeadlineExceeded)` is
+available on the same wrapper to tell an ambiguous timeout from a provable
+pre-send failure.
+
 ## Testing
 
 Transport and clock are injectable (`Config.HTTPClient`, `Config.Now`), and
 the base URL is a two-entry allowlist by design — so point your tests at a
 mock through the injected `*http.Client` rather than a custom base URL. See
 [testing.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/docs/testing.md).
+The allowlist does not block egress control: the SDK-cloned default transport
+still uses `http.ProxyFromEnvironment` and the system dialer, and an injected
+`*http.Transport` keeps its `Proxy`/`DialContext`, so OS-level and
+proxy-level rerouting works unchanged.
 
 Run the suite:
 

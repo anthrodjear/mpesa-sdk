@@ -2029,7 +2029,11 @@ func (c *Client) GenerateQRCode(ctx context.Context, r QRCodeRequest) (*QRCodeRe
 // BusinessPayBill or BusinessBuyGoods — anything else is refused client-side.
 // The ACK reuses ConversationResponse: every v3 B2B async API answers with
 // the same OriginatorConversationID/ConversationID envelope B2C does, so no
-// separate B2B response type exists. See docs/apis/b2b.md.
+// separate B2B response type exists. The ACK always carries the effective
+// OriginatorConversationID: persist it and reuse it on every retry. An
+// attempt that receives no ACK at all (a timeout after dispatch) leaves a
+// minted key unrecoverable; a retry without reusing the same key can pay
+// twice. See docs/apis/b2b.md.
 func (c *Client) B2BPayment(ctx context.Context, r B2BRequest) (*ConversationResponse, error) {
 	// Defaults are injected on the CALLER'S COPY (r is a value parameter):
 	// mutating the caller's request would surprise them and would make a
@@ -2072,8 +2076,11 @@ func (c *Client) B2BPayment(ctx context.Context, r B2BRequest) (*ConversationRes
 // TaxRemittance remits PAYE/VAT to KRA over the B2B rail (async). Injected
 // defaults: OriginatorConversationID auto-generated (16 lowercase hex chars),
 // SenderIdentifierType and ReceiverIdentifierType ← "4". CommandID MUST be
-// TaxRemittance. The ACK reuses ConversationResponse (see B2BPayment).
-// See docs/apis/tax-remittance.md.
+// TaxRemittance. The ACK reuses ConversationResponse (see B2BPayment). The
+// ACK always carries the effective OriginatorConversationID: persist it
+// and reuse it on every retry. An attempt that receives no ACK at all (a
+// timeout after dispatch) leaves a minted key unrecoverable; a retry without
+// reusing the same key can pay twice. See docs/apis/tax-remittance.md.
 func (c *Client) TaxRemittance(ctx context.Context, r TaxRemittanceRequest) (*ConversationResponse, error) {
 	if r.OriginatorConversationID == "" {
 		ocid, oerr := newOriginatorID()
