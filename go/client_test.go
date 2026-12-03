@@ -1328,6 +1328,16 @@ func TestRefreshRateLimit(t *testing.T) {
 	if !strings.Contains(err.Error(), "rate limited") {
 		t.Fatalf("error = %v, want rate limit error", err)
 	}
+	// The gate failure is a typed sentinel, not only a message: errors.Is
+	// must classify it. The caller-visible text must keep its historical
+	// prefix byte-for-byte (see the README error table), so both assertions
+	// are pinned here.
+	if !errors.Is(err, ErrRefreshRateLimited) {
+		t.Errorf("errors.Is(err, ErrRefreshRateLimited) = false, want true; err = %v", err)
+	}
+	if !strings.Contains(err.Error(), "mpesa: refresh rate limited after") {
+		t.Errorf("error = %v, want it to keep the \"mpesa: refresh rate limited after\" prefix", err)
+	}
 	if oauthHits != 3 {
 		t.Fatalf("oauthHits = %d, want still 3 (rate limited)", oauthHits)
 	}
@@ -2079,6 +2089,68 @@ func TestPinnedClientInheritsTheTunedIdleBudget(t *testing.T) {
 	}
 }
 
+// T-5: the transport pool tuning must be pinned to its EXACT values (see the
+// idleConns* constants in client.go), not merely to a "materially more than
+// the default" inequality. A class-based assertion ("MaxIdleConnsPerHost > 2")
+// still passes if someone lowers the budget to 3, halves the total or drops
+// the idle timeout to a millisecond -- every one of those silently re-dials
+// TLS (two extra round-trips plus certificate verification per burst) and can
+// exhaust ephemeral ports, and the suite would keep reporting green. The
+// numbers below are the reviewed values: only the PER-HOST cap is raised
+// (http.DefaultTransport's 2 -> 32), while the total (100) and the idle
+// timeout (90s) match what http.DefaultTransport already uses and are pinned
+// explicitly so the SDK's budget cannot drift if a program mutates the
+// package-level DefaultTransport before the SDK clones it.
+//
+// MaxConnsPerHost is deliberately NOT set (left at the zero value, meaning "no
+// cap"): the tuning scopes the IDLE pool, not live concurrency, and capping
+// in-flight requests would surface as spurious timeouts under burst load.
+func TestSDKOwnedTransportPoolTuning(t *testing.T) {
+	// No injected *http.Client: the SDK must build (and own) its tuned
+	// transport rather than inheriting whatever the caller passed in.
+	c, err := NewClient(Config{
+		ConsumerKey:    "test-key",
+		ConsumerSecret: "test-secret",
+		Shortcode:      testShortcode,
+		Passkey:        testPasskey,
+		Environment:    Sandbox,
+		Now:            func() time.Time { return fixedClock },
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport is %T, want *http.Transport", c.http.Transport)
+	}
+	// Exact pool budget (client.go: idleConnsTotal / idleConnsPerHost /
+	// idleConnTimeout).
+	if tr.MaxIdleConns != 100 {
+		t.Errorf("MaxIdleConns = %d, want exactly 100", tr.MaxIdleConns)
+	}
+	if tr.MaxIdleConnsPerHost != 32 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want exactly 32", tr.MaxIdleConnsPerHost)
+	}
+	if tr.IdleConnTimeout != 90*time.Second {
+		t.Errorf("IdleConnTimeout = %v, want 90s", tr.IdleConnTimeout)
+	}
+	// Deliberately unset: only the PER-HOST idle cap is tuned, never live
+	// concurrency.
+	if tr.MaxConnsPerHost != 0 {
+		t.Errorf("MaxConnsPerHost = %d, want 0 (deliberately unset: only the per-host IDLE cap is tuned)", tr.MaxConnsPerHost)
+	}
+	// The transport is a clone of http.DefaultTransport, so the system proxy,
+	// dialer and root-CA configuration must survive the clone.
+	if tr.Proxy == nil {
+		t.Error("Proxy = nil, want the cloned http.ProxyFromEnvironment so proxy environments keep working")
+	}
+	// Fail-closed invariant repeated at the field level: whatever the process
+	// default carries, the SDK-owned transport must verify peers.
+	if tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
+		t.Error("InsecureSkipVerify = true on the SDK-owned transport")
+	}
+}
+
 // H-6: readCapped must grow incrementally (no ~1 MiB preallocation per tiny
 // response) while keeping the EXACT oversize semantics callers rely on: it
 // returns at most limit bytes, so `len(body) > maxResponseLen` still flags an
@@ -2250,5 +2322,217 @@ func TestRefreshCadenceOverflowGuard(t *testing.T) {
 				t.Errorf("refreshCadence(%d) = %v, above maxCadence %v", int64(tc.expiresIn), got, maxCadence)
 			}
 		})
+	}
+}
+
+// B8 (L-7/T-1): a mutating POST must leave this process EXACTLY ONCE when
+// the exchange ends in a client-side timeout.
+//
+// The existing "no retry" evidence is abort-based: the handler panics with
+// http.ErrAbortHandler, which proves the hit count for a request the SERVER
+// refused, not for one that was fully SENT and then abandoned mid-flight.
+// The timeout is the dangerous case: the payload has already left the
+// process (so Safaricom may still pay), and re-sending the same mutating
+// request a second time is exactly the double-pay the
+// OriginatorConversationID idempotency contract exists to prevent (see
+// echoOriginatorID).
+//
+// The test pins the wire, not the internals: the handler blocks past
+// Config.Timeout so the ONLY thing that can end the exchange is the client
+// deadline, the client times out, and the server must have counted exactly
+// ONE request, the mutating POST itself.
+func TestMutatingPostIsSentExactlyOnceAfterClientTimeout(t *testing.T) {
+	const clientTimeout = 50 * time.Millisecond
+
+	var hits, unexpected int64
+	var bodyMu sync.Mutex
+	var b2cBody []byte
+	release := make(chan struct{})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(b2cPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("b2c method = %s, want POST", r.Method)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		bodyMu.Lock()
+		b2cBody = raw
+		bodyMu.Unlock()
+		// Count AFTER the whole payload has been received: a request the
+		// server never finished reading is not a request that was SENT.
+		atomic.AddInt64(&hits, 1)
+		// Stall past the client timeout so the request never gets an
+		// answer inside the deadline. Released at teardown so the server
+		// does not have to wait the stall out.
+		select {
+		case <-release:
+		case <-time.After(2 * time.Second):
+		}
+		// Deliberately no response: the client deadline ends the exchange.
+	})
+	// Any other path on the wire fails the test. With a cached token seeded
+	// below, no OAuth leg may be dispatched, so "exactly once" cannot be
+	// diluted by counting a token fetch.
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&unexpected, 1)
+		t.Errorf("unexpected request %s %s: only the B2C POST may reach the wire", r.Method, r.URL.Path)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	// Unblock the stalled handler before srv.Close() waits on the
+	// outstanding request: defers run LIFO, so this fires first.
+	defer close(release)
+
+	now := time.Date(2024, 5, 1, 6, 0, 0, 0, time.UTC)
+	c, err := NewClient(Config{
+		ConsumerKey: "test-key", ConsumerSecret: "test-secret", Environment: Sandbox,
+		Shortcode: testShortcode, Passkey: testPasskey,
+		Now:     func() time.Time { return now },
+		Timeout: clientTimeout,
+		Limits: &TransactionLimits{
+			B2C: ServiceLimits{MaxPerTransaction: Limit(900_000), MaxPerDay: Limit(100_000)},
+		},
+		TrackDaily: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	c.baseURL = srv.URL
+	// Seed a cached bearer so the mutating POST is dispatched directly: no
+	// OAuth leg is on the wire, so the hit count pins the POST itself.
+	c.mu.Lock()
+	c.tokenBytes = []byte("tok-b2c-timeout")
+	c.tokenExpiry = now.Add(time.Hour)
+	c.mu.Unlock()
+
+	req := b2cAmount(60_000)
+	start := time.Now()
+	_, err = c.B2CPayout(context.Background(), req)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("B2CPayout succeeded against an endpoint that never answers, want an error")
+	}
+	if !errors.Is(err, ErrNotDispatched) {
+		t.Fatalf("errors.Is(err, ErrNotDispatched) = false, want true; err = %v", err)
+	}
+	// A timeout is the AMBIGUOUS case (the request may still have been
+	// paid), distinguished from a provable pre-send failure by the
+	// context.DeadlineExceeded in the chain.
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("errors.Is(err, context.DeadlineExceeded) = false, want true; err = %v", err)
+	}
+	if got := atomic.LoadInt64(&hits); got != 1 {
+		t.Fatalf("server saw %d requests, want exactly 1 (no re-send after timeout)", got)
+	}
+	if got := atomic.LoadInt64(&unexpected); got != 0 {
+		t.Fatalf("server saw %d requests outside the B2C path, want 0", got)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("call took %v, want it bounded by the client timeout (~%v)", elapsed, clientTimeout)
+	}
+	// The daily reservation is refunded on ErrNotDispatched: the SDK cannot
+	// prove the gateway answered. That is a QUOTA rule, not a payment rule:
+	// the payout may still have been processed, which is exactly why the
+	// mutating POST must not be sent a second time.
+	if got := dailyUsed(&c.daily, ServiceB2C); got != 0 {
+		t.Fatalf("daily B2C used after the timeout = %d, want 0 (refunded on ErrNotDispatched)", got)
+	}
+	// The counted request was the mutating POST carrying the idempotency
+	// key: a re-send would repeat exactly this payload.
+	bodyMu.Lock()
+	got := string(b2cBody)
+	bodyMu.Unlock()
+	if !strings.Contains(got, req.OriginatorConversationID) {
+		t.Fatalf("b2c body = %s, want the mutating payload carrying OriginatorConversationID %q", got, req.OriginatorConversationID)
+	}
+}
+
+// STK Push half of the same invariant: it is the highest-volume mutating
+// call in the SDK and shares the post() machinery with B2C, but the pin is
+// per-endpoint by construction (each has its own path, ledger service and
+// validation), so the send-exactly-once-after-timeout property is asserted
+// here as well rather than inferred from the B2C test above.
+func TestSTKPushIsSentExactlyOnceAfterClientTimeout(t *testing.T) {
+	const clientTimeout = 50 * time.Millisecond
+
+	var hits, unexpected int64
+	release := make(chan struct{})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(stkPushPath, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("stkpush method = %s, want POST", r.Method)
+		}
+		// Drain the payload before counting: a request the server never
+		// finished reading is not a request that was SENT.
+		raw, _ := io.ReadAll(r.Body)
+		if len(raw) == 0 {
+			t.Error("stkpush body = empty, want the mutating payload")
+		}
+		atomic.AddInt64(&hits, 1)
+		// Stall past the client deadline; released at teardown (LIFO).
+		select {
+		case <-release:
+		case <-time.After(2 * time.Second):
+		}
+		// No response: the client deadline ends the exchange.
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&unexpected, 1)
+		t.Errorf("unexpected request %s %s: only the STK Push POST may reach the wire", r.Method, r.URL.Path)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	defer close(release)
+
+	now := time.Date(2024, 5, 1, 6, 0, 0, 0, time.UTC)
+	c, err := NewClient(Config{
+		ConsumerKey: "test-key", ConsumerSecret: "test-secret", Environment: Sandbox,
+		Shortcode: testShortcode, Passkey: testPasskey,
+		Now:     func() time.Time { return now },
+		Timeout: clientTimeout,
+		Limits: &TransactionLimits{
+			STK: ServiceLimits{MaxPerTransaction: Limit(900_000), MaxPerDay: Limit(100_000)},
+		},
+		TrackDaily: true,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	c.baseURL = srv.URL
+	c.mu.Lock()
+	c.tokenBytes = []byte("tok-stk-timeout")
+	c.tokenExpiry = now.Add(time.Hour)
+	c.mu.Unlock()
+
+	req := validSTKPushRequest()
+	req.Amount = 60_000
+	start := time.Now()
+	_, err = c.STKPush(context.Background(), req)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("STKPush succeeded against an endpoint that never answers, want an error")
+	}
+	if !errors.Is(err, ErrNotDispatched) {
+		t.Fatalf("errors.Is(err, ErrNotDispatched) = false, want true; err = %v", err)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("errors.Is(err, context.DeadlineExceeded) = false, want true; err = %v", err)
+	}
+	if got := atomic.LoadInt64(&hits); got != 1 {
+		t.Fatalf("server saw %d requests, want exactly 1 (no re-send after timeout)", got)
+	}
+	if got := atomic.LoadInt64(&unexpected); got != 0 {
+		t.Fatalf("server saw %d requests outside the STK path, want 0", got)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("call took %v, want it bounded by the client timeout (~%v)", elapsed, clientTimeout)
+	}
+	// Same quota rule as B2C: the STK daily reservation is refunded on
+	// ErrNotDispatched (client.go), which does not make the POST resendable.
+	if got := dailyUsed(&c.daily, ServiceSTK); got != 0 {
+		t.Fatalf("daily STK used after the timeout = %d, want 0 (refunded on ErrNotDispatched)", got)
 	}
 }

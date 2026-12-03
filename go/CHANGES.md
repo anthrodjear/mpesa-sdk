@@ -16,8 +16,74 @@ Companion docs in this module:
   [pkg.go.dev](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 The current released version is the `Version` constant in `version.go`
-(`0.12.0`). This file adds no version literal of its own; the coordinated bump
-is enforced across all six version literals by CI.
+(`0.12.1`). This file adds no version literal of its own; the coordinated bump
+is enforced across the scoped list in `.bumpversion.toml` (currently twelve
+authoritative version literals plus the two mirrored changelog heading moves),
+with CI checking a five-literal-plus-lockfile core subset (see
+`.github/workflows/ci.yml`).
+
+# Unreleased
+
+# 0.12.1 (2026-12-03)
+
+- **The `{"Result":{…}}` async wrapper is now ENFORCED (fail-closed).**
+  `ParseAsyncResultBody` keeps its 1 MiB pre-parse cap, then structurally
+  probes the top-level shape BEFORE the typed decode: a body carrying no
+  `Result` object — `{}`, a flat forged envelope
+  (`{"ResultType":0,"ResultCode":0,"ResultDesc":"ok","ConversationID":…`,
+  exactly what a forged `ResultURL` POST would send), or a non-object
+  `"Result"` (`null`, `[]`, a string, a number) — is rejected with a hard
+  error instead of parsing with NO error into a zero-value
+  `AsyncResult.Result`. Python (`AsyncResult.from_json`,
+  `python/mpesa/results.py:256-262`) and TypeScript
+  (`parseAsyncResultBody`, `typescript/src/types.ts:1491`,
+  `ParsedAsyncResult.parse`, `parseAsyncResult`, `typescript/src/types.ts:1005`) already
+  refuse these shapes, so the "required in all three engines" claim of the
+  0.10.0 entry above was not exact for Go until now. A forged flat async
+  envelope can no longer reach the zero-value path, and a decoding failure
+  still wraps the underlying `*json.SyntaxError` / `*json.UnmarshalTypeError`
+  for `errors.As` classification. A present-but-empty `{"Result":{}}`
+  object stays accepted: it is the wrapper shape itself.
+  **No valid caller breaks** — every genuine Result envelope has always
+  carried the `"Result"` object, the signature is unchanged, and the 1 MiB
+  cap still runs first. Callers who relied on `{}` or a flat body parsing
+  successfully now get an error; that is the point of the tightening,
+  because an unsigned, structurally-invalid body is never a callback.
+- **The refresh rate limit now has a sentinel type.** `ErrRefreshRateLimited`
+  is exported and joined into the gate failure with `%w`, so
+  `errors.Is(err, mpesa.ErrRefreshRateLimited)` classifies it — the shape
+  the README error table previously called out as the one failure with no
+  sentinel, forcing callers to match the message string. The historical
+  message prefix
+  `mpesa: refresh rate limited after N consecutive failures (last attempt … ago,
+  need …)` is kept byte-for-byte; a `: mpesa: refresh rate limited` suffix
+  is appended by `fmt.Errorf`, and the sentinel is joined with `%w`, so
+  caller-visible text changed by that appended suffix — use `errors.Is`, not
+  full-string equality. Parity: Python still raises
+  the typed `RefreshRateLimitedError` (`python/mpesa/exceptions.py`) and
+  TypeScript still `MpesaError(429)`.
+- **A SUPPLIED identifier-type value outside the documented set is now refused
+  before any network I/O (fail-closed tightening).** The identifier-type fields
+  are allowlists, mirroring the existing `c2bResponseTypes` / `qrTrxCodes`
+  pairs: `TransactionStatusRequest.IdentifierType` and
+  `AccountBalanceRequest.IdentifierType` accept `{"4"}`,
+  `ReversalRequest.ReceiverIdentifierType` accepts `{"11"}`, and
+  `B2BRequest` / `TaxRemittanceRequest` `SenderIdentifierType` /
+  `ReceiverIdentifierType` accept `{"4"}`. A value outside its field's set —
+  `"99"`, `"abc"`, a whitespace-padded `"4 "`, or a documented value on the
+  WRONG field (`"11"` where `"4"` is required) — is rejected locally with
+  `mpesa: <Field> "<value>" not in {<set>}` instead of being forwarded to
+  Daraja, which could only answer `500.001.1001` / `500.002.1001`. The docs
+  already treat the legacy codes (`1` MSISDN, `2` Till) as unverified and
+  therefore unsupported (`docs/apis/transaction-status.md`); this implements
+  that stance. **Empty still means the client-side default** — each client
+  method injects `"4"`/`"11"` *before* it calls the validator, and
+  `requireIdentifierType` returns `nil` for an empty string, so a caller who
+  omits the field is unaffected. The comparison is exact rather than trimming,
+  so a value that would have to be guessed into shape is refused rather than
+  silently corrected. No valid caller breaks; callers who supplied an
+  undocumented value and relied on the gateway rejecting it now get a local
+  error instead.
 
 # 0.12.0 (2026-11-30)
 

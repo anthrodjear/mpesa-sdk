@@ -35,7 +35,7 @@ from .config import emit_security_event as _emit_security_event
 from .exceptions import MpesaError, RefreshRateLimitedError
 from .responses import OAuthToken
 
-__all__ = ["TokenManager"]
+__all__ = ["TokenManager", "TokenManagerClosedError"]
 
 _OAUTH_PATH = "/oauth/v1/generate?grant_type=client_credentials"
 _CREDENTIALS_MSG = ("mpesa: Config.consumer_key and Config.consumer_secret "
@@ -137,6 +137,28 @@ class _RefreshRound:
         self.forced = forced
 
 
+class TokenManagerClosedError(RuntimeError):
+    """Raised when a closed :class:`TokenManager` is asked to mint a bearer.
+
+    ``MpesaClient.close`` marks the client's manager closed BEFORE it clears
+    the cache, so a caller that reaches the (publicly exported)
+    ``TokenManager`` directly after close -- or a refresh that was already in
+    flight when close ran -- can neither start an OAuth GET nor publish the
+    bearer it fetched. Subclasses :class:`RuntimeError`, matching
+    :class:`mpesa.client.ClientClosedError` and the SDK's other lifecycle
+    errors, so existing ``except RuntimeError`` handlers keep working.
+
+    Distinct from ``ClientClosedError``: that is the CLIENT-level error raised
+    by every endpoint; this is the TOKEN-level error raised by the manager's
+    mint paths. There is no Python ``MpesaClient.token()``: a closed
+    :class:`mpesa.client.MpesaClient` endpoint raises
+    :class:`mpesa.client.ClientClosedError`, and a closed :class:`TokenManager`
+    raises :class:`TokenManagerClosedError`. It lives here rather than in
+    :mod:`mpesa.client` because importing it from there would be an import
+    cycle (the client already imports this module).
+    """
+
+
 class TokenManager:
     """Concurrency-safe bearer cache for one Daraja environment.
 
@@ -213,6 +235,11 @@ class TokenManager:
         # needed a token, and every other user of that mutex, for up to
         # the full 30s timeout.
         self._cond = threading.Condition(self._lock)
+        # LIFECYCLE: mark_closed() sets this and wakes every waiter, so a
+        # refresh that lands after close refuses to publish (and no NEW mint
+        # starts). The manager itself carries no session to tear down -- the
+        # client owns that -- so this flag is the manager's whole close story.
+        self._closed = False
         self._refreshing = False
         self._round: _RefreshRound | None = None
         self._token: str | None = None
@@ -238,12 +265,17 @@ class TokenManager:
     def clear(self) -> None:
         """Drop the cached bearer without changing refresh bookkeeping.
 
-        Go ``zeroTokenLocked``/``Close`` parity: once this returns the cache
-        holds no token and no expiry, so a subsequent :meth:`get_token`
-        MUST mint a fresh bearer rather than replaying a revoked one.
-        :meth:`mpesa.client.MpesaClient.close` calls this before closing its
-        session; the client's ``_closed`` flag then refuses every endpoint,
-        so no new token can be minted or cached through the public API.
+        Go ``zeroTokenLocked``/``Close`` parity: ``clear()`` itself only
+        drops the cached bearer and expiry and does NOT reset ``_closed``.
+        On an OPEN manager, once this returns the cache holds no token and
+        no expiry, so a subsequent :meth:`get_token` mints a fresh bearer
+        rather than replaying a revoked one. Once :meth:`mark_closed` has
+        been called, :meth:`get_token` raises
+        :class:`TokenManagerClosedError`.
+        :meth:`mpesa.client.MpesaClient.close` calls ``mark_closed()``
+        first, then this, then closes its session; the client's ``_closed``
+        flag then refuses every endpoint, so no new token can be minted or
+        cached through the public API.
 
         The generation and failure counters are deliberately left alone:
         clearing is not a refresh, so it must not invalidate a concurrent
@@ -252,6 +284,23 @@ class TokenManager:
         with self._lock:
             self._token = None
             self._expires_at = None
+
+    def mark_closed(self) -> None:
+        """Flag the manager closed so it mints and publishes no bearer.
+
+        :meth:`mpesa.client.MpesaClient.close` calls this BEFORE
+        :meth:`clear`. Setting the flag under ``self._lock`` and waking every
+        waiter makes the closed state visible to a mint in flight: a refresh
+        already running either publishes before this call (then :meth:`clear`
+        drops it) or reaches the commit re-check afterwards and refuses; a
+        waiter woken here re-enters the single-flight loop and hits the
+        pre-flight gate rather than serving a stale bearer.
+
+        Idempotent: closing an already-closed manager is a no-op.
+        """
+        with self._lock:
+            self._closed = True
+            self._cond.notify_all()
 
     def get_token_with_gen(self) -> tuple[str, int]:
         """Return ``(token, gen)`` from ONE coherent snapshot.
@@ -369,6 +418,15 @@ class TokenManager:
         gen_at_claim: int | None = None
         while True:
             with self._lock:
+                # Closed-gate (pre-flight): a closed manager neither starts a
+                # NEW OAuth GET nor serves a stale bearer -- the SAME
+                # fail-before-OAuth stance Go takes with ErrClientClosed.
+                # Checked under the lock at the top of EVERY iteration, so it
+                # also covers a waiter woken by mark_closed() and runs BEFORE
+                # the rate gate inside _refresh.
+                if self._closed:
+                    raise TokenManagerClosedError(
+                        "mpesa: token manager is closed")
                 adopted = recheck()
                 if adopted is not None:
                     return adopted
@@ -591,6 +649,16 @@ class TokenManager:
                 self._last_attempt_mono = self._monotonic()
             raise
         with self._lock:
+            if self._closed:
+                # Commit re-check: a refresh that claimed its round just
+                # BEFORE close() ran has already sent its OAuth GET (it
+                # cannot be recalled) and got here. A closed manager MUST
+                # not publish a bearer, so drop the just-fetched token rather
+                # than caching it for a client that is on its way out.
+                self._token = None
+                self._expires_at = None
+                raise TokenManagerClosedError(
+                    "mpesa: token manager is closed")
             now = self._now()
             self._token = token_response.access_token
             self._expires_at = now + timedelta(

@@ -285,6 +285,38 @@ func TestParseAsyncResultBodyRejectsMalformedBodies(t *testing.T) {
 	}
 }
 
+// The async envelope is `{"Result":{…}}`, full stop. Python
+// (AsyncResult.from_json, results.py:256-262) and TypeScript
+// (parseAsyncResultBody, types.ts:1010-1021) both refuse a body that is not
+// that wrapper, and the 0.10.0 changelog entry claims the wrapper is required
+// "in all three engines". Go now refuses the same shapes at the parse
+// boundary — a flat forged envelope, or a null / array / scalar `Result` —
+// BEFORE decoding into the typed result, so a body that merely looks like a
+// callback can no longer parse into a zero-value AsyncResult and travel on
+// into caller logic. A present-but-empty `{"Result":{}}` object stays
+// accepted: it is the wrapper shape itself.
+func TestParseAsyncResultBodyRejectsMissingResultWrapper(t *testing.T) {
+	cases := map[string]string{
+		"empty object":      `{}`,
+		"flat forged":       `{"ResultType":0,"ResultCode":0,"ResultDesc":"ok","ConversationID":"c","TransactionID":"t"}`,
+		"null result":       `{"Result":null}`,
+		"result array":      `{"Result":[]}`,
+		"result wrong type": `{"Result":"nope"}`,
+	}
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			res, err := ParseAsyncResultBody([]byte(body))
+			if err == nil || res != nil {
+				t.Fatalf("%s: got res=%v err=%v, want a typed rejection", name, res, err)
+			}
+		})
+	}
+	// Present-but-empty object wrapper stays accepted (it is the Result object shape).
+	if _, err := ParseAsyncResultBody([]byte(`{"Result":{}}`)); err != nil {
+		t.Fatalf(`{"Result":{}} must still parse: %v`, err)
+	}
+}
+
 // The cap and error handling are the only additions: a valid body must decode
 // exactly as json.Unmarshal into AsyncResult always did.
 func TestParseAsyncResultBodyPreservesExistingSemantics(t *testing.T) {

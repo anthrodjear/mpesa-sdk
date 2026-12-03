@@ -19,7 +19,7 @@ name = "mpesa-daraja-core"
 # cannot follow it here (ci.yml's version-parity step greps setup.py, and the
 # release ritual in CONTRIBUTING.md names it); tests/test_packaging.py fails
 # when this value and `mpesa.__version__` diverge.
-version = "0.12.0"
+version = "0.12.1"
 description = "M-Pesa Daraja SDK for Python — one hardened core shared with Go and TypeScript under a single executable wire contract."
 readme = "README.md"
 requires-python = ">=3.11"

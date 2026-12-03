@@ -110,7 +110,9 @@ func (r B2CPayoutRequest) LogSafe() map[string]any {
 }
 
 // TransactionStatusRequest queries by receipt XOR original conversation ID.
-// Contains credentials — never log directly; GoString/Format redact.
+// A SUPPLIED IdentifierType must be "4" (organization shortcode); an empty one
+// keeps meaning "use the client default". Contains credentials — never log
+// directly; GoString/Format redact.
 type TransactionStatusRequest struct {
 	Initiator string `json:"Initiator"`
 	// Build via mpesa.SecurityCredential() — see docs/apis/getting-started.md.
@@ -150,9 +152,10 @@ func (r TransactionStatusRequest) LogSafe() map[string]any {
 	return logSafeRedacted(r, "SecurityCredential", "ResultURL", "QueueTimeOutURL")
 }
 
-// ReversalRequest reverses a recent C2B transaction. The wire field stays
-// Safaricom's misspelled "RecieverIdentifierType" while the Go field is
-// spelled correctly; default "11".
+// ReversalRequest reverses a recent C2B transaction. A SUPPLIED
+// ReceiverIdentifierType must be "11"; an empty one keeps meaning "use the
+// client default". The wire field stays Safaricom's misspelled
+// "RecieverIdentifierType" while the Go field is spelled correctly.
 // Contains credentials — never log directly; GoString/Format redact.
 type ReversalRequest struct {
 	Initiator string `json:"Initiator"`
@@ -192,7 +195,9 @@ func (r ReversalRequest) LogSafe() map[string]any {
 	return logSafeRedacted(r, "SecurityCredential", "ResultURL", "QueueTimeOutURL")
 }
 
-// AccountBalanceRequest queries organization shortcode balances.
+// AccountBalanceRequest queries organization shortcode balances. A SUPPLIED
+// IdentifierType must be "4" (organization shortcode); an empty one keeps
+// meaning "use the client default".
 // Contains credentials — never log directly; GoString/Format redact.
 type AccountBalanceRequest struct {
 	Initiator string `json:"Initiator"`
@@ -336,8 +341,8 @@ func requireMaxLen(field string, v string, max int) error {
 // requireMaxLenIfSet applies requireMaxLen only when v is non-empty, so an
 // OPTIONAL field can be capped without turning "not supplied" into an error
 // (the D4 lesson: an optional field must not reject the empty value). Used
-// for the client-defaulted identifier types and the optional Bill fields,
-// where an empty string means "leave it alone", not "invalid".
+// for the client-defaulted identifier types, where an empty string means
+// "leave it alone", not "invalid".
 func requireMaxLenIfSet(field, v string, max int) error {
 	if strings.TrimSpace(v) == "" {
 		return nil
@@ -375,6 +380,39 @@ func requirePrintableIfSet(field, v string) error {
 		return nil
 	}
 	return requirePrintable(field, v)
+}
+
+// Identifier-type allowlists. Safaricom documents exactly ONE accepted wire
+// value per identifier-type field; the legacy codes ("1" MSISDN, "2" Till) are
+// flagged as unverified in the current docs and treated as unsupported (see
+// docs/apis/transaction-status.md). A SUPPLIED value outside its field's set
+// used to be forwarded to the gateway verbatim, so the only failure available
+// was a remote 500.001.1001/500.002.1001-style rejection instead of a local one
+// naming the field and the valid set. Mirrors c2bResponseTypes / qrTrxCodes.
+var (
+	orgShortcodeIdentifierTypes = map[string]bool{IdentifierOrgShortcode: true}
+	reversalReceiverIdentTypes  = map[string]bool{ReceiverIdentifierOrg: true}
+)
+
+// requireIdentifierType allowlists a SUPPLIED identifier-type value.
+//
+// An EMPTY string means "not supplied": every client method that injects an
+// identifier-type default substitutes it BEFORE it calls the validator (see
+// Client.TransactionStatus, .AccountBalance, .Reversal, .B2BPayment and
+// .TaxRemittance), so empty must stay accepted here — the D4 lesson still
+// holds, an optional field must not reject the empty value.
+//
+// The comparison is EXACT: "4 ", " 4" and "4x" are not the documented wire
+// code, so they are refused rather than trimmed into it (fail closed — a value
+// that has to be guessed into shape is not a value the gateway will accept).
+func requireIdentifierType(field, v string, allowed map[string]bool, validSet string) error {
+	if v == "" {
+		return nil
+	}
+	if !allowed[v] {
+		return fmt.Errorf("mpesa: %s %q not in {%s}", field, v, validSet)
+	}
+	return nil
 }
 
 // inetATonPartRe matches one inet_aton component: decimal ("127"),
@@ -896,6 +934,9 @@ func (r *TransactionStatusRequest) ValidateWithLimits(limits TransactionLimits) 
 	if err := requireShortcode("PartyA", r.PartyA); err != nil {
 		return err
 	}
+	if err := requireIdentifierType("IdentifierType", r.IdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
+		return err
+	}
 	if err := requirePrintable("Remarks", r.Remarks); err != nil {
 		return err
 	}
@@ -943,6 +984,9 @@ func (r *ReversalRequest) ValidateWithLimits(limits TransactionLimits) error {
 	if err := requireNonEmpty("ReceiverParty", r.ReceiverParty); err != nil {
 		return err
 	}
+	if err := requireIdentifierType("ReceiverIdentifierType", r.ReceiverIdentifierType, reversalReceiverIdentTypes, ReceiverIdentifierOrg); err != nil {
+		return err
+	}
 	if err := requirePrintable("Remarks", r.Remarks); err != nil {
 		return err
 	}
@@ -968,6 +1012,9 @@ func (r *AccountBalanceRequest) Validate() error {
 		return err
 	}
 	if err := requireShortcode("PartyA", r.PartyA); err != nil {
+		return err
+	}
+	if err := requireIdentifierType("IdentifierType", r.IdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
 		return err
 	}
 	if err := requirePrintable("Remarks", r.Remarks); err != nil {
@@ -1085,7 +1132,9 @@ func (r *QRCodeRequest) ValidateWithLimits(limits TransactionLimits) error {
 }
 
 // B2BRequest is the B2B Express Checkout payment request (v3): a credentialed
-// business-to-business settlement between two organization shortcodes.
+// business-to-business settlement between two organization shortcodes. A
+// SUPPLIED SenderIdentifierType/ReceiverIdentifierType must be "4" (organization
+// shortcode); an empty one keeps meaning "use the client default".
 // Contains credentials — never log directly; GoString/Format redact.
 type B2BRequest struct {
 	OriginatorConversationID string `json:"OriginatorConversationID,omitempty"`
@@ -1198,11 +1247,19 @@ func (r *B2BRequest) ValidateWithLimits(limits TransactionLimits) error {
 		return err
 	}
 	// Identifier types are client-defaulted, so only a SUPPLIED value is
-	// shape-checked (an empty one is not an error here).
+	// allowlisted (an empty one is not an error here): the client injects
+	// "4" before this runs, and an undocumented supplied value must fail
+	// locally rather than reach the gateway for a 500.001.1001-style answer.
+	if err := requireIdentifierType("SenderIdentifierType", r.SenderIdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
+		return err
+	}
 	if err := requirePrintableIfSet("SenderIdentifierType", r.SenderIdentifierType); err != nil {
 		return err
 	}
 	if err := requireMaxLenIfSet("SenderIdentifierType", r.SenderIdentifierType, 12); err != nil {
+		return err
+	}
+	if err := requireIdentifierType("ReceiverIdentifierType", r.ReceiverIdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
 		return err
 	}
 	if err := requirePrintableIfSet("ReceiverIdentifierType", r.ReceiverIdentifierType); err != nil {
@@ -1218,8 +1275,11 @@ func (r *B2BRequest) ValidateWithLimits(limits TransactionLimits) error {
 }
 
 // TaxRemittanceRequest remits PAYE/VAT to KRA through the B2B rail. The wire
-// shape is the B2B core plus the three tax fields. TaxPayerPIN is a SECRET:
-// it is redacted alongside SecurityCredential and both callback URLs.
+// shape is the B2B core plus the three tax fields. A SUPPLIED
+// SenderIdentifierType/ReceiverIdentifierType must be "4" (organization
+// shortcode); an empty one keeps meaning "use the client default".
+// TaxPayerPIN is a SECRET: it is redacted alongside SecurityCredential and both
+// callback URLs.
 // Contains credentials — never log directly; GoString/Format redact.
 type TaxRemittanceRequest struct {
 	OriginatorConversationID string `json:"OriginatorConversationID,omitempty"`
@@ -1360,10 +1420,20 @@ func (r *TaxRemittanceRequest) ValidateWithLimits(limits TransactionLimits) erro
 	if err := requireMaxLen("TaxPayerPIN", r.TaxPayerPIN, 64); err != nil {
 		return err
 	}
+	// Identifier types are client-defaulted, so only a SUPPLIED value is
+	// allowlisted (an empty one is not an error here): the client injects
+	// "4" before this runs, and an undocumented supplied value must fail
+	// locally rather than reach the gateway for a 500.001.1001-style answer.
+	if err := requireIdentifierType("SenderIdentifierType", r.SenderIdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
+		return err
+	}
 	if err := requirePrintableIfSet("SenderIdentifierType", r.SenderIdentifierType); err != nil {
 		return err
 	}
 	if err := requireMaxLenIfSet("SenderIdentifierType", r.SenderIdentifierType, 12); err != nil {
+		return err
+	}
+	if err := requireIdentifierType("ReceiverIdentifierType", r.ReceiverIdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
 		return err
 	}
 	if err := requirePrintableIfSet("ReceiverIdentifierType", r.ReceiverIdentifierType); err != nil {

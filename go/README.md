@@ -1,7 +1,7 @@
 # mpesa — M-Pesa Daraja SDK (Go engine)
 
 [![Go](https://img.shields.io/badge/Go-1.26.11+-00ADD8?logo=go)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
-[![version](https://img.shields.io/badge/version-0.12.0-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
+[![version](https://img.shields.io/badge/version-0.12.1-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 A dependency-free Go client for the Safaricom **M-Pesa Daraja API** — standard
 library only, no third-party imports. Covers all twelve business endpoint
@@ -296,7 +296,7 @@ Every failure the client returns is one of the shapes below. Match with
 | `*OversizeError` | a response body larger than 1 MiB — HTTP 413 semantics; `Path` names the oversized endpoint | `errors.As` |
 | `ErrNotDispatched` | the request provably never received a gateway **answer**: the transport refused the connection, the context was cancelled, or the OAuth leg failed before any business request left the process. **Answer-based, not payment-based:** a timeout or cancellation after dispatch may still have paid — never retry B2C/B2B/Tax on it without reusing the same `OriginatorConversationID`; `errors.Is(err, context.DeadlineExceeded)` distinguishes the ambiguous case | `errors.Is` (or context.DeadlineExceeded) |
 | `ErrClientClosed` | an operation on a client whose `Close()` has already run | `errors.Is` |
-| plain `fmt.Errorf("mpesa: refresh rate limited …")` | a **non-forced** OAuth refresh attempted while 3 consecutive refresh failures sit inside the 5 s window | `strings.Contains(err.Error(), "refresh rate limited")` — the one failure shape with no sentinel type yet |
+| `ErrRefreshRateLimited` | a **non-forced** OAuth refresh attempted while 3 consecutive refresh failures sit inside the 5 s window | `errors.Is(err, mpesa.ErrRefreshRateLimited)`. The historical message prefix `mpesa: refresh rate limited after N consecutive failures (last attempt … ago, need …)` is kept byte-for-byte; a `: mpesa: refresh rate limited` suffix is appended (caller-visible text changed by that appended suffix), so use `errors.Is`, not full-string matching; the sentinel is joined with `%w`. Never by string comparison |
 
 `mpesa.Error` is a deprecated alias for `MpesaError`, kept for compatibility;
 new code should use `*MpesaError`.
@@ -348,7 +348,7 @@ Start with what ships inside the module:
   supported endpoints, the auth/clock model, the callback hierarchy and its
   five controls, the critical wire-field casing (including Safaricom's
   misspellings), and result-code classification.
-- [CHANGES.md](CHANGES.md) — the Go engine's release history through `0.12.0`,
+- [CHANGES.md](CHANGES.md) — the Go engine's release history through `0.12.1`,
   with cross-engine notes summarized rather than duplicated.
 
 The full per-endpoint wire contracts — field-by-field schemas and the complete

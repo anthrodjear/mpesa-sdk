@@ -11,6 +11,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from mpesa.helpers import (
+    EAT,
     generate_password,
     new_originator_id,
     normalize_phone,
@@ -38,6 +39,21 @@ def test_generate_password_golden_vector():
 def test_generate_password_rejects_naive_datetime():
     with pytest.raises(ValueError, match="timezone-aware"):
         generate_password(SHORTCODE, PASSKEY, datetime(2021, 6, 28, 9, 24, 8))
+
+
+@pytest.mark.parametrize(
+    "at",
+    [
+        datetime(1, 1, 1, tzinfo=timezone.utc),          # calendar minimum, UTC
+        datetime(1, 1, 1, tzinfo=EAT),                    # ... and zoned in EAT
+    ],
+)
+def test_generate_password_rejects_zero_time(at):
+    """Go refuses a zero time.Time (helpers_test.go:73-84); Python must too,
+    else the calendar minimum renders as well-formed "00010101030000".
+    """
+    with pytest.raises(ValueError, match="zero time"):
+        generate_password(SHORTCODE, PASSKEY, at)
 
 
 def test_generate_password_rejects_empty_passkey():
@@ -184,29 +200,11 @@ def _self_signed_cert_der(bits: int) -> bytes:
 
     Self-signed is enough: ``security_credential`` never checks the chain
     or the validity dates (the official certs ship long-expired by design),
-    so only the public key size matters here.
+    so only the public key size matters here. Thin wrapper over
+    :func:`_self_signed_cert_der_and_key` (single builder, one place to
+    drift) that returns just the DER.
     """
-    from datetime import datetime as dt
-
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-    from cryptography.x509.oid import NameOID
-
-    key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,
-                                         "mpesa-key-size-test")])
-    cert = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(1)
-        .not_valid_before(dt(2020, 1, 1, tzinfo=timezone.utc))
-        .not_valid_after(dt(2030, 1, 1, tzinfo=timezone.utc))
-        .sign(key, hashes.SHA256())
-    )
-    return cert.public_bytes(serialization.Encoding.DER)
+    return _self_signed_cert_der_and_key(bits)[0]
 
 
 def test_security_credential_rejects_weak_rsa_key():
@@ -256,3 +254,76 @@ def test_security_credential_rejects_ec_key_cert():
     )
     with pytest.raises(ValueError, match="non-RSA public key"):
         security_credential(der, "pw")
+
+
+def _self_signed_cert_der_and_key(bits: int):
+    """Like ``_self_signed_cert_der`` but also returns the matching private
+    key, so a test can decrypt what ``security_credential`` encrypted — the
+    DER-only helper discards it, exactly as go/helpers_test.go's PEM helper
+    used to. The key is generated in-test and never committed.
+    """
+    from datetime import datetime as dt
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=bits)
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,
+                                         "mpesa-key-size-test")])
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(1)
+        .not_valid_before(dt(2020, 1, 1, tzinfo=timezone.utc))
+        .not_valid_after(dt(2030, 1, 1, tzinfo=timezone.utc))
+        .sign(key, hashes.SHA256())
+    )
+    return cert.public_bytes(serialization.Encoding.DER), key
+
+
+def test_security_credential_decrypts_pkcs1v15_round_trip():
+    """PKCS#1 v1.5 is pinned by a DECRYPT round-trip, not by ciphertext length.
+
+    PKCS#1 v1.5 and OAEP ciphertexts are indistinguishable by size (both
+    256 B for RSA-2048, both 344 b64 chars), so a length check cannot catch
+    a future "modernize to OAEP" refactor — decrypting the credential back
+    to the initiator password is the regression gate (review finding T-4).
+    Daraja mandates PKCS#1 v1.5 on the wire, so OAEP must NOT be substituted.
+    """
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    cert_der, private_key = _self_signed_cert_der_and_key(2048)
+    password = "hunter2"
+    cred = security_credential(cert_der, password)
+
+    ciphertext = base64.b64decode(cred)
+    plaintext = private_key.decrypt(ciphertext, padding.PKCS1v15())
+    assert plaintext == password.encode()
+
+
+def test_security_credential_does_not_decrypt_as_oaep():
+    """The reciprocal arm: the SAME ciphertext must NOT decrypt as OAEP.
+
+    A padding swap in either direction fails one of the two tests, so the
+    scheme is pinned in both directions.
+    """
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    cert_der, private_key = _self_signed_cert_der_and_key(2048)
+    cred = security_credential(cert_der, "hunter2")
+    ciphertext = base64.b64decode(cred)
+
+    with pytest.raises(ValueError):
+        private_key.decrypt(
+            ciphertext,
+            padding.OAEP(
+                mgf=padding.MGF1(algorithm=hashes.SHA256()),
+                algorithm=hashes.SHA256(),
+                label=None,
+            ),
+        )

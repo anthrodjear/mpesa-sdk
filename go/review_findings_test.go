@@ -231,6 +231,99 @@ func TestEnvironmentBaseURLFailsClosed(t *testing.T) {
 	}
 }
 
+// C-2 (approved review finding): identifier-type fields are ALLOWLISTS.
+//
+// A SUPPLIED value outside the documented set used to reach the gateway
+// verbatim, so the only failure available was a remote
+// 500.001.1001/500.002.1001-style rejection instead of a local one. It is now
+// refused client-side, before any network I/O, with an error naming the field
+// and the valid set. Mirrors the existing c2bResponseTypes / qrTrxCodes
+// allowlists.
+//
+// An EMPTY value keeps meaning "use the client-side default": each client
+// method substitutes "4"/"11" BEFORE it calls the validator, so empty must
+// stay accepted here. The comparison is exact — "4 " is not the documented
+// wire code and must be refused, not trimmed into it.
+func TestIdentifierTypeAllowlistFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		field    string
+		valid    string
+		rejected string // a documented value that belongs to a DIFFERENT field
+		validate func(identifierType string) error
+	}{
+		{
+			name:     "TransactionStatus",
+			field:    "IdentifierType",
+			valid:    IdentifierOrgShortcode,
+			rejected: ReceiverIdentifierOrg,
+			validate: func(v string) error {
+				r := TransactionStatusRequest{
+					Initiator: "init", SecurityCredential: "cred", TransactionID: "TX123",
+					PartyA: "600992", Remarks: "reconcile",
+					ResultURL: "https://example.com/result", QueueTimeOutURL: "https://example.com/timeout",
+				}
+				r.IdentifierType = v
+				return r.Validate()
+			},
+		},
+		{
+			name:     "AccountBalance",
+			field:    "IdentifierType",
+			valid:    IdentifierOrgShortcode,
+			rejected: ReceiverIdentifierOrg,
+			validate: func(v string) error {
+				r := AccountBalanceRequest{
+					CommandID: CommandAccountBalance, Initiator: "init",
+					SecurityCredential: "cred", PartyA: "600992", Remarks: "balance",
+					QueueTimeOutURL: "https://example.com/timeout", ResultURL: "https://example.com/result",
+				}
+				r.IdentifierType = v
+				return r.Validate()
+			},
+		},
+		{
+			// The wire key stays Safaricom's misspelling
+			// RecieverIdentifierType; the error names the GO field.
+			name:     "Reversal",
+			field:    "ReceiverIdentifierType",
+			valid:    ReceiverIdentifierOrg,
+			rejected: IdentifierOrgShortcode,
+			validate: func(v string) error {
+				r := ReversalRequest{
+					Initiator: "init", SecurityCredential: "cred", TransactionID: "TX123",
+					Amount: 100, ReceiverParty: "600992", Remarks: "reverse",
+					ResultURL: "https://example.com/result", QueueTimeOutURL: "https://example.com/timeout",
+				}
+				r.ReceiverIdentifierType = v
+				return r.Validate()
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Empty is NOT a rejection: the client substitutes its documented
+			// default before the validator ever runs.
+			if err := tc.validate(""); err != nil {
+				t.Fatalf("empty identifier type rejected: %v", err)
+			}
+			if err := tc.validate(tc.valid); err != nil {
+				t.Fatalf("documented value %q rejected: %v", tc.valid, err)
+			}
+			for _, bad := range []string{tc.rejected, "99", "abc", "4 ", "-"} {
+				err := tc.validate(bad)
+				if err == nil {
+					t.Errorf("%s %q accepted, want allowlist rejection", tc.name, bad)
+					continue
+				}
+				want := fmt.Sprintf("mpesa: %s %q not in {%s}", tc.field, bad, tc.valid)
+				if err.Error() != want {
+					t.Errorf("%s %q error:\n got %q\nwant %q", tc.name, bad, err.Error(), want)
+				}
+			}
+		})
+	}
+}
+
 // L2: MPESA_ENVIRONMENT is normalized (trim + lowercase) like Python/TS,
 // without widening the documented accepted spellings.
 func TestConfigFromEnvNormalizesEnvironment(t *testing.T) {

@@ -93,6 +93,16 @@ const REFRESH_FAILURE_THRESHOLD = 3;
 const REFRESH_RATE_LIMIT_MS = 5_000;
 
 /**
+ * Default monotonic clock for the refresh gate. `performance.now()` is
+ * monotonic (immune to NTP steps) and available in every supported runtime
+ * (Node >= 16); `Date.now()` is only a fallback for exotic embedders.
+ */
+const defaultMonotonicNow: () => number =
+  typeof performance !== "undefined" && typeof performance.now === "function"
+    ? () => performance.now()
+    : () => Date.now();
+
+/**
  * A bearer token paired with the generation it was minted under. The pair
  * is captured inside the mint's critical section (immediately after
  * `_generation++`) and carried through the whole refresh chain, so every
@@ -225,7 +235,16 @@ export interface TokenManagerOptions {
   readonly consumerKey: string;
   readonly consumerSecret: string;
   readonly timeoutMs?: number;
+  /** Wall clock: token freshness/expiry only. */
   readonly now?: () => number;
+  /**
+   * Monotonic clock for the refresh rate-limit gate ONLY (never for expiry).
+   * Go parity: `go/client.go` stamps the gate with a raw `time.Now()`
+   * monotonic reading — "never cfg.Now()" — so an NTP backward step cannot
+   * spuriously re-arm the gate. Defaults to `performance.now()` where
+   * available (Node >= 16), falling back to `Date.now()`.
+   */
+  readonly monotonicNow?: () => number;
   readonly fetch?: typeof globalThis.fetch;
 }
 
@@ -253,6 +272,8 @@ export class TokenManager {
   private readonly _baseUrl: string;
   private readonly _timeoutMs: number;
   private readonly _now: () => number;
+  /** Monotonic clock driving ONLY the refresh rate-limit gate (see the option doc). */
+  private readonly _monotonicNow: () => number;
   private readonly _fetch: typeof globalThis.fetch;
 
   /**
@@ -272,7 +293,7 @@ export class TokenManager {
   private _refreshPromise: Promise<TokenSnapshot> | null = null;
   /** Consecutive refresh failures; reset on success (Go `refreshFailures` parity). */
   private _failures: number = 0;
-  /** Wall-clock ms of last non-forced refresh attempt (Go `lastRefreshAttempt` parity; 0 = never). */
+  /** Monotonic ms of the last refresh attempt (Go `lastRefreshFailureMono` parity, `go/client.go`: "monotonic reading; never cfg.Now()"; 0 = never). Measured with {@link _monotonicNow}, never the injectable wall clock, so an NTP step cannot re-arm or disarm the gate. */
   private _lastAttemptMs: number = 0;
 
   /**
@@ -326,6 +347,11 @@ export class TokenManager {
       ? timeoutMs
       : DEFAULT_TIMEOUT_MS;
     this._now = opts.now ?? (() => Date.now());
+    // The gate clock is monotonic BY DEFAULT and independent of the injected
+    // wall clock (Go parity). A caller who wants a fake clock to drive BOTH
+    // expiry and the gate must inject `monotonicNow` explicitly — which is
+    // exactly what the tests do, and what makes the immunity testable.
+    this._monotonicNow = opts.monotonicNow ?? defaultMonotonicNow;
     this._fetch = opts.fetch ?? globalThis.fetch.bind(globalThis);
   }
 
@@ -551,15 +577,19 @@ export class TokenManager {
    * but still advance its clock.
    */
   private async _refresh(force = false): Promise<TokenSnapshot> {
-    const now = this._now();
+    // Gate clock: MONOTONIC, never the injectable wall clock (Go
+    // `lastRefreshFailureMono` parity, go/client.go). An NTP step therefore
+    // cannot spuriously re-arm the gate (backward) nor disarm it (forward);
+    // expiry below still uses the injected wall clock.
+    const nowMono = this._monotonicNow();
     // Rate limit: only apply to non-forced refreshes after consecutive failures.
     if (!force) {
       if (
         this._failures >= REFRESH_FAILURE_THRESHOLD &&
         this._lastAttemptMs !== 0 &&
-        now - this._lastAttemptMs < REFRESH_RATE_LIMIT_MS
+        nowMono - this._lastAttemptMs < REFRESH_RATE_LIMIT_MS
       ) {
-        const agoMs = now - this._lastAttemptMs;
+        const agoMs = nowMono - this._lastAttemptMs;
         emitSecurityEvent("refresh_rate_limited", {
           service: "oauth",
           outcome: "rate_limited",
@@ -590,7 +620,7 @@ export class TokenManager {
     // never fires for the next non-forced attempt (Go/Python parity:
     // go/client.go, python/mpesa/auth.py). A refused attempt throws
     // above and never reaches this line, so it never extends the window.
-    this._lastAttemptMs = now;
+    this._lastAttemptMs = nowMono;
 
     try {
       const snapshot = await this._fetchToken();
@@ -603,8 +633,9 @@ export class TokenManager {
       // attempt must not age the attempt-start stamp past the 5s
       // window, or the 3-failure gate would never trip against a slow
       // endpoint. A refused/gated attempt throws above and never
-      // reaches this line ("refused is not an attempt").
-      this._lastAttemptMs = this._now();
+      // reaches this line ("refused is not an attempt"). Stamped on the
+      // MONOTONIC clock for the same reason the gate reads it.
+      this._lastAttemptMs = this._monotonicNow();
       throw err;
     }
   }
