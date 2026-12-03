@@ -7,7 +7,13 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { generateKeyPairSync, sign } from "node:crypto";
+import {
+  constants,
+  generateKeyPairSync,
+  privateDecrypt,
+  sign,
+  type KeyObject,
+} from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
   generatePassword,
@@ -401,12 +407,17 @@ const derBitString = (content: Buffer): Buffer =>
 
 /**
  * Build a self-signed X.509 certificate around a freshly generated RSA key
- * of `bits` size.
+ * of `bits` size, and return the matching private key alongside it.
  *
- * The weak key is generated HERE, in the test, so no weak key material is
- * ever committed to the repository.
+ * The key is generated HERE, in the test, so no key material is ever
+ * committed to the repository. The decrypt round-trip test needs the private
+ * key to decrypt what securityCredential encrypted, which the cert-only
+ * helper discards.
  */
-function selfSignedRSACert(bits: number): Buffer {
+function selfSignedRSACertWithKey(bits: number): {
+  cert: Buffer;
+  privateKey: KeyObject;
+} {
   const { privateKey, publicKey } = generateKeyPairSync("rsa", {
     modulusLength: bits,
   });
@@ -428,7 +439,12 @@ function selfSignedRSACert(bits: number): Buffer {
     publicKey.export({ type: "spki", format: "der" }),
   );
   const signature = sign("sha256", tbs, privateKey);
-  return derSeq(tbs, sha256WithRSA, derBitString(signature));
+  const cert = derSeq(tbs, sha256WithRSA, derBitString(signature));
+  return { cert, privateKey };
+}
+
+function selfSignedRSACert(bits: number): Buffer {
+  return selfSignedRSACertWithKey(bits).cert;
 }
 
 describe("securityCredential RSA key-size floor", () => {
@@ -457,6 +473,48 @@ describe("securityCredential RSA key-size floor", () => {
     expect(() => securityCredential(selfSignedRSACert(1024), "   ")).toThrow(
       "mpesa: initiator_password is required",
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// securityCredential hardening - PKCS#1 v1.5 decrypt round-trip
+// ---------------------------------------------------------------------------
+
+describe("securityCredential PKCS#1 v1.5 decrypt round-trip", () => {
+  it("decrypts the credential back to the password with RSA_PKCS1_PADDING (pins the scheme)", () => {
+    // The padding scheme must be pinned by DECRYPTING the credential, not by
+    // its length: PKCS#1 v1.5 and OAEP ciphertexts are indistinguishable by
+    // size (256 B for RSA-2048 either way), so a length check cannot catch a
+    // future "modernize to OAEP" refactor. Daraja mandates PKCS#1 v1.5 on the
+    // wire, so the round-trip must succeed under RSA_PKCS1_PADDING - and the
+    // same ciphertext must fail under OAEP, pinning the scheme in BOTH
+    // directions (review finding T-4; Go/Python parity).
+    const password = "hunter2";
+    const { cert, privateKey } = selfSignedRSACertWithKey(2048);
+    const cred = securityCredential(cert, password);
+
+    const ciphertext = Buffer.from(cred, "base64");
+    expect(ciphertext.byteLength).toBe(256); // RSA-2048 block
+
+    const plaintext = privateDecrypt(
+      { key: privateKey, padding: constants.RSA_PKCS1_PADDING },
+      ciphertext,
+    );
+    expect(plaintext.toString("utf-8")).toBe(password);
+
+    // Reciprocal arm: the SAME ciphertext must NOT decrypt as OAEP. If a
+    // refactor swapped the padding in either direction, one of these two
+    // assertions fails.
+    expect(() =>
+      privateDecrypt(
+        {
+          key: privateKey,
+          padding: constants.RSA_PKCS1_OAEP_PADDING,
+          oaepHash: "sha256",
+        },
+        ciphertext,
+      ),
+    ).toThrow();
   });
 });
 
