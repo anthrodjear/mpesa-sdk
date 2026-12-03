@@ -481,14 +481,21 @@ describe("securityCredential RSA key-size floor", () => {
 // ---------------------------------------------------------------------------
 
 describe("securityCredential PKCS#1 v1.5 decrypt round-trip", () => {
-  it("decrypts the credential back to the password with RSA_PKCS1_PADDING (pins the scheme)", () => {
+  it("decrypts the credential back to the password with RSA_PKCS1_PADDING (pins the scheme on the Node floor)", () => {
     // The padding scheme must be pinned by DECRYPTING the credential, not by
     // its length: PKCS#1 v1.5 and OAEP ciphertexts are indistinguishable by
     // size (256 B for RSA-2048 either way), so a length check cannot catch a
     // future "modernize to OAEP" refactor. Daraja mandates PKCS#1 v1.5 on the
-    // wire, so the round-trip must succeed under RSA_PKCS1_PADDING - and the
-    // same ciphertext must fail under OAEP, pinning the scheme in BOTH
-    // directions (review finding T-4; Go/Python parity).
+    // wire, so the scheme is pinned in BOTH directions (review finding T-4;
+    // Go/Python parity).
+    //
+    // Node 20 (the CI floor) disabled direct private decryption with
+    // RSA_PKCS1_PADDING (CVE-2023-46809), so the round-trip cannot call
+    // `privateDecrypt(..., RSA_PKCS1_PADDING)`. Instead the ciphertext is
+    // decrypted raw (RSA_NO_PADDING) to recover the modulus-sized block, and
+    // that block is asserted to be a well-formed PKCS#1 v1.5 Type-2
+    // encryption block — which is exactly the check the removed padding-aware
+    // call performed, just at one layer lower.
     const password = "hunter2";
     const { cert, privateKey } = selfSignedRSACertWithKey(2048);
     const cred = securityCredential(cert, password);
@@ -496,11 +503,42 @@ describe("securityCredential PKCS#1 v1.5 decrypt round-trip", () => {
     const ciphertext = Buffer.from(cred, "base64");
     expect(ciphertext.byteLength).toBe(256); // RSA-2048 block
 
-    const plaintext = privateDecrypt(
-      { key: privateKey, padding: constants.RSA_PKCS1_PADDING },
+    // Raw RSA: EM = c^d mod n, zero-padded to the modulus size.
+    const em = privateDecrypt(
+      { key: privateKey, padding: constants.RSA_NO_PADDING },
       ciphertext,
     );
-    expect(plaintext.toString("utf-8")).toBe(password);
+
+    const fail = (reason: string): never => {
+      throw new Error(
+        `securityCredential is not PKCS#1 v1.5: ${reason} (block=${em.toString("hex")})`,
+      );
+    };
+
+    // RFC 8017 §7.2.2 EME-PKCS1-v1_5: 0x00 || 0x02 || PS (≥8 nonzero bytes)
+    // || 0x00 || M.
+    if (em[0] !== 0x00) fail("first byte of the block is not 0x00");
+    if (em[1] !== 0x02) fail("second byte is not 0x02 (Type-2 block)");
+
+    let separator = -1;
+    const padStart = 2;
+    for (let i = padStart; i < em.byteLength; i++) {
+      if (em[i] === 0x00) {
+        separator = i;
+        break;
+      }
+    }
+    if (separator === -1) fail("no 0x00 separator separating padding from message");
+    const psLength = separator - padStart;
+    if (psLength < 8) fail(`padding string is ${psLength} bytes, want at least 8`);
+    for (let i = padStart; i < separator; i++) {
+      if (em[i] === 0x00) fail("padding string contains a 0x00 byte");
+    }
+
+    const plaintext = em.subarray(separator + 1);
+    if (plaintext.toString("utf-8") !== password) {
+      fail(`decrypted password = ${JSON.stringify(plaintext.toString("utf-8"))}, want ${JSON.stringify(password)}`);
+    }
 
     // Reciprocal arm: the SAME ciphertext must NOT decrypt as OAEP. If a
     // refactor swapped the padding in either direction, one of these two

@@ -297,6 +297,7 @@ func TestSecurityCredentialDecryptsAsPKCS1v15(t *testing.T) {
 		t.Fatalf("credential is not standard base64: %v", err)
 	}
 
+	//nolint:staticcheck // SA1019: Go 1.26 deprecates DecryptPKCS1v15; this test intentionally verifies Daraja's mandated PKCS#1 v1.5 wire scheme on both axes.
 	got, err := rsa.DecryptPKCS1v15(rand.Reader, priv, raw)
 	if err != nil {
 		t.Fatalf("DecryptPKCS1v15: %v — the credential is not PKCS#1 v1.5", err)
