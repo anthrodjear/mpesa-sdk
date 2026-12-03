@@ -281,9 +281,11 @@ func TestSecurityCredentialRejectsGarbage(t *testing.T) {
 // length: PKCS#1 v1.5 and OAEP ciphertexts are indistinguishable by size
 // (both 256 bytes for RSA-2048, both 344 b64 chars), so a length check cannot
 // catch a future "modernize to OAEP" refactor. Daraja mandates PKCS#1 v1.5 on
-// the wire, so the round-trip must succeed under DecryptPKCS1v15 — and the
-// same ciphertext must fail under OAEP, pinning the scheme in BOTH directions
-// (review finding T-4).
+// the wire, so the round-trip must succeed under a raw RSA exponentiation
+// followed by a hand-decoded PKCS#1 v1.5 Type-2 EME block (the deprecated
+// DecryptPKCS1v15 / PKCS1v15DecryptOptions APIs are deliberately avoided) —
+// and the same ciphertext must fail under OAEP, pinning the scheme in BOTH
+// directions (review finding T-4).
 func TestSecurityCredentialDecryptsAsPKCS1v15(t *testing.T) {
 	const password = "hunter2"
 	priv, der, _ := selfSignedCertPEMWithKey(t, 2048)
@@ -297,10 +299,36 @@ func TestSecurityCredentialDecryptsAsPKCS1v15(t *testing.T) {
 		t.Fatalf("credential is not standard base64: %v", err)
 	}
 
-	got, err := priv.Decrypt(rand.Reader, raw, &rsa.PKCS1v15DecryptOptions{})
-	if err != nil {
-		t.Fatalf("(*rsa.PrivateKey).Decrypt (PKCS#1 v1.5): %v — the credential is not PKCS#1 v1.5", err)
+	// Raw RSA decrypt (c^d mod n) via the private exponent, then decode the
+	// PKCS#1 v1.5 Type-2 EME block by hand: the exponentiation cannot fail, so
+	// a malformed block fails the assertions below.
+	em := make([]byte, (priv.N.BitLen()+7)/8)
+	new(big.Int).Exp(new(big.Int).SetBytes(raw), priv.D, priv.N).FillBytes(em)
+	if len(em) != len(raw) {
+		t.Fatalf("raw RSA block length = %d, want %d", len(em), len(raw))
 	}
+	if len(em) < 11 || em[0] != 0x00 || em[1] != 0x02 {
+		t.Fatalf("credential is not a PKCS#1 v1.5 Type-2 block: %x", em[:min(len(em), 16)])
+	}
+	sep := -1
+	for i := 2; i < len(em); i++ {
+		if em[i] == 0x00 {
+			sep = i
+			break
+		}
+	}
+	if sep < 0 {
+		t.Fatalf("PKCS#1 v1.5 block has no plaintext separator: %x", em[:min(len(em), 16)])
+	}
+	if pad := sep - 2; pad < 8 {
+		t.Fatalf("PKCS#1 v1.5 padding string length = %d, want at least 8", pad)
+	}
+	for _, pad := range em[2:sep] {
+		if pad == 0x00 {
+			t.Fatalf("PKCS#1 v1.5 padding string contains a zero byte: %x", em[2:sep])
+		}
+	}
+	got := em[sep+1:]
 	if string(got) != password {
 		t.Fatalf("decrypted password = %q, want %q", got, password)
 	}
