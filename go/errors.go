@@ -82,17 +82,20 @@ func (e *OversizeError) Error() string {
 var ErrClientClosed = errors.New("mpesa: client is closed")
 
 // ErrRefreshRateLimited marks a refused non-forced OAuth refresh: the client
-// already has refreshRateLimitThreshold consecutive refresh failures on
-// record inside the refreshRateLimit window, so another unforced attempt
-// would only hammer a failing token endpoint. A 401-triggered forced
-// refresh always bypasses the gate, and a refused attempt neither counts as
-// a failure nor extends the window.
+// already has 3 consecutive refresh failures on record (hardcoded
+// `failures >= 3`, no named threshold constant) inside the refreshRateLimit
+// window (refreshRateLimit = 5 s), so another unforced attempt would only
+// hammer a failing token endpoint. A 401-triggered forced refresh always
+// bypasses the gate, and a refused attempt neither counts as a failure nor
+// extends the window.
 //
 // This was the one failure shape with no sentinel: callers had to string-match
 // the message. It is now joined into the error's Unwrap chain with %w, so
-// errors.Is(err, ErrRefreshRateLimited) works while the message keeps its
-// historical "mpesa: refresh rate limited after N consecutive failures ..."
-// rendering byte-for-byte (see Client.refresh).
+// errors.Is(err, ErrRefreshRateLimited) works while the historical
+// "mpesa: refresh rate limited after N consecutive failures ..." message
+// PREFIX is kept byte-for-byte and only a ": mpesa: refresh rate limited"
+// suffix is appended (see Client.refresh); match with errors.Is, not full
+// rendering byte-for-byte.
 var ErrRefreshRateLimited = errors.New("mpesa: refresh rate limited")
 
 // Error is a deprecated alias for MpesaError, kept for backward compatibility.

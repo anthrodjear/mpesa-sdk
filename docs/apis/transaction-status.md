@@ -29,7 +29,7 @@ Portal role required: **Transaction Status query ORG API**.
 | `Remarks` | string | ≤100 chars, required |
 | `Occasion` | string | optional, ≤100 (⚠️ single-s here — B2C uses `Occassion`) |
 
-A supplied non-empty `IdentifierType` outside the documented set (`4`, legacy `1`/`2` treated as unsupported) — e.g. `"99"`, `"abc"`, a whitespace-padded `"4 "` or `"11"` (which belongs to Reversal) — is refused client-side before any network I/O; empty still means the client-side default.
+In Go, a supplied non-empty `IdentifierType` outside the documented set (`4`, legacy `1`/`2` treated as unsupported) — e.g. `"99"`, `"abc"`, a whitespace-padded `"4 "` or `"11"` (which belongs to Reversal) — is refused client-side before any network I/O, with an error naming the field and the valid set; empty still means the client-side default. Python and TypeScript currently forward the value to the gateway, which answers `500.001.1001` / `500.002.1001`; see `contract/known-divergences.md`.
 
 ## Sync ACK Response
 

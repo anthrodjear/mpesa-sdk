@@ -341,8 +341,8 @@ func requireMaxLen(field string, v string, max int) error {
 // requireMaxLenIfSet applies requireMaxLen only when v is non-empty, so an
 // OPTIONAL field can be capped without turning "not supplied" into an error
 // (the D4 lesson: an optional field must not reject the empty value). Used
-// for the client-defaulted identifier types and the optional Bill fields,
-// where an empty string means "leave it alone", not "invalid".
+// for the client-defaulted identifier types, where an empty string means
+// "leave it alone", not "invalid".
 func requireMaxLenIfSet(field, v string, max int) error {
 	if strings.TrimSpace(v) == "" {
 		return nil

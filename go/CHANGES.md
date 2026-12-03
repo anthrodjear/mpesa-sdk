@@ -17,7 +17,8 @@ Companion docs in this module:
 
 The current released version is the `Version` constant in `version.go`
 (`0.12.1`). This file adds no version literal of its own; the coordinated bump
-is enforced across all six version literals by CI.
+is enforced across the scoped list in `.bumpversion.toml` (currently twelve
+authoritative literals), with CI checking a core subset.
 
 # Unreleased
 
@@ -33,7 +34,8 @@ is enforced across all six version literals by CI.
   error instead of parsing with NO error into a zero-value
   `AsyncResult.Result`. Python (`AsyncResult.from_json`,
   `python/mpesa/results.py:256-262`) and TypeScript
-  (`parseAsyncResultBody`, `typescript/src/types.ts:1010-1021`) already
+  (`parseAsyncResultBody`, `typescript/src/types.ts:1491`,
+  `ParsedAsyncResult.parse`, `parseAsyncResult`, `typescript/src/types.ts:1005`) already
   refuse these shapes, so the "required in all three engines" claim of the
   0.10.0 entry above was not exact for Go until now. A forged flat async
   envelope can no longer reach the zero-value path, and a decoding failure
@@ -49,14 +51,15 @@ is enforced across all six version literals by CI.
   is exported and joined into the gate failure with `%w`, so
   `errors.Is(err, mpesa.ErrRefreshRateLimited)` classifies it — the shape
   the README error table previously called out as the one failure with no
-  sentinel, forcing callers to `strings.Contains` the message. The
-  caller-visible text is unchanged:
+  sentinel, forcing callers to match the message string. The historical
+  message prefix
   `mpesa: refresh rate limited after N consecutive failures (last attempt … ago,
-  need …)` keeps its exact rendering and only gains the
-  `: mpesa: refresh rate limited` suffix that `fmt.Errorf` appends, so
-  message-based log matching and pinned tests keep working. Parity: Python
-  still raises the typed `RefreshRateLimitedError`
-  (`python/mpesa/exceptions.py`) and TypeScript still `MpesaError(429)`.
+  need …)` is kept byte-for-byte; a `: mpesa: refresh rate limited` suffix
+  is appended by `fmt.Errorf`, and the sentinel is joined with `%w`, so
+  caller-visible text changed by that appended suffix — use `errors.Is`, not
+  full-string equality. Parity: Python still raises
+  the typed `RefreshRateLimitedError` (`python/mpesa/exceptions.py`) and
+  TypeScript still `MpesaError(429)`.
 - **A SUPPLIED identifier-type value outside the documented set is now refused
   before any network I/O (fail-closed tightening).** The identifier-type fields
   are allowlists, mirroring the existing `c2bResponseTypes` / `qrTrxCodes`

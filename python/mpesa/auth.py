@@ -150,9 +150,12 @@ class TokenManagerClosedError(RuntimeError):
 
     Distinct from ``ClientClosedError``: that is the CLIENT-level error raised
     by every endpoint; this is the TOKEN-level error raised by the manager's
-    mint paths. It lives here rather than in :mod:`mpesa.client` because
-    importing it from there would be an import cycle (the client already
-    imports this module).
+    mint paths. There is no Python ``MpesaClient.token()``: a closed
+    :class:`mpesa.client.MpesaClient` endpoint raises
+    :class:`mpesa.client.ClientClosedError`, and a closed :class:`TokenManager`
+    raises :class:`TokenManagerClosedError`. It lives here rather than in
+    :mod:`mpesa.client` because importing it from there would be an import
+    cycle (the client already imports this module).
     """
 
 
@@ -262,12 +265,17 @@ class TokenManager:
     def clear(self) -> None:
         """Drop the cached bearer without changing refresh bookkeeping.
 
-        Go ``zeroTokenLocked``/``Close`` parity: once this returns the cache
-        holds no token and no expiry, so a subsequent :meth:`get_token`
-        MUST mint a fresh bearer rather than replaying a revoked one.
-        :meth:`mpesa.client.MpesaClient.close` calls this before closing its
-        session; the client's ``_closed`` flag then refuses every endpoint,
-        so no new token can be minted or cached through the public API.
+        Go ``zeroTokenLocked``/``Close`` parity: ``clear()`` itself only
+        drops the cached bearer and expiry and does NOT reset ``_closed``.
+        On an OPEN manager, once this returns the cache holds no token and
+        no expiry, so a subsequent :meth:`get_token` mints a fresh bearer
+        rather than replaying a revoked one. Once :meth:`mark_closed` has
+        been called, :meth:`get_token` raises
+        :class:`TokenManagerClosedError`.
+        :meth:`mpesa.client.MpesaClient.close` calls ``mark_closed()``
+        first, then this, then closes its session; the client's ``_closed``
+        flag then refuses every endpoint, so no new token can be minted or
+        cached through the public API.
 
         The generation and failure counters are deliberately left alone:
         clearing is not a refresh, so it must not invalidate a concurrent

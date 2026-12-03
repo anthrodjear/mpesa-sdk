@@ -1202,8 +1202,10 @@ export class MpesaClient {
    * new bearer and dispatches no OAuth round-trip — it throws a
    * `NotDispatchedError` with the same message the endpoint `_post` guard
    * uses, so the Basic credential never goes back on the wire. Go parity
-   * (`ErrClientClosed` on every path after `Close()`); Python parity
-   * (`MpesaClient.token()` refuses after `close()`).
+   * (`ErrClientClosed` on every path after `Close()`); Python parity is
+   * separate names — Python has no `MpesaClient.token()`: a closed
+   * `MpesaClient` endpoint raises `ClientClosedError`, and a closed
+   * `TokenManager` raises `mpesa.auth.TokenManagerClosedError`.
    *
    * @throws {NotDispatchedError} When the client has been closed.
    *

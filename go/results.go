@@ -345,7 +345,9 @@ const maxAsyncResultBodyBytes = 1 << 20
 // attacker-forged POST can parse into a zero-value AsyncResult and travel on
 // as if it were a real callback. This is the wrapper rule Python
 // (AsyncResult.from_json, results.py:256-262) and TypeScript
-// (parseAsyncResultBody, types.ts:1010-1021) already enforce, making the
+// (parseAsyncResultBody, typescript/src/types.ts:1491, built on
+// `ParsedAsyncResult.parse`; simplified `parseAsyncResult`,
+// typescript/src/types.ts:1005) already enforce, making the
 // "required in all three engines" claim exact. A present-but-empty
 // `{"Result":{}}` object is still accepted: it IS the wrapper shape.
 func ParseAsyncResultBody(body []byte) (*AsyncResult, error) {

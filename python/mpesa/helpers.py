@@ -68,10 +68,12 @@ def generate_password(shortcode: str, passkey: str, at: datetime) -> tuple[str, 
         raise ValueError("mpesa: timestamp must be timezone-aware")
     # Go parity: it refuses a zero time.Time (go/helpers.go) so the calendar
     # minimum never renders as well-formed "00010101030000". Python's
-    # datetime has no zero value -- datetime.MINYEAR is as low as it goes --
-    # so an instant at or below year 1 stands in for "unset clock". The
-    # check reads the input's own year: EAT is UTC+3, so conversion can only
-    # push the year UP, never below the one being rejected here.
+    # datetime has no zero value -- datetime.MINYEAR (year 1) is as low as
+    # it goes -- so an instant at or below year 1 stands in for "unset
+    # clock". The check reads the input's OWN year; `at.year <= 1` is
+    # STRICTER than checking the rendered EAT year, and the rendered EAT
+    # (UTC+3) year is NOT guaranteed to be > 1; conversion can move the
+    # year either way, not only UP.
     if at.year <= 1:
         raise ValueError("mpesa: zero time cannot produce an EAT timestamp")
     # Go's TrimSpace / TS's .trim() parity: a whitespace-only passkey is a
