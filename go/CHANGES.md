@@ -16,16 +16,18 @@ Companion docs in this module:
   [pkg.go.dev](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 The current released version is the `Version` constant in `version.go`
-(`0.12.0`). This file adds no version literal of its own; the coordinated bump
+(`0.12.1`). This file adds no version literal of its own; the coordinated bump
 is enforced across all six version literals by CI.
 
 # Unreleased
+
+# 0.12.1 (2026-12-03)
 
 - **The `{"Result":{…}}` async wrapper is now ENFORCED (fail-closed).**
   `ParseAsyncResultBody` keeps its 1 MiB pre-parse cap, then structurally
   probes the top-level shape BEFORE the typed decode: a body carrying no
   `Result` object — `{}`, a flat forged envelope
-  (`{"ResultType":0,"ResultCode":0,"ResultDesc":"ok","ConversationID":…}`,
+  (`{"ResultType":0,"ResultCode":0,"ResultDesc":"ok","ConversationID":…`,
   exactly what a forged `ResultURL` POST would send), or a non-object
   `"Result"` (`null`, `[]`, a string, a number) — is rejected with a hard
   error instead of parsing with NO error into a zero-value

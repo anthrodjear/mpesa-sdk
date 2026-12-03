@@ -110,7 +110,7 @@ const _securityEventShapeIsClosed: SecurityEventShapeIsClosed = true;
 void _securityEventShapeIsClosed;
 
 /** Reported on every event; keep in sync with package.json and src/index.ts VERSION. */
-const SECURITY_EVENT_SDK_VERSION = "0.12.0";
+const SECURITY_EVENT_SDK_VERSION = "0.12.1";
 
 let securityEventSequence = 0;
 let securityEventSink: SecurityEventSink | null = null;
