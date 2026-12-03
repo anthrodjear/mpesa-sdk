@@ -29,6 +29,8 @@ Portal role required: **Transaction Status query ORG API**.
 | `Remarks` | string | ≤100 chars, required |
 | `Occasion` | string | optional, ≤100 (⚠️ single-s here — B2C uses `Occassion`) |
 
+A supplied non-empty `IdentifierType` outside the documented set (`4`, legacy `1`/`2` treated as unsupported) — e.g. `"99"`, `"abc"`, a whitespace-padded `"4 "` or `"11"` (which belongs to Reversal) — is refused client-side before any network I/O; empty still means the client-side default.
+
 ## Sync ACK Response
 
 ```json

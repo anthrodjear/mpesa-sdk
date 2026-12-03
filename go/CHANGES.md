@@ -55,6 +55,28 @@ is enforced across all six version literals by CI.
   message-based log matching and pinned tests keep working. Parity: Python
   still raises the typed `RefreshRateLimitedError`
   (`python/mpesa/exceptions.py`) and TypeScript still `MpesaError(429)`.
+- **A SUPPLIED identifier-type value outside the documented set is now refused
+  before any network I/O (fail-closed tightening).** The identifier-type fields
+  are allowlists, mirroring the existing `c2bResponseTypes` / `qrTrxCodes`
+  pairs: `TransactionStatusRequest.IdentifierType` and
+  `AccountBalanceRequest.IdentifierType` accept `{"4"}`,
+  `ReversalRequest.ReceiverIdentifierType` accepts `{"11"}`, and
+  `B2BRequest` / `TaxRemittanceRequest` `SenderIdentifierType` /
+  `ReceiverIdentifierType` accept `{"4"}`. A value outside its field's set —
+  `"99"`, `"abc"`, a whitespace-padded `"4 "`, or a documented value on the
+  WRONG field (`"11"` where `"4"` is required) — is rejected locally with
+  `mpesa: <Field> "<value>" not in {<set>}` instead of being forwarded to
+  Daraja, which could only answer `500.001.1001` / `500.002.1001`. The docs
+  already treat the legacy codes (`1` MSISDN, `2` Till) as unverified and
+  therefore unsupported (`docs/apis/transaction-status.md`); this implements
+  that stance. **Empty still means the client-side default** — each client
+  method injects `"4"`/`"11"` *before* it calls the validator, and
+  `requireIdentifierType` returns `nil` for an empty string, so a caller who
+  omits the field is unaffected. The comparison is exact rather than trimming,
+  so a value that would have to be guessed into shape is refused rather than
+  silently corrected. No valid caller breaks; callers who supplied an
+  undocumented value and relied on the gateway rejecting it now get a local
+  error instead.
 
 # 0.12.0 (2026-11-30)
 

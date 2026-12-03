@@ -29,6 +29,8 @@
 | `QueueTimeOutURL` | URL | timeout notice endpoint |
 | `ResultURL` | URL | final verdict endpoint |
 
+A supplied non-empty `SenderIdentifierType` / `ReceiverIdentifierType` outside the documented set (`"4"`) — e.g. `"11"`, `"99"`, `"abc"`, a whitespace-padded `"4 "` or `"-"` — is refused client-side before any network I/O, with an error naming the field and the valid set; empty still means the client-side default.
+
 ## Response (queue ACK only)
 
 ```json

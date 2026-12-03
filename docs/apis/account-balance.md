@@ -25,6 +25,8 @@ Auth: Bearer token + `SecurityCredential`. Portal role required: **Balance Query
 | `QueueTimeOutURL` | URL | timeout notice endpoint |
 | `ResultURL` | URL | receives Result callback |
 
+A supplied non-empty `IdentifierType` outside the documented set (`4`) — e.g. `"99"`, `"abc"`, a whitespace-padded `"4 "` or `"11"` (which belongs to Reversal) — is refused client-side before any network I/O, with an error naming the field and the valid set; empty still means the client-side default.
+
 ## Sync ACK Response
 
 Standard shape (`OriginatorConversationID`, `ConversationID`, `ResponseCode`,

@@ -28,6 +28,8 @@ Auth: Bearer token + `SecurityCredential`. Asynchronous. Portal role required:
 | `QueueTimeOutURL` | URL | timeout notice endpoint |
 | `Remarks` | string | 2–100 chars, required |
 
+A supplied non-empty `RecieverIdentifierType` outside the documented set (`"11"`) — e.g. `"4"`, `"99"`, `"abc"`, a whitespace-padded `"11 "` or `"-"` — is refused client-side before any network I/O, with an error naming the field and the valid set; empty still means the client-side default.
+
 ## Sync ACK Response
 
 Standard shape:

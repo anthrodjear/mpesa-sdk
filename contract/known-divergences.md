@@ -47,7 +47,8 @@ subset of engines:
 | STK Query `BusinessShortCode` | Go, Python, TypeScript | 5–10 digits; Go's model layer treats an EMPTY value as optional, Python's and TS's `validate()` require it (both clients inject the config shortcode first, so the difference is invisible on the client path and visible only to a direct `validate()` call) |
 | B2C `PartyA` | Python and Go | 5–10 ASCII digits (TS: non-empty only; Go enforced in the Unreleased review-fix line) |
 | C2B Register/Simulate `ShortCode` | Python only | 5–10 ASCII digits (Go/TS: injected, unchecked) |
-| TxStatus/Reversal identifier length caps | Python only | ≤ 64 printable chars, identifier types ≤ 12 |
+| TxStatus/Reversal identifier length caps | Python only | ≤ 64 printable chars, identifier types ≤ 12 (Go caps B2B/Tax `Sender`/`ReceiverIdentifierType` at ≤ 12 printable chars only; TxStatus/AccountBalance/Reversal have no length gate) |
+| Identifier-type VALUE allowlist | **Go only** | Go refuses a supplied non-empty identifier-type value outside the documented set — `{"4"}` for TxStatus `IdentifierType`, AccountBalance `IdentifierType`, B2B `Sender`/`ReceiverIdentifierType` and Tax `Sender`/`ReceiverIdentifierType`, `{"11"}` for Reversal `ReceiverIdentifierType` — locally, before any network I/O, with `mpesa: <Field> "<value>" not in {<set>}`. Python and TypeScript still forward the value to the gateway, which answers `500.001.1001` / `500.002.1001`. An EMPTY value must stay accepted in every engine: it means "use the client-side default", which each client injects before validating |
 | QR `Size` digit-length cap | Python, Go, TypeScript | Python/Go ≤ 12 ASCII digits; TS digits-only gate, no length cap |
 | B2C `Occassion` / TxStatus `Occasion` length cap | Python only | ≤ 100 chars (Go/TS: no length gate) |
 | URL port bounds | Go, Python, TypeScript | `0 < port ≤ 65535` (TS rejects `0` since the B2 review fix; `> 65535` via `new URL`) |
@@ -65,6 +66,25 @@ this is a per-engine *policy* difference, not a wire value.
 (the Python shape is the strictest and the natural candidate), then express
 it as an ordinary request-rejection fixture. Until then the divergences are
 pinned by each engine's own validation tests.
+
+**Note on the identifier-type allowlist (Go only, added in the 0.12.1 line).**
+Go's identifier-type allowlist is a *value* rule, not a length rule, and it is
+deliberately the strictest engine for now. It is fail-closed: the value set is
+exactly what `docs/apis/` documents (`4` organization shortcode; `11` for
+Reversal), the legacy `1`/`2` codes are flagged as unverified and therefore
+unsupported, and an empty value keeps meaning "use the client-side default"
+because the client injects the default *before* it validates. Pinned by
+`go/review_findings_test.go`
+(`TestIdentifierTypeAllowlistFailsClosed`) and
+`go/b2b_tax_bill_test.go`
+(`TestNewFamiliesIdentifierTypeAllowlistFailsClosed`), which assert that empty
+and the documented value are accepted while `"99"`, `"abc"`, a whitespace-padded
+`"4 "` and a documented value on the WRONG field are rejected with an error
+naming the field and the valid set. Python and TypeScript do not yet carry the
+same allowlist, so identical integration code still fails at a different layer
+depending on the language chosen — that is this entry's point, and closing it
+means adding the same allowlist to the other two engines, not removing it from
+Go.
 
 ## Request timeout configuration: clamp vs fail-fast
 
