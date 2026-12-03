@@ -151,7 +151,7 @@ where it names the current release.
 - `docs/apis/stk-push.md:89-101` and the amount guidance in `README.md`:
   document the canonical grammar, the 10^12 cap, no rounding, and that the
   verification helpers remain mandatory before settlement.
-- `contract/known-divergences.md`: add "Inbound amount shape — CLOSED" recording
+- `contract/known-divergences.md`: add an "Inbound amount shape" historical recording
   the old Go digit-string-only rule, the unified grammar, and the pins.
 
 ## Risks and mitigations

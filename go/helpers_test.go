@@ -3,6 +3,7 @@ package mpesa
 import (
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -241,6 +242,18 @@ func TestSecurityCredentialRejectsWeakRSAKey(t *testing.T) {
 // design), so only the public key matters here.
 func selfSignedCertPEM(t *testing.T, bits int) []byte {
 	t.Helper()
+	_, _, certPEM := selfSignedCertPEMWithKey(t, bits)
+	return certPEM
+}
+
+// selfSignedCertPEMWithKey is selfSignedCertPEM plus the matching private key
+// and the raw certificate DER. The decrypt round-trip tests need the private
+// key to decrypt what SecurityCredential encrypted, which the PEM-only helper
+// discards. Both forms are returned so callers can feed either to
+// SecurityCredential (it accepts PEM or DER). The key never leaves the test
+// process and no key material is committed.
+func selfSignedCertPEMWithKey(t *testing.T, bits int) (*rsa.PrivateKey, []byte, []byte) {
+	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, bits)
 	if err != nil {
 		t.Fatalf("generate %d-bit RSA key: %v", bits, err)
@@ -255,11 +268,75 @@ func selfSignedCertPEM(t *testing.T, bits int) []byte {
 	if err != nil {
 		t.Fatalf("create certificate: %v", err)
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return key, der, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 }
 
 func TestSecurityCredentialRejectsGarbage(t *testing.T) {
 	if _, err := SecurityCredential([]byte("definitely not a certificate"), "pw"); err == nil {
 		t.Fatal("expected error for non-certificate input")
+	}
+}
+
+// The padding scheme must be pinned by DECRYPTING the credential, not by its
+// length: PKCS#1 v1.5 and OAEP ciphertexts are indistinguishable by size
+// (both 256 bytes for RSA-2048, both 344 b64 chars), so a length check cannot
+// catch a future "modernize to OAEP" refactor. Daraja mandates PKCS#1 v1.5 on
+// the wire, so the round-trip must succeed under a raw RSA exponentiation
+// followed by a hand-decoded PKCS#1 v1.5 Type-2 EME block (the deprecated
+// DecryptPKCS1v15 / PKCS1v15DecryptOptions APIs are deliberately avoided) —
+// and the same ciphertext must fail under OAEP, pinning the scheme in BOTH
+// directions (review finding T-4).
+func TestSecurityCredentialDecryptsAsPKCS1v15(t *testing.T) {
+	const password = "hunter2"
+	priv, der, _ := selfSignedCertPEMWithKey(t, 2048)
+
+	enc, err := SecurityCredential(der, password)
+	if err != nil {
+		t.Fatalf("SecurityCredential: %v", err)
+	}
+	raw, err := base64.StdEncoding.DecodeString(enc)
+	if err != nil {
+		t.Fatalf("credential is not standard base64: %v", err)
+	}
+
+	// Raw RSA decrypt (c^d mod n) via the private exponent, then decode the
+	// PKCS#1 v1.5 Type-2 EME block by hand: the exponentiation cannot fail, so
+	// a malformed block fails the assertions below.
+	em := make([]byte, (priv.N.BitLen()+7)/8)
+	new(big.Int).Exp(new(big.Int).SetBytes(raw), priv.D, priv.N).FillBytes(em)
+	if len(em) != len(raw) {
+		t.Fatalf("raw RSA block length = %d, want %d", len(em), len(raw))
+	}
+	if len(em) < 11 || em[0] != 0x00 || em[1] != 0x02 {
+		t.Fatalf("credential is not a PKCS#1 v1.5 Type-2 block: %x", em[:min(len(em), 16)])
+	}
+	sep := -1
+	for i := 2; i < len(em); i++ {
+		if em[i] == 0x00 {
+			sep = i
+			break
+		}
+	}
+	if sep < 0 {
+		t.Fatalf("PKCS#1 v1.5 block has no plaintext separator: %x", em[:min(len(em), 16)])
+	}
+	if pad := sep - 2; pad < 8 {
+		t.Fatalf("PKCS#1 v1.5 padding string length = %d, want at least 8", pad)
+	}
+	for _, pad := range em[2:sep] {
+		if pad == 0x00 {
+			t.Fatalf("PKCS#1 v1.5 padding string contains a zero byte: %x", em[2:sep])
+		}
+	}
+	got := em[sep+1:]
+	if string(got) != password {
+		t.Fatalf("decrypted password = %q, want %q", got, password)
+	}
+
+	// Reciprocal arm: the SAME ciphertext must NOT decrypt as OAEP. If a
+	// refactor swapped the padding in either direction, one of these two
+	// assertions fails.
+	if _, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, priv, raw, nil); err == nil {
+		t.Fatal("ciphertext decrypted as OAEP-SHA256 — the padding scheme changed")
 	}
 }

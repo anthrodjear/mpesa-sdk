@@ -45,7 +45,8 @@ const EAT_OFFSET_MS = 3 * 60 * 60 * 1000;
  * body alongside the password — deriving them from different clocks
  * causes intermittent `500.001.1001` errors (the two-clock bug).
  *
- * A zero-ish Date is rejected instead of emitting well-formed garbage.
+ * A zero-ish Date (NaN epoch, or a calendar-minimum year <= 1) is rejected
+ * instead of emitting well-formed garbage.
  *
  * **Timezone**: Timestamp is rendered in EAT (UTC+3). The input `Date`
  * is converted to EAT before formatting.
@@ -55,7 +56,8 @@ const EAT_OFFSET_MS = 3 * 60 * 60 * 1000;
  * @param timestamp - The instant to derive the EAT timestamp from.
  *                    Defaults to `new Date()` (single-clock safe).
  * @returns Object with `password` (base64) and `timestamp` (EAT string).
- * @throws {Error} If the timestamp is invalid (NaN epoch) or the passkey is
+ * @throws {Error} If the timestamp is invalid (NaN epoch, or a
+ *   calendar-minimum year <= 1 -- Go's zero `time.Time`) or the passkey is
  *   not a non-blank string.
  *
  * @example Golden vector (2021-06-28T09:24:08Z → EAT "20210628122408"):
@@ -84,6 +86,14 @@ export function generatePassword(
   const at = timestamp ?? new Date();
   if (Number.isNaN(at.getTime())) {
     throw new Error("mpesa: invalid Date cannot produce an EAT timestamp");
+  }
+  // Go parity: a zero time.Time is rejected (go/helpers.go) so the calendar
+  // minimum never renders as well-formed garbage. JS has no zero Date --
+  // new Date(0) is the Unix epoch, a legitimate instant -- so year <= 1
+  // stands in for it. new Date(-62135596800001) and earlier (year 0 and
+  // below) are rejected too.
+  if (at.getUTCFullYear() <= 1) {
+    throw new Error("mpesa: zero time cannot produce an EAT timestamp");
   }
 
   // Derive EAT timestamp once — single clock source
@@ -290,21 +300,29 @@ export function securityCredential(
   }
 
   const passwordBytes = Buffer.from(initiatorPassword, "utf-8");
-  if (passwordBytes.byteLength > MAX_RSA_PLAINTEXT_BYTES) {
-    throw new Error(
-      `mpesa: initiator password too long for RSA-2048 PKCS#1 v1.5 ` +
-        `(${passwordBytes.byteLength} bytes, max ${MAX_RSA_PLAINTEXT_BYTES})`,
-    );
-  }
-
   let ciphertext: Buffer;
   try {
-    ciphertext = publicEncrypt(
-      { key: publicKey, padding: constants.RSA_PKCS1_PADDING },
-      passwordBytes,
-    );
-  } catch {
-    throw new Error("mpesa: encrypt security credential");
+    if (passwordBytes.byteLength > MAX_RSA_PLAINTEXT_BYTES) {
+      throw new Error(
+        `mpesa: initiator password too long for RSA-2048 PKCS#1 v1.5 ` +
+          `(${passwordBytes.byteLength} bytes, max ${MAX_RSA_PLAINTEXT_BYTES})`,
+      );
+    }
+
+    try {
+      ciphertext = publicEncrypt(
+        { key: publicKey, padding: constants.RSA_PKCS1_PADDING },
+        passwordBytes,
+      );
+    } catch {
+      throw new Error("mpesa: encrypt security credential");
+    }
+  } finally {
+    // Go parity: go/helpers.go zeroes pwBytes in a defer after encryption
+    // (go/helpers.go:129-136). Python cannot (str is immutable); TypeScript's
+    // Buffer is mutable, so the plaintext copy can be scrubbed the same way
+    // on every path after the buffer exists.
+    passwordBytes.fill(0);
   }
 
   return ciphertext.toString("base64");

@@ -194,6 +194,33 @@ describe("MpesaClient.close() token clearing", () => {
     expect(Object.getOwnPropertyDescriptor(client, "_ownsTokens")?.enumerable).toBe(false);
     expect(JSON.stringify(client)).not.toContain("_ownsTokens");
   });
+
+  it("token() fails closed after close() and issues no OAuth request (private manager)", async () => {
+    healthyTransport();
+    const client = new MpesaClient({
+      config: makeConfig(),
+      fetch: fetchMock as unknown as typeof globalThis.fetch,
+    });
+    await client.token(); // populate private cache
+    const calls = fetchMock.mock.calls.length;
+
+    client.close();
+    await expect(client.token()).rejects.toBeInstanceOf(NotDispatchedError);
+    expect(fetchMock.mock.calls.length).toBe(calls); // no OAuth request after close
+  });
+
+  it("token() fails closed after close() on a SHARED-manager client too", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    healthyTransport();
+    const client = new MpesaClient({ config: makeConfig() }); // pure default → shared
+    await client.token();
+    const calls = fetchMock.mock.calls.length;
+
+    client.close(); // shared manager deliberately left intact
+    await expect(client.token()).rejects.toBeInstanceOf(NotDispatchedError);
+    expect(fetchMock.mock.calls.length).toBe(calls); // no OAuth request on the wire
+    vi.unstubAllGlobals();
+  });
 });
 
 // ─── NotDispatchedError reuse + { cause } ────────────────────────────────────

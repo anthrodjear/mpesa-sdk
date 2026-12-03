@@ -10,7 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from mpesa.auth import TokenManager
+from mpesa.auth import TokenManager, TokenManagerClosedError
 from mpesa.exceptions import MpesaError, RefreshRateLimitedError
 
 T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
@@ -1050,3 +1050,80 @@ def test_waiter_does_not_raise_superseded_round_error():
     assert waiter_errors == [], waiter_errors   # the stale R1 error leaked
     assert waiter_results == ["tok-1"]
     assert len(session.calls) == 2
+
+
+# ---- B3: a closed TokenManager mints nothing and publishes nothing ---------
+#
+# The publicly exported TokenManager had no closed gate, so close() followed by
+# a direct manager refresh still put the Basic-auth credential on the wire. Two
+# checks close the path: a pre-flight refusal at the top of the single-flight
+# loop (before the rate gate), and a commit re-check that drops the result of a
+# refresh that landed after close.
+
+
+def test_closed_manager_refuses_to_mint():
+    """A closed TokenManager refuses to mint and never starts an OAuth GET.
+
+    mark_closed() arms the pre-flight check, so get_token_with_gen() raises
+    TokenManagerClosedError before any request reaches the wire -- the same
+    fail-before-OAuth stance Go takes with ErrClientClosed.
+    """
+    tm, session, _ = make([ok()])
+    tm.mark_closed()
+    with pytest.raises(TokenManagerClosedError):
+        tm.get_token_with_gen()
+    assert len(session.calls) == 0       # no OAuth request on the wire
+
+
+def test_close_then_inflight_refresh_cannot_publish():
+    """A refresh that LANDS after close must not publish a bearer.
+
+    The commit block re-checks the closed flag under the lock: a refresh
+    already in flight when close() ran sends its OAuth GET (it cannot be
+    recalled) but zeroes and refuses its result instead of caching a bearer
+    for a closed client.
+    """
+    from mpesa.client import MpesaClient
+    from mpesa.config import Config
+
+    clock = Clock()
+
+    class ClientBlockingSession(BlockingSession):
+        # The client path reads headers/adapters off the injected session.
+        headers = {}
+        adapters = {}
+
+    session = ClientBlockingSession([
+        ok(),
+        FakeResponse(payload={"access_token": "tok-inflight",
+                              "expires_in": "3599"}),
+    ])
+    cfg = Config(consumer_key="k", consumer_secret="s", shortcode="174379",
+                 passkey="p" * 10, now=clock, http_client=session)
+    client = MpesaClient(cfg)
+    assert client._tokens.get_token() == "tok-1"    # prime the cache
+    clock.advance(3001)                             # cached token is stale now
+    client._session.hold = True                     # block the clone's OAuth GET
+
+    errors: list[BaseException] = []
+
+    def refresher():
+        try:
+            client._tokens.get_token_with_gen()
+        except Exception as exc:                    # the point of the test
+            errors.append(exc)
+
+    t = threading.Thread(target=refresher)
+    t.start()
+    assert client._session.entered.wait(timeout=5.0), "OAuth leg never started"
+
+    # close() runs WHILE the OAuth leg is in flight: it marks the client and
+    # its manager closed and clears the cache, then the in-flight refresh
+    # lands and must be refused rather than published.
+    client.close()
+    client._session.release.set()                   # the in-flight GET completes
+    t.join(timeout=10.0)
+    assert not t.is_alive(), "the refresh hung"
+    assert len(errors) == 1
+    assert isinstance(errors[0], TokenManagerClosedError)
+    assert client._tokens._token is None            # the fresh token was dropped

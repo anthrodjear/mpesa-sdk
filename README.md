@@ -413,7 +413,7 @@ function settle(order: Order, receipt: string | null, amount: number | null): bo
 
 The sync reply is only a **queue ack**. The verdict arrives later as a `{"Result": {…}}` envelope on your `ResultURL`; `QueueTimeOutURL` gets a timeout *notice* (not a failure receipt — treat it as indeterminate and reconcile). Parse it with `AsyncResult.Parameters()` / `parse_balance_segments` equivalents.
 
-**The `{"Result": {…}}` wrapper is mandatory.** TypeScript (`parseAsyncResultBody` / `parseAsyncResult` / `parseAsyncResultJson`, `typescript/src/types.ts`) and Python (`AsyncResult.from_json`, `python/mpesa/results.py`) reject a **flat, unwrapped** `{ResultCode, ResultDesc}` body outright — a forged two-field POST never survives structural validation. Go's entry point is the 1 MiB-capped `mpesa.ParseAsyncResultBody` (`go/results.go`), which decodes the wrapper into `AsyncResult.Result`; a flat body leaves that zero-valued, so `ResultCode` is empty and `Classify()` is INDETERMINATE, never SUCCESS:
+**The `{"Result": {…}}` wrapper is mandatory.** TypeScript (`parseAsyncResultBody` / `parseAsyncResult` / `parseAsyncResultJson`, `typescript/src/types.ts`) and Python (`AsyncResult.from_json`, `python/mpesa/results.py`) reject a **flat, unwrapped** `{ResultCode, ResultDesc}` body outright — a forged two-field POST never survives structural validation. Go's entry point is the 1 MiB-capped `mpesa.ParseAsyncResultBody` (`go/results.go`), which requires the `Result` wrapper **before** unmarshal and rejects a flat body outright — the same fail-closed shape in every engine:
 
 ```python
 result = AsyncResult.from_json(raw_body)
@@ -638,14 +638,14 @@ Listed so log inspection doesn't panic you; the SDKs emit/accept these verbatim:
 .
 ├── go/                     # Go engine (module github.com/anthrodjear/mpesa-sdk/go) — version.go, examples/stk_push/, testdata/
 ├── python/                 # PyPI mpesa-daraja-core — mpesa/ package, examples/, tests/
-├── typescript/             # npm @mpesa-sdk/core (source version 0.12.0; publishing is owner-gated) — src/, examples/, test/
+├── typescript/             # npm @mpesa-sdk/core (source version 0.12.1; publishing is owner-gated) — src/, examples/, test/
 ├── docs/apis/              # per-endpoint reference — source of truth for wire contracts
 ├── docs/security-audit-0.8.0.md # fresh 0.8.0 Capslock run (fixes shipped 0.9.0)
 ├── docs/security-audit-0.12.0.md # fresh 0.12.0 Capslock run (fixes shipped 0.12.0)
 ├── contract/               # shared cross-engine fixtures + known divergences — the executable form of the "one contract" claim
 ├── assets/certs/           # SandboxCertificate.cer · ProductionCertificate.cer
 ├── .github/                  # CI, promotion and dependency automation — see CONTRIBUTING.md
-├── CHANGES.md              # per-release changelog (0.12.0 is the current source version)
+├── CHANGES.md              # per-release changelog (0.12.1 is the current source version)
 ├── SECURITY.md             # vulnerability reporting · supported versions · release automation · hardening notes
 └── LICENSE
 ```

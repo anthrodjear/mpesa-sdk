@@ -52,9 +52,17 @@ function errorResponse(
 
 let fetchMock: ReturnType<typeof vi.fn>;
 let nowMs: number;
+/**
+ * Injectable MONOTONIC clock driving the refresh rate-limit gate only.
+ * Seeded to a non-zero base because 0 is the "never attempted" sentinel —
+ * a 0-based clock would alias the very first stamp onto it and the gate
+ * would never arm.
+ */
+let monoMs: number;
 
 beforeEach(() => {
   nowMs = Date.now();
+  monoMs = 1_000_000;
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
 });
@@ -68,6 +76,7 @@ function makeManager(opts?: {
   secret?: string;
   baseUrl?: string;
   timeoutMs?: number;
+  monotonicNow?: () => number;
 }): TokenManager {
   return new TokenManager({
     baseUrl: opts?.baseUrl ?? BASE_URL,
@@ -75,6 +84,10 @@ function makeManager(opts?: {
     consumerSecret: opts?.secret ?? CONSUMER_SECRET,
     timeoutMs: opts?.timeoutMs ?? 5000,
     now: () => nowMs,
+    // The 3-failures/5s gate reads a MONOTONIC clock, never the injected
+    // wall clock above (which still drives token expiry). Frozen by
+    // default so the window never elapses mid-test unless stepped.
+    monotonicNow: opts?.monotonicNow ?? (() => monoMs),
   });
 }
 
@@ -483,7 +496,7 @@ describe("TokenManager peer adoption", () => {
 
   it("forced refresh during a rate-limited in-flight non-forced refresh performs its own attempt", async () => {
     // Arm the refresh gate: 3 consecutive fetch failures (threshold 3,
-    // frozen clock keeps every attempt inside the 5s window).
+    // the frozen monotonic clock keeps every attempt inside the 5s window).
     let calls = 0;
     fetchMock.mockImplementation(() => {
       calls++;
@@ -537,8 +550,8 @@ describe("TokenManager peer adoption", () => {
     await tm.getToken();
     expect(fetchMock).toHaveBeenCalledTimes(1);
 
-    // Token TTL long past; the frozen clock keeps the three consecutive
-    // forced failures inside the 5s window.
+    // Token TTL long past (wall clock); the frozen monotonic clock keeps
+    // the three consecutive forced failures inside the 5s window.
     nowMs += 3600 * 1000;
     const gen = tm.generation;
     await expect(tm.refreshAfterInvalidToken(gen)).rejects.toThrow("boom");
@@ -558,13 +571,14 @@ describe("TokenManager peer adoption", () => {
     // recordRefreshFailure) — with an attempt-start-only stamp, attempt 3's
     // stamp is already 6s stale when it fails, the guard sees
     // now - last >= 5s, and the next refresh escapes the gate entirely
-    // (crash loop against a dead OAuth endpoint).
+    // (crash loop against a dead OAuth endpoint). The step is driven on the
+    // MONOTONIC clock: that is the only clock the gate reads.
     let calls = 0;
     fetchMock.mockImplementation(() => {
       calls++;
-      // Attempt starts now; the clock advances 6s mid-flight (slow
-      // timeout) before the network error lands.
-      nowMs += 6_000;
+      // Attempt starts now; the monotonic clock advances 6s mid-flight
+      // (slow timeout) before the network error lands.
+      monoMs += 6_000;
       return Promise.reject(new Error("boom"));
     });
     const tm = makeManager();
@@ -577,6 +591,63 @@ describe("TokenManager peer adoption", () => {
     // 3 consecutive failures, the last one 0s ago → gated before any fetch.
     await expect(tm.getToken()).rejects.toThrow("refresh rate limited");
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("the rate-limit gate is immune to injected wall-clock steps (monotonic window)", async () => {
+    // Go `TestBackwardWallClockJumpDoesNotThrottle` parity (go/client.go:1574
+    // "monotonic reading; never cfg.Now()"). The 3-failures/5s window is
+    // measured on the MONOTONIC clock, so an NTP-style step of the injected
+    // wall clock can neither re-arm nor disarm the gate, while token expiry
+    // keeps following the injected wall clock.
+    let calls = 0;
+    fetchMock.mockImplementation(() => {
+      calls++;
+      if (calls <= 3) return Promise.reject(new Error("boom"));
+      return Promise.resolve(
+        jsonResponse({ ...VALID_TOKEN_RESPONSE, access_token: "tok-mono" }),
+      );
+    });
+    const tm = makeManager();
+
+    // Arm the gate: 3 consecutive failures, monotonic clock frozen inside
+    // the 5s window.
+    await expect(tm.getToken()).rejects.toThrow("boom");
+    await expect(tm.getToken()).rejects.toThrow("boom");
+    await expect(tm.getToken()).rejects.toThrow("boom");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // NTP correction: the injected wall clock steps an HOUR BACKWARDS. A
+    // wall-clock gate would compute a NEGATIVE elapsed (always `< 5s`) and
+    // refuse this legitimate refresh forever.
+    nowMs -= 60 * 60 * 1000;
+    await expect(tm.getToken()).rejects.toThrow("refresh rate limited");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // Now a step of the same magnitude FORWARDS. A wall-clock gate would
+    // see the window elapse and disarm. The monotonic clock never moved, so
+    // the gate must still refuse.
+    nowMs += 60 * 60 * 1000;
+    await expect(tm.getToken()).rejects.toThrow("refresh rate limited");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // ONLY the monotonic clock disarms the window — here with the wall clock
+    // sitting an hour in the past, so expiry cannot be what changed the
+    // decision.
+    monoMs += 6_000;
+    await expect(tm.getToken()).resolves.toBe("tok-mono");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(tm.generation).toBe(1);
+
+    // Expiry STILL derives from the injected wall clock: a huge monotonic
+    // jump inside the token's TTL must not force a re-mint...
+    monoMs += 60 * 60 * 1000;
+    await expect(tm.getToken()).resolves.toBe("tok-mono");
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+
+    // ...while stepping the wall clock past the refresh cadence does.
+    nowMs += 60 * 60 * 1000;
+    await expect(tm.getToken()).resolves.toBe("tok-mono");
+    expect(fetchMock).toHaveBeenCalledTimes(5);
   });
 
   it("forced refresh during a successful in-flight non-forced refresh adopts its token", async () => {

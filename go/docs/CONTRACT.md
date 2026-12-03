@@ -79,9 +79,11 @@ network I/O:
 - **Refresh rate limit.** After 3 consecutive refresh failures the client
   refuses further *unforced* OAuth attempts for a 5 s window. A 401-triggered
   forced refresh bypasses the gate and advances the failure clock. The gate
-  reads MONOTONIC time, so a backward clock step cannot spuriously throttle.
-  A refused refresh is a plain-string error (`refresh rate limited`), not a
-  typed one.
+  reads MONOTONIC time (a raw `time.Now()` reading, NOT the injected
+  `Config.Now`; `time.Since` of it), so a backward clock step cannot
+  spuriously throttle.
+  A refused refresh is `ErrRefreshRateLimited` (match with `errors.Is`); the
+  caller-visible message keeps its historical prefix.
 - **Credentials.** `SecurityCredential(certPEMorDER, initiatorPassword)` is
   RSA/ECB/PKCS#1 v1.5 — Daraja-mandated, so OAEP is deliberately not used.
   RSA keys below 2048 bits are refused, as are passwords over 245 UTF-8 bytes.
@@ -93,7 +95,9 @@ network I/O:
 - **One clock, rendered in EAT (UTC+3).** STK `Password` and `Timestamp` MUST
   derive from one shared instant — the two-clock bug causes intermittent
   `500.001.1001`. `Config.Now` is the injectable seam used by token freshness,
-  the rate-limit window, the daily ledger and password generation.
+  the daily ledger and password generation — NOT the OAuth refresh rate-limit
+  window (see above; that gate reads raw monotonic `time.Now()`, never
+  `Config.Now`).
 - **Day boundary is Africa/Nairobi midnight** (UTC+3, no DST) — the day
   Daraja's merchant reporting uses.
 - **Environment loading.** `ConfigFromEnv()` / `NewClientFromEnv()` require
@@ -203,6 +207,6 @@ The money-path rules that sit next to classification:
   value whose zero means "unset" onto `nil` (inherit the baseline).
 
 The error surface — `*MpesaError`, `*LimitError`, `*OversizeError`,
-`ErrNotDispatched`, `ErrClientClosed` and the plain-string refresh-rate-limited
-path, with the daily-ledger refund semantics — is documented in the "Error
-surface" section of [../README.md](../README.md).
+`ErrNotDispatched`, `ErrClientClosed` and `ErrRefreshRateLimited`
+(match with `errors.Is`), with the daily-ledger refund semantics — is
+documented in the "Error surface" section of [../README.md](../README.md).

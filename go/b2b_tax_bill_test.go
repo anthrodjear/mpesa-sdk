@@ -1565,3 +1565,100 @@ func TestTaxObligationIsFreeTextNotAnEnum(t *testing.T) {
 		t.Errorf("overlong TaxObligation error = %v, want it to name TaxObligation", err)
 	}
 }
+
+// C-2 (approved review finding): the B2B and Tax identifier-type fields are
+// ALLOWLISTS. A SUPPLIED value outside the documented set used to reach the
+// gateway verbatim, so the only failure available was a remote
+// 500.001.1001/500.002.1001-style rejection instead of a local one. It is now
+// refused client-side, before any network I/O, with an error naming the field
+// and the valid set. Mirrors the existing c2bResponseTypes / qrTrxCodes
+// allowlists.
+//
+// An EMPTY value keeps meaning "use the client-side default": each client
+// method substitutes "4" BEFORE it calls the validator, so empty must stay
+// accepted here. The comparison is exact — "4 " is not the documented wire
+// code and must be refused, not trimmed into it.
+func TestNewFamiliesIdentifierTypeAllowlistFailsClosed(t *testing.T) {
+	model := []struct {
+		name     string
+		field    string
+		valid    string
+		validate func(identifierType string) error
+	}{
+		{"b2b sender identifier type", "SenderIdentifierType", IdentifierOrgShortcode, func(v string) error {
+			r := validB2BRequest()
+			r.OriginatorConversationID = "a1b2c3d4e5f6a7b8"
+			r.SenderIdentifierType = v
+			return r.ValidateWithLimits(DefaultTransactionLimits())
+		}},
+		{"b2b receiver identifier type", "ReceiverIdentifierType", IdentifierOrgShortcode, func(v string) error {
+			r := validB2BRequest()
+			r.OriginatorConversationID = "a1b2c3d4e5f6a7b8"
+			r.ReceiverIdentifierType = v
+			return r.ValidateWithLimits(DefaultTransactionLimits())
+		}},
+		{"tax sender identifier type", "SenderIdentifierType", IdentifierOrgShortcode, func(v string) error {
+			r := validTaxRequest()
+			r.OriginatorConversationID = "a1b2c3d4e5f6a7b8"
+			r.SenderIdentifierType = v
+			return r.ValidateWithLimits(DefaultTransactionLimits())
+		}},
+		{"tax receiver identifier type", "ReceiverIdentifierType", IdentifierOrgShortcode, func(v string) error {
+			r := validTaxRequest()
+			r.OriginatorConversationID = "a1b2c3d4e5f6a7b8"
+			r.ReceiverIdentifierType = v
+			return r.ValidateWithLimits(DefaultTransactionLimits())
+		}},
+	}
+	for _, tc := range model {
+		t.Run(tc.name, func(t *testing.T) {
+			// Empty is NOT a rejection: the client substitutes its documented
+			// default before the validator ever runs.
+			if err := tc.validate(""); err != nil {
+				t.Fatalf("empty identifier type rejected: %v", err)
+			}
+			if err := tc.validate(tc.valid); err != nil {
+				t.Fatalf("documented value %q rejected: %v", tc.valid, err)
+			}
+			for _, bad := range []string{ReceiverIdentifierOrg, "99", "abc", "4 ", "-"} {
+				err := tc.validate(bad)
+				if err == nil {
+					t.Errorf("%s %q accepted, want allowlist rejection", tc.name, bad)
+					continue
+				}
+				want := fmt.Sprintf("mpesa: %s %q not in {%s}", tc.field, bad, tc.valid)
+				if err.Error() != want {
+					t.Errorf("%s %q error:\n got %q\nwant %q", tc.name, bad, err.Error(), want)
+				}
+			}
+		})
+	}
+	// The client path refuses BEFORE any network I/O: neither the OAuth leg
+	// nor the business leg nor the daily reservation ever runs.
+	networkTouched := false
+	mux := http.NewServeMux()
+	for _, p := range []string{"/oauth/v1/generate", b2bPaymentPath, taxRemittancePath} {
+		mux.HandleFunc(p, func(w http.ResponseWriter, r *http.Request) {
+			networkTouched = true
+			http.Error(w, "validation must run client-side", http.StatusInternalServerError)
+		})
+	}
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := testClient(t, srv.URL)
+	ctx := context.Background()
+	b2b := validB2BRequest()
+	b2b.SenderIdentifierType = "99"
+	b2b.ReceiverIdentifierType = "abc"
+	if _, err := c.B2BPayment(ctx, b2b); err == nil {
+		t.Error(`B2BPayment accepted SenderIdentifierType "99", want allowlist rejection`)
+	}
+	tax := validTaxRequest()
+	tax.ReceiverIdentifierType = "4 "
+	if _, err := c.TaxRemittance(ctx, tax); err == nil {
+		t.Error(`TaxRemittance accepted ReceiverIdentifierType "4 ", want allowlist rejection`)
+	}
+	if networkTouched {
+		t.Fatal("network was touched during identifier-type rejection")
+	}
+}

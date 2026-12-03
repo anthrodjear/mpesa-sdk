@@ -20,7 +20,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from mpesa.auth import TokenManager
+from mpesa.auth import TokenManager, TokenManagerClosedError
 from mpesa.client import ClientClosedError, MpesaClient
 from mpesa.config import Config
 from mpesa.exceptions import MpesaError, RefreshRateLimitedError
@@ -134,6 +134,23 @@ def test_clear_erases_the_cached_token_and_forces_a_fresh_mint():
     assert tm.get_token() == "tok-2"
     assert tm.generation == gen + 1
     assert len(session.calls) == 2
+
+
+def test_closed_client_cannot_mint_a_bearer():
+    """After close() the client's manager refuses EVERY mint (pre-flight gate).
+
+    close() marks the manager closed BEFORE clearing it, so neither the
+    snapshot path nor the forced 401 path can start an OAuth GET and put the
+    long-lived Basic-auth credential back on the wire (Go refuses every
+    refresh after Close with ErrClientClosed).
+    """
+    client, session = _client([FakeResponse(body=OAUTH_OK)])
+    client.close()
+    with pytest.raises(TokenManagerClosedError):
+        client._tokens.get_token_with_gen()
+    with pytest.raises(TokenManagerClosedError):
+        client._tokens.refresh_after_invalid_token(1)
+    assert session.calls == []          # no OAuth request on the wire
 
 
 # ---- monotonic rate-limit gate ----------------------------------------------

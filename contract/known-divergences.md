@@ -9,32 +9,6 @@ nothing would be worse than no fixture at all.
 Each item below is therefore tracked here instead, and pinned by
 engine-specific tests OUTSIDE the shared corpus.
 
-## Inbound amount shape — CLOSED
-
-**The divergence, for the record.** Go's `STKCallbackResult.Amount()` used to
-accept only digit-only strings (`"100"`), while Python's `coerce_amount()` and
-TypeScript's `coerceAmount()` accepted 1–2 decimal digits (`"10.50"`, `0.01`)
-and applied a 2**53 numeric cap instead of the shared 10**12 cap. A callback
-carrying `"100.00"` therefore failed settlement in Go but passed in the other
-two engines. Python and TypeScript also trimmed surrounding whitespace from
-money strings while Go refused it.
-
-**Status: CLOSED.** All three engines now accept strictly positive whole KES as
-numeric inputs up to and including 10**12 — integers, integral floats and bare
-exponent tokens (`1e3`) — while digit strings remain capped at 12 integer
-digits, so a 13-digit numeric string is rejected everywhere. All three accept
-the `.0`/`.00` spellings and reject every non-zero fraction and surrounding
-whitespace. Exponent strings remain refused. Pinned by `go/money_hardening_test.go`,
-`python/tests/test_coercion.py`, `typescript/test/money-hardening.test.ts` and
-the shared fixture `stk-callback-amount-decimal-string.json`, which now asserts
-the typed accessor (`Amount()` / `amount()` / `amount()`), not just the wire
-shape.
-
-**Why it is still here.** The body now has one outcome in all three engines,
-so it could be an ordinary corpus case; the fixture pins the wire shape and
-the typed accessor while this entry keeps the history and the engine-specific
-fraction/cap pins.
-
 ## Validation strictness: shortcode/identifier shape enforcement is not uniform
 
 **The divergence.** The same wire field is shape-checked in a different
@@ -47,7 +21,8 @@ subset of engines:
 | STK Query `BusinessShortCode` | Go, Python, TypeScript | 5–10 digits; Go's model layer treats an EMPTY value as optional, Python's and TS's `validate()` require it (both clients inject the config shortcode first, so the difference is invisible on the client path and visible only to a direct `validate()` call) |
 | B2C `PartyA` | Python and Go | 5–10 ASCII digits (TS: non-empty only; Go enforced in the Unreleased review-fix line) |
 | C2B Register/Simulate `ShortCode` | Python only | 5–10 ASCII digits (Go/TS: injected, unchecked) |
-| TxStatus/Reversal identifier length caps | Python only | ≤ 64 printable chars, identifier types ≤ 12 |
+| TxStatus/Reversal identifier length caps | Python only | ≤ 64 printable chars, identifier types ≤ 12 (Go caps B2B/Tax `SenderIdentifierType`/`ReceiverIdentifierType` at ≤ 12 printable chars only; TxStatus/AccountBalance/Reversal have no length gate) |
+| Identifier-type VALUE allowlist | **Go only** | Go refuses a supplied non-empty identifier-type value outside the documented set — `{"4"}` for TxStatus `IdentifierType`, AccountBalance `IdentifierType`, B2B `SenderIdentifierType`/`ReceiverIdentifierType` and Tax `SenderIdentifierType`/`ReceiverIdentifierType`, `{"11"}` for Reversal `ReceiverIdentifierType` (wire key `RecieverIdentifierType`, Safaricom's misspelling; the language field is `ReceiverIdentifierType`) — locally, before any network I/O, with `mpesa: <Field> "<value>" not in {<set>}`. Python and TypeScript still forward the value to the gateway, which answers `500.001.1001` / `500.002.1001`. An EMPTY value must stay accepted in every engine: it means "use the client-side default", which each client injects before validating |
 | QR `Size` digit-length cap | Python, Go, TypeScript | Python/Go ≤ 12 ASCII digits; TS digits-only gate, no length cap |
 | B2C `Occassion` / TxStatus `Occasion` length cap | Python only | ≤ 100 chars (Go/TS: no length gate) |
 | URL port bounds | Go, Python, TypeScript | `0 < port ≤ 65535` (TS rejects `0` since the B2 review fix; `> 65535` via `new URL`) |
@@ -65,6 +40,25 @@ this is a per-engine *policy* difference, not a wire value.
 (the Python shape is the strictest and the natural candidate), then express
 it as an ordinary request-rejection fixture. Until then the divergences are
 pinned by each engine's own validation tests.
+
+**Note on the identifier-type allowlist (Go only, added in the 0.12.1 line).**
+Go's identifier-type allowlist is a *value* rule, not a length rule, and it is
+deliberately the strictest engine for now. It is fail-closed: the value set is
+exactly what `docs/apis/` documents (`4` organization shortcode; `11` for
+Reversal), the legacy `1`/`2` codes are flagged as unverified and therefore
+unsupported, and an empty value keeps meaning "use the client-side default"
+because the client injects the default *before* it validates. Pinned by
+`go/review_findings_test.go`
+(`TestIdentifierTypeAllowlistFailsClosed`) and
+`go/b2b_tax_bill_test.go`
+(`TestNewFamiliesIdentifierTypeAllowlistFailsClosed`), which assert that empty
+and the documented value are accepted while `"99"`, `"abc"`, a whitespace-padded
+`"4 "` and a documented value on the WRONG field are rejected with an error
+naming the field and the valid set. Python and TypeScript do not yet carry the
+same allowlist, so identical integration code still fails at a different layer
+depending on the language chosen — that is this entry's point, and closing it
+means adding the same allowlist to the other two engines, not removing it from
+Go.
 
 ## Request timeout configuration: clamp vs fail-fast
 
@@ -84,18 +78,28 @@ timeout explicitly before building the client.
 `status_code`/`error_code`/`error_message`/`request_id`* — holds for every
 non-2xx gateway response in all three engines. It does NOT hold for:
 
-- **Transport failures / timeouts** — Go wraps (`fmt.Errorf(... %w)`,
-  `go/client.go` `post`), Python lets `requests.exceptions.RequestException`
-  propagate untouched, TypeScript throws a typed `NotDispatchedError` carrying
-  the underlying failure in `{ cause }` (`typescript/src/auth.ts`). None is an
-  `MpesaError`/`*MpesaError`/`MpesaError` subclass, so `errors.As` /
-  `except MpesaError` / `instanceof MpesaError` cannot classify a
-  `context.DeadlineExceeded` or a `Timeout` as an SDK error.
+- **Transport failures / timeouts** — Go wraps via `notDispatched` /
+  `notDispatchedError`, called in `attempt`, joining `ErrNotDispatched` and
+  the cause in `Unwrap() []error{ErrNotDispatched, e.err}` (`go/errors.go`);
+  Python re-raises the same `requests.exceptions.RequestException`, tagged
+  `_mpesa_not_dispatched` (not "untouched"); TypeScript throws a typed
+  `NotDispatchedError` carrying the underlying failure in `{ cause }`
+  (`typescript/src/auth.ts`). None is an `MpesaError`/`*MpesaError`/
+  `MpesaError` subclass, so `errors.As` / `except MpesaError` /
+  `instanceof MpesaError` cannot classify a `context.DeadlineExceeded` or a
+  `Timeout` as an SDK error.
 - **OAuth decode failure** — Go: bare `fmt.Errorf`; Python: `ValueError`;
-  TypeScript: typed `MpesaDecodeError` (TS is the only typed one).
-- **Refresh-rate-limited** — Go: bare `fmt.Errorf`; Python: typed
-  `RefreshRateLimitedError` but without the four envelope fields;
-  TypeScript: `MpesaError(429)` with the envelope fields null.
+  TypeScript: typed `MpesaDecodeError` extending `MpesaError`
+  (`typescript/src/errors.ts`; TS is the only typed one).
+- **Refresh-rate-limited** — Go: `ErrRefreshRateLimited`, joined into the
+  error with `%w` so `errors.Is` classifies it, with the historical
+  `mpesa: refresh rate limited after N consecutive failures …` historical
+  message prefix kept byte-for-byte (only a `: mpesa: refresh rate limited`
+  suffix is appended; not the full rendering byte-for-byte; match with
+  `errors.Is`, not string comparison); Python: typed `RefreshRateLimitedError`
+  but without the four
+  envelope fields; TypeScript: `MpesaError(429)` with the envelope fields
+  null.
 - **Oversize response** — Go: `*OversizeError` (typed but not `MpesaError`,
   and carries only `Path`); Python/TS: `MpesaError(413)` with the full shape.
 
@@ -155,8 +159,8 @@ with this list.
   member counts as absent and the OTHER members survive.
 
 On the ARRAY/OBJECT member this entry is about, Python and TypeScript
-agree. A BOOLEAN member is no longer a divergence between them — see
-"Error envelope with a boolean member — CLOSED" below.
+agree. A BOOLEAN member is no longer a divergence between them — no
+current divergence; the historical CLOSED entry has been removed.
 
 **Why it is not a fixture.** The body has two different outcomes — Go loses
 the whole envelope, Python and TypeScript keep the survivors — and the
@@ -181,46 +185,6 @@ other members survive. The TypeScript side of the same body IS pinned too —
 (`still counts an ARRAY or OBJECT member as absent while the others survive`)
 asserts exactly that. (An earlier revision of this entry claimed that file
 did not cover the body; it does.)
-
-## Error envelope with a boolean member — CLOSED
-
-**Status: CLOSED.** All three engines now render a boolean envelope member
-as its JSON text, so this body has ONE outcome across the SDKs. The entry
-stays here because the executable pin is still an engine-specific test
-rather than a corpus fixture (see the last paragraph).
-
-An error body whose `errorCode` (or `requestId`, or `errorMessage`) is a
-JSON BOOLEAN:
-
-- **Go** — `go/coercion.go`: `FlexString.UnmarshalJSON` falls through the
-  string and number branches to the raw text, so `true` is rendered as the
-  wire text `"true"` and the envelope survives.
-- **Python** — `python/mpesa/exceptions.py`: `_envelope_value` renders a
-  boolean as its JSON text (`"true"` / `"false"`), which is the same
-  rendering Go produces.
-- **TypeScript** — `typescript/src/errors.ts`: `coerceEnvelopeField` renders
-  a boolean as its JSON text (`"true"` / `"false"`), the same rendering Go
-  and Python produce.
-
-**History.** The divergence was INTRODUCED by the D1 fix. Before it,
-Python dropped a boolean member too, so Python and TypeScript agreed;
-Python then moved to Go's rendering and the two engines disagreed. The
-TypeScript D7 fix closed it by giving `coerceEnvelopeField` the boolean
-branch — a boolean is a value the gateway SENT, not an absent member, and
-dropping it could lose the `requestId` the 401 retry probe keys on.
-
-**The pins.** Go's side is pinned by `go/coercion_test.go`
-(`TestFlexStringBranches` covers `true`; `false` is covered by the `kept`
-list in `TestFlexStringRejectsArraysAndObjects`), Python's by
-`python/tests/test_exceptions.py`
-(`test_boolean_envelope_member_becomes_its_json_text`), and TypeScript's by
-`typescript/test/errors.test.ts`
-(`renders a BOOLEAN envelope member as its JSON text (go/py parity)`).
-
-**Why it is still not a fixture.** Now that the three engines agree, the
-body COULD be expressed as an ordinary corpus fixture — that fixture is
-not added in this phase (the shared corpus is frozen here), so the
-executable pin remains the engine-specific test above.
 
 ## Error envelope with a non-finite number member
 
@@ -277,7 +241,7 @@ the OAuth leg:
   drifted with consecutive fixes.)
 - **Python** — there is NO client-level sink at all. The only parameter is
   `MpesaError.from_response(..., error_logger=...)`
-  (`python/mpesa/exceptions.py:171`), and `python/mpesa/client.py` never
+  (`python/mpesa/exceptions.py:263-265`), and `python/mpesa/client.py` never
   wires one — so no Python client reaches a sink, on either leg.
 - **TypeScript** — `MpesaClientOptions.errorLogger`
   (`typescript/src/client.ts`) is wired into the business leg only
@@ -300,48 +264,49 @@ The Go side is pinned by `go/errors_test.go`
 — with the bounded-payload cases beside it) and the TypeScript side by
 `typescript/test/errors.test.ts` (`hands a SANITIZED, capped, PII-scrubbed
 body to the opt-in sink`); the bounded rendering itself is the current
-contract recorded in "Error-log sink: Go forwards the FULL raw non-envelope
-body — CLOSED" below. Python has no client-level sink to pin, so it has no
+contract (`go/errors.go` `errorLogSnippet`, `typescript` `sanitizeLoggerBody`
+and Python `_diagnostic_body`: strip control runes → `scrubPII` → cap at
+`maxSnippetBytes` / 200-byte cap; a sanitized `contentType`; no current
+divergence on *what bytes* the sink receives, and the historical CLOSED entry
+has been removed). Python has no client-level sink to pin, so it has no
 engine-specific test for this.
-
-## Daily reservation on the 401-refresh transport failure
-
-**Status: CLOSED — all three engines now refund.** The divergence it recorded
-is gone: Go (`notDispatchedError` wrapping on the OAuth leg) and Python
-(`RequestException` from `refresh_after_invalid_token`) refunded on a
-401-refresh-leg transport failure, and TypeScript now matches — the `_post`
-catch on the 401 retry fires `onTransportError` when the forced refresh fails
-at transport (`typescript/src/client.ts`; pinned by
-`typescript/test/limits.test.ts:860`, "REFUNDS the accrual when the
-401-refresh leg transport-fails"). Both rule choices fail toward a
-*conservative* local quota (one keeps more spend room, the other less); no
-money-path corruption either way.
-
-**The divergence, for the record.** All three engines refund the daily
-reservation when the **cold-start** OAuth leg fails with a transport error
-(no business request was sent). On the 401-retry path, the first business
-attempt already received a gateway answer (the 401), so the engines differed
-when the **forced refresh** then failed at the transport layer: TypeScript
-kept the reservation — the documented rule was "refund only when no gateway
-answer was received in this call" — while Go and Python refunded, classifying
-the failure by its type, not by whether the call already saw a gateway answer.
-
-**Why it is not a fixture.** A shared wire fixture cannot express a transport
-failure inside the OAuth leg of a retry.
-
-**What would close it.** Align the rule (Go/Python error-type classification) —
-done via the M1 review finding (`typescript/src/client.ts` `_post`).
 
 ## Rate-limit attempt clock and free-text length units
 
-- **Attempt clock (aligned):** all three now measure the 3-failures/5 s gate
-  from the **last refresh failure instant on a monotonic clock** — Go
-  `lastRefreshFailureMono` (`go/client.go`), Python `_last_attempt_mono`
-  (`python/mpesa/auth.py`), TypeScript `_lastAttemptMs`
-  (`typescript/src/auth.ts`). A backward wall-clock step can no longer spuriously
-  trip or re-arm the gate; wall time remains only for token expiry. A refused
-  (gated) attempt advances neither failure count nor the window stamp; a forced
-  (401-triggered) refresh bypasses the gate but still advances both.
+- **Attempt clock (aligned):** all three measure the 3-failures/5 s gate
+  on a **monotonic clock**; the rendered message says `last attempt … ago`,
+  NOT `last refresh failure`. The window is measured from each engine's
+  last-attempt stamp (Go `lastRefreshFailureMono` is failure-only; Python
+  `_last_attempt_mono` and TypeScript `_lastAttemptMs` stamp at
+  attempt-start, including forced, re-stamped at the failure instant for
+  slow failing attempts; see per-engine details), never wall time, and
+  wall/injected time is used only for token
+  freshness/expiry; raw monotonic time is never replaced by `cfg.Now` /
+  `Config.Now` / `now`. Gate `failures >= 3` (3) inside a 5 s window
+  (`refreshRateLimit = 5 s`; Python `_REFRESH_FAILURE_THRESHOLD=3`,
+  `_REFRESH_RATE_LIMIT_SECONDS=5.0`; TypeScript
+  `REFRESH_FAILURE_THRESHOLD=3`, `REFRESH_RATE_LIMIT_MS=5000`). A refused
+  (gated) attempt advances neither failure count nor window stamp; a forced
+  (401-triggered) refresh bypasses the gate but still advances the window
+  stamp, and a forced FAILURE still counts (forced failures count); a
+  successful refresh resets the failure count to 0.
+  - **Go** — `lastRefreshFailureMono` (`go/client.go`, raw `time.Now()`;
+    NOT `cfg.Now`; NOT attempt-start): advanced ONLY by
+    `recordRefreshFailure` on a failed refresh, not by a refused attempt;
+    `refreshFailures` reset to 0 on success.
+  - **Python** — `_last_attempt_mono` (`python/mpesa/auth.py`,
+    `_monotonic`, `time.monotonic`; `_last_attempt` wall-clock mirror kept
+    ONLY for expiry/introspection): stamped on EVERY non-refused attempt
+    before the OAuth GET (including forced), re-stamped at the failure
+    instant; a refused call does not advance it; not reset on success, but
+    the gate requires `_failures >= 3`, `_failures` reset to 0 on success.
+  - **TypeScript** — `_lastAttemptMs` (`typescript/src/auth.ts`,
+    `_monotonicNow`, `performance.now()` fallback `Date.now()`; `_now`
+    wall clock only for token freshness/expiry): `_lastAttemptMs`
+    initialized `0` = no stamp (gate `_lastAttemptMs !== 0`); stamped on
+    EVERY attempt (including forced), re-stamped at the failure instant;
+    refused no advance; `_failures` reset to 0 on success but gate requires
+    `_failures >= 3`.
 - **Free-text cap units:** Go measures with `len(v)` (bytes), Python with
   `len(text)` (characters), TypeScript with `[...value].length` (code points).
   A 64-character multibyte `PayerName` is accepted by Python/TS and rejected
@@ -352,10 +317,13 @@ done via the M1 review finding (`typescript/src/client.ts` `_post`).
   parser-work bound is identical; phone-error messages report length only
   with the engine's own unit wording (`bytes` Go, `characters` Py/TS).
 - **Masked consumer-key rendering shape:** Go renders empty → `""`, ≤8 runes →
-  `"****"`, 9+ → `first4…last4` (U+2026); Python keeps a same-length `"*"` run
-  for 1–7 characters (documented as a deliberate Python-only shape); TypeScript
-  uses ASCII `first4...last4`. Log-only cosmetic difference — the raw key is
-  never emitted by any engine's redaction helpers.
+  `"****"`, 9+ → `first4…last4` (U+2026); Python renders empty → `""`, 1–7
+  characters → a same-length `"*"` run (documented as a deliberate
+  Python-only shape), 8 → `"****"`, 9+ → `first4…last4` (U+2026; `len`
+  counts characters); TypeScript `maskCredential` renders empty → `"****"`,
+  ≤8 → `"****"`, 9+ → ASCII `first4...last4` (`value.length`, UTF-16 code
+  units; `typescript/src/config.ts`). Log-only cosmetic difference — the raw
+  key is never emitted by any engine's redaction helpers.
 
 Neither divergence changes a wire value or a gateway-visible outcome.
 
@@ -393,94 +361,6 @@ fetch; plus the `sharedTokenCacheKey` digest tests), Go's
 `go/client_test.go` token/single-flight tests and Python's
 `python/tests/test_auth.py` token-generation tests. Keep those pins in step
 with this entry — do not "fix" either scope.
-
-## OAuth `expires_in` malformed-string handling — CLOSED (XLAN-03)
-
-**Status: CLOSED.** All three engines now parse the wire TTL with a **strict
-full-string integer rule**; a malformed TTL can no longer be partially parsed
-into a working token with a false expiry (previously TypeScript used
-`parseInt`, where `"3599garbage"` silently became `3599`):
-
-- **Go** — `go/coercion.go` `FlexInt64.UnmarshalJSON`: `strconv.ParseInt` on
-  the whole trimmed string (integral floats like `3599.0` also accepted);
-  `null`/`""` → `0`; other malformed strings are a hard error, so the OAuth
-  decode fails closed rather than trusting a bogus TTL.
-- **Python** — `python/mpesa/coercion.py` `coerce_int`:
-  `_INT_RE.fullmatch` (`[+-]?[0-9]{1,19}`); malformed → `None` →
-  `auth.py` `_cadence(None)` falls back to 3000 s.
-- **TypeScript** — `typescript/src/auth.ts` `normalizeExpiresIn`: full-string
-  `/^[+-]?[0-9]+$/` gate plus a safe-integer check; malformed → `0` →
-  `refreshCadence(0)` falls back to the legacy 50-minute cadence.
-
-An unusable TTL therefore resolves to the documented fallback cadence (Go/TS
-50 min, Python 3000 s), with Go additionally failing closed on strings its
-integer parser rejects outright. The `0`/`None` sentinel covers a MISSING
-field too. This is a client-internal parse rule, so it has no corpus fixture;
-the pins are each engine's own coercion/auth tests.
-
-## Error-log sink: Go forwards the FULL raw non-envelope body — CLOSED
-
-**Status: CLOSED — the 0.12.0 release reversed it.** The divergence recorded
-below was intentional when written; it is no longer what the code does, and the
-"do NOT fix it" directive that accompanied it is withdrawn.
-
-**The divergence, for the record.** For a non-2xx response whose body is NOT
-a Daraja error envelope (a WAF page, HTML, a truncated body, a bare scalar),
-Go's `go/errors.go` `parseError` used to call
-`logger.LogError(status, contentType, body)` with the **entire raw body**,
-untruncated. The caller still received the generic message plus sanitized,
-byte-capped envelope fields (`maxWireFieldBytes = 512` via
-`sanitizeWireString`); the raw bytes went ONLY to the opt-in `ErrorLogger`.
-
-**Current contract.** 0.12.0 replaced the raw handoff with a bounded
-diagnostic rendering. `parseError` now passes `errorLogSnippet(body)` — and a
-sanitized `contentType` — to the logger, and `errorLogSnippet` runs
-**strip control runes (Cc/Cf/Zl/Zp) → `scrubPII` → cap at
-`maxSnippetBytes` (200)** in that order, so a WAF page can neither forge log
-lines nor write an echoed MSISDN or receipt token into the sink, and neither a
-hostile nor a merely huge body can flood it. `maxSnippetBytes` is live — it IS
-the cap — and the caller-visible error is unchanged: still the generic message
-plus the sanitized, byte-capped envelope fields.
-
-The byte-for-byte pin no longer holds in general. `go/errors_test.go`
-`TestParseErrorLoggerReceivesDiagnostics` now covers only the one case where
-the sink payload and the source body still coincide: a **short, clean** body
-(no control runes, no PII, under the cap), and the comment above that test
-says so. The bounded behaviour is pinned by the siblings beside it —
-`TestParseErrorLoggerBodySanitized`, `TestParseErrorLoggerBodyByteCapped`,
-`TestParseErrorLoggerBodyPIIScrubbed`,
-`TestParseErrorLoggerBodyPIIScrubbedControlSplit`,
-`TestParseErrorLoggerContentTypeSanitized` and
-`TestParseErrorNilLoggerSilentOnHostileBody` — so reviving the raw handoff,
-dropping the scrub, or removing the cap breaks tests, not just this entry.
-
-This entry complements "Error-log sink: the OAuth leg reaches it in
-Go only" above — there the divergence is *which leg* reaches the sink; here it
-was *what bytes* the sink receives on the Go leg, and every engine that
-forwards a body now forwards the same bounded rendering: Go's
-`errorLogSnippet` and TypeScript's `sanitizeLoggerBody` run the identical
-strip → scrub → 200-byte cap sequence, and Python's parameter-level
-`_diagnostic_body` does the same before its own cap.
-
-## Short-TTL OAuth cadence — CLOSED (half-TTL, 1s floor)
-
-**Status: CLOSED.** All three engines now lower the refresh window when the
-advertised TTL is too short to support the 60-second safety margin:
-
-- **Go** — `go/client.go` `refreshCadence`; **Python** —
-  `python/mpesa/auth.py` `_cadence`; **TypeScript** —
-  `typescript/src/auth.ts` `refreshCadence`.
-- **Normal TTL (> 60 s):** TTL − 60 s safety, clamped to `[60 s, 50 min]`
-  (Python's equivalent ceiling is 3000 s).
-- **Short TTL (≤ 60 s):** the 60 s floor is **dropped in favour of half the
-  real TTL with a 1 s floor**. Clamping a short TTL to 60 s would **serve the
-  bearer past its real expiry** — the old 60 s floor did exactly that.
-- **Unknown / zero TTL:** legacy fallback cadence (Go/TS 50 min, Python 3000 s).
-
-This supersedes the "60 s refresh-cadence floor" baseline recorded in the
-historical review reports and in `CHANGES.md:246`. Each engine's own auth
-tests pin its formula; there is no shared fixture because the value depends
-on the negotiated OAuth TTL, not on a gateway response body.
 
 ## Security event sink coverage
 
@@ -559,9 +439,13 @@ remain are presentational, not policy gaps:
 - **Reason labels.** Go emits distinct labels (`nat64-well-known`,
   `nat64-local-use`, `cgnat`, `site-local`, `reserved`); Python/TS use a coarser
   label or boolean. The blocked sets are identical.
-- **Pre-existing, unchanged.** Python still accepts a signed numeric host
-  (e.g. `-1`) as a DNS name where Go/TS fail closed. DNS rebinding at connect
-  time is an application/egress-proxy control in all three engines.
+- **No current divergence on numeric-host rejection.** Python `_url`
+  (`python/mpesa/requests_sync.py`) rejects a signed numeric host (e.g. `-1`)
+  and any invalid host, failing closed exactly like Go and TypeScript
+  (`_normalize_numeric_host` / `_BadNumericHost`, `_non_routable_reason`, the
+  DNS-name fail-closed branch); no signed-numeric-host-as-DNS-name gap
+  remains. DNS rebinding at connect time is an application/egress-proxy
+  control in all three engines.
 
 ## ResultCode " 0 " (padded-quoted) classification — no fixture
 
