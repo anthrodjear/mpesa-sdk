@@ -18,7 +18,9 @@ Companion docs in this module:
 The current released version is the `Version` constant in `version.go`
 (`0.12.1`). This file adds no version literal of its own; the coordinated bump
 is enforced across the scoped list in `.bumpversion.toml` (currently twelve
-authoritative literals), with CI checking a core subset.
+authoritative version literals plus the two mirrored changelog heading moves),
+with CI checking a five-literal-plus-lockfile core subset (see
+`.github/workflows/ci.yml`).
 
 # Unreleased
 

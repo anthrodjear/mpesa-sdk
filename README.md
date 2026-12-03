@@ -638,14 +638,14 @@ Listed so log inspection doesn't panic you; the SDKs emit/accept these verbatim:
 .
 ├── go/                     # Go engine (module github.com/anthrodjear/mpesa-sdk/go) — version.go, examples/stk_push/, testdata/
 ├── python/                 # PyPI mpesa-daraja-core — mpesa/ package, examples/, tests/
-├── typescript/             # npm @mpesa-sdk/core (source version 0.12.0; publishing is owner-gated) — src/, examples/, test/
+├── typescript/             # npm @mpesa-sdk/core (source version 0.12.1; publishing is owner-gated) — src/, examples/, test/
 ├── docs/apis/              # per-endpoint reference — source of truth for wire contracts
 ├── docs/security-audit-0.8.0.md # fresh 0.8.0 Capslock run (fixes shipped 0.9.0)
 ├── docs/security-audit-0.12.0.md # fresh 0.12.0 Capslock run (fixes shipped 0.12.0)
 ├── contract/               # shared cross-engine fixtures + known divergences — the executable form of the "one contract" claim
 ├── assets/certs/           # SandboxCertificate.cer · ProductionCertificate.cer
 ├── .github/                  # CI, promotion and dependency automation — see CONTRIBUTING.md
-├── CHANGES.md              # per-release changelog (0.12.0 is the current source version)
+├── CHANGES.md              # per-release changelog (0.12.1 is the current source version)
 ├── SECURITY.md             # vulnerability reporting · supported versions · release automation · hardening notes
 └── LICENSE
 ```

@@ -1,7 +1,7 @@
 # mpesa — M-Pesa Daraja SDK (Go engine)
 
 [![Go](https://img.shields.io/badge/Go-1.26.11+-00ADD8?logo=go)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
-[![version](https://img.shields.io/badge/version-0.12.0-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
+[![version](https://img.shields.io/badge/version-0.12.1-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 A dependency-free Go client for the Safaricom **M-Pesa Daraja API** — standard
 library only, no third-party imports. Covers all twelve business endpoint
@@ -348,7 +348,7 @@ Start with what ships inside the module:
   supported endpoints, the auth/clock model, the callback hierarchy and its
   five controls, the critical wire-field casing (including Safaricom's
   misspellings), and result-code classification.
-- [CHANGES.md](CHANGES.md) — the Go engine's release history through `0.12.0`,
+- [CHANGES.md](CHANGES.md) — the Go engine's release history through `0.12.1`,
   with cross-engine notes summarized rather than duplicated.
 
 The full per-endpoint wire contracts — field-by-field schemas and the complete
