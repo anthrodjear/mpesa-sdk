@@ -2089,6 +2089,68 @@ func TestPinnedClientInheritsTheTunedIdleBudget(t *testing.T) {
 	}
 }
 
+// T-5: the transport pool tuning must be pinned to its EXACT values (see the
+// idleConns* constants in client.go), not merely to a "materially more than
+// the default" inequality. A class-based assertion ("MaxIdleConnsPerHost > 2")
+// still passes if someone lowers the budget to 3, halves the total or drops
+// the idle timeout to a millisecond -- every one of those silently re-dials
+// TLS (two extra round-trips plus certificate verification per burst) and can
+// exhaust ephemeral ports, and the suite would keep reporting green. The
+// numbers below are the reviewed values: only the PER-HOST cap is raised
+// (http.DefaultTransport's 2 -> 32), while the total (100) and the idle
+// timeout (90s) match what http.DefaultTransport already uses and are pinned
+// explicitly so the SDK's budget cannot drift if a program mutates the
+// package-level DefaultTransport before the SDK clones it.
+//
+// MaxConnsPerHost is deliberately NOT set (left at the zero value, meaning "no
+// cap"): the tuning scopes the IDLE pool, not live concurrency, and capping
+// in-flight requests would surface as spurious timeouts under burst load.
+func TestSDKOwnedTransportPoolTuning(t *testing.T) {
+	// No injected *http.Client: the SDK must build (and own) its tuned
+	// transport rather than inheriting whatever the caller passed in.
+	c, err := NewClient(Config{
+		ConsumerKey:    "test-key",
+		ConsumerSecret: "test-secret",
+		Shortcode:      testShortcode,
+		Passkey:        testPasskey,
+		Environment:    Sandbox,
+		Now:            func() time.Time { return fixedClock },
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport is %T, want *http.Transport", c.http.Transport)
+	}
+	// Exact pool budget (client.go: idleConnsTotal / idleConnsPerHost /
+	// idleConnTimeout).
+	if tr.MaxIdleConns != 100 {
+		t.Errorf("MaxIdleConns = %d, want exactly 100", tr.MaxIdleConns)
+	}
+	if tr.MaxIdleConnsPerHost != 32 {
+		t.Errorf("MaxIdleConnsPerHost = %d, want exactly 32", tr.MaxIdleConnsPerHost)
+	}
+	if tr.IdleConnTimeout != 90*time.Second {
+		t.Errorf("IdleConnTimeout = %v, want 90s", tr.IdleConnTimeout)
+	}
+	// Deliberately unset: only the PER-HOST idle cap is tuned, never live
+	// concurrency.
+	if tr.MaxConnsPerHost != 0 {
+		t.Errorf("MaxConnsPerHost = %d, want 0 (deliberately unset: only the per-host IDLE cap is tuned)", tr.MaxConnsPerHost)
+	}
+	// The transport is a clone of http.DefaultTransport, so the system proxy,
+	// dialer and root-CA configuration must survive the clone.
+	if tr.Proxy == nil {
+		t.Error("Proxy = nil, want the cloned http.ProxyFromEnvironment so proxy environments keep working")
+	}
+	// Fail-closed invariant repeated at the field level: whatever the process
+	// default carries, the SDK-owned transport must verify peers.
+	if tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
+		t.Error("InsecureSkipVerify = true on the SDK-owned transport")
+	}
+}
+
 // H-6: readCapped must grow incrementally (no ~1 MiB preallocation per tiny
 // response) while keeping the EXACT oversize semantics callers rely on: it
 // returns at most limit bytes, so `len(body) > maxResponseLen` still flags an
