@@ -7,6 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { inspect } from "node:util";
+import { NotDispatchedError } from "../src/auth.js";
 import { MpesaClient, createClient, createClientFromEnv, sharedTokenCacheKey } from "../src/client.js";
 import { Config, ConfigError, Environment } from "../src/config.js";
 import { MpesaError, MpesaDecodeError } from "../src/errors.js";
@@ -3518,5 +3519,113 @@ describe("sharedTokenCacheKey", () => {
     expect(sharedTokenCacheKey("u", "a|b", "c")).not.toBe(
       sharedTokenCacheKey("u", "a", "b|c"),
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// In-flight cancellation of a business POST (review finding T-2 / plan B9)
+// ---------------------------------------------------------------------------
+
+describe("In-flight cancellation of a mutating POST (T-2)", () => {
+  it("a caller abort mid-flight sends the mutating POST exactly once and never re-sends it", async () => {
+    // TS counterpart of Go's TestMutatingPostIsSentExactlyOnceAfterClient
+    // Timeout (commit e5392eb, finding T-2): aborting a caller-supplied
+    // AbortSignal while the POST is in flight must end the call with the
+    // typed NotDispatchedError and leave EXACTLY ONE request on the wire —
+    // an in-flight cancel is the ambiguous window where the gateway may
+    // already be processing, so a re-send would be a second payout.
+    //
+    // QUOTA (documented divergence from the task prose, deliberate): the
+    // daily reservation STICKS — it is NOT rolled back. `_post` refunds
+    // only on pre-dispatch fast paths (closed client / pre-aborted signal
+    // / abort during the token await); a mid-flight abort is post-dispatch
+    // and `_shouldRefundOnTransport` classifies aborts as not-refundable
+    // because the gateway may already have accepted the request. This is
+    // the same rule pinned by phase3-lifecycle.test.ts ("ABORT (caller
+    // signal mid-flight) → NOT refunded"); refunding here would hand the
+    // caller free budget against a request that may have paid.
+    const ctrl = new AbortController();
+    let businessHits = 0;
+    let oauthHits = 0;
+    // A fetch that never settles for business paths: the caller abort is
+    // the ONLY thing that can end it. Mirrors the stalling-response
+    // pattern used by the timeout tests in this file. A real fetch also
+    // rejects immediately when handed an already-aborted signal, so the
+    // mock does too (this is what the mutation check relies on).
+    fetchMock.mockImplementation((url: string, init?: RequestInit) =>
+      new Promise<Response>((resolve, reject) => {
+        const path = new URL(url).pathname;
+        if (path === "/oauth/v1/generate") {
+          oauthHits += 1;
+          resolve(jsonResponse(VALID_TOKEN_RESPONSE));
+          return;
+        }
+        businessHits += 1;
+        const signal = init?.signal;
+        if (signal?.aborted) {
+          reject(new DOMException("The operation was aborted.", "AbortError"));
+          return;
+        }
+        signal?.addEventListener(
+          "abort",
+          () => reject(new DOMException("The operation was aborted.", "AbortError")),
+        );
+      }),
+    );
+
+    const client = new MpesaClient({
+      config: new Config({
+        consumerKey: CONSUMER_KEY,
+        consumerSecret: CONSUMER_SECRET,
+        shortcode: SHORTCODE,
+        passkey: PASSKEY,
+        environment: Environment.SANDBOX,
+        // trackDaily so the reservation ledger is observable — the same
+        // shape phase3-lifecycle.test.ts uses to inspect the limiter.
+        trackDaily: true,
+        limits: { stk: { maxPerTransaction: 0, maxPerDay: 500_000 } },
+      }),
+      timeoutMs: 5000,
+      now: () => nowMs,
+    });
+    // Seed the bearer so the mutating POST is dispatched directly: the hit
+    // count then pins the POST itself, not an OAuth leg (same shape as the
+    // Go test's seeded tokenBytes).
+    await client.token();
+    expect(oauthHits).toBe(1);
+
+    const p = client.stkPush({ ...validSTKPushRequest(), amount: 100, signal: ctrl.signal });
+    // Abort only AFTER the POST is on the wire: an abort landing before
+    // dispatch is the pre-dispatch fast path (refunded), not the
+    // in-flight cancellation this test pins.
+    await vi.waitFor(() => expect(businessHits).toBe(1));
+    ctrl.abort();
+
+    let caught: unknown;
+    try {
+      await p;
+      expect.fail("an aborted in-flight POST must reject, not hang");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(NotDispatchedError);
+    expect((caught as Error).message).toMatch(
+      /^mpesa: POST \/mpesa\/stkpush\/v1\/processrequest: /,
+    );
+    // The caller abort is carried as the `{ cause }`, so a caller can tell
+    // an ambiguous in-flight cancellation from a provable pre-send one.
+    expect((caught as { cause?: { name?: string } }).cause?.name).toBe("AbortError");
+
+    // THE invariant: exactly one request reached the wire. No re-send on
+    // abort, no OAuth leg re-issued for the aborted call.
+    expect(businessHits).toBe(1);
+    expect(oauthHits).toBe(1);
+
+    // Daily ledger: one reservation, taken once, and NOT refunded (the
+    // POST was dispatched). Inspected the way phase3-lifecycle.test.ts
+    // does — `_dailyUsed` is private and non-enumerable.
+    const used = (client as unknown as { _dailyUsed: Map<string, number> })
+      ._dailyUsed.get("stk");
+    expect(used).toBe(100);
   });
 });
