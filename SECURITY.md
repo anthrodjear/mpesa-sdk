@@ -2,15 +2,15 @@
 
 ## Supported Versions
 
-The source tree tracks `0.12.0` in all three engines. npm `@mpesa-sdk/core`, PyPI's `mpesa-daraja-core` and the Go module all serve `0.12.0`. The owner pushes **one** tag, `vX.Y.Z`, from the promoted `main` commit. CI publishes PyPI/npm, and `publish-pypi.yml`'s `go-tag` job then creates `go/vX.Y.Z` from that same commit (after checking `go/version.go`), so the Go module proxy picks up the release without a second manual tag. Security fixes are applied to the **current source line (`0.12.0`) only** — older released lines do not receive backports.
+The source tree tracks `0.12.1` in all three engines. The latest published registry release is `0.12.0` — npm `@mpesa-sdk/core`, PyPI's `mpesa-daraja-core` and the Go module all serve `0.12.0`, and no `0.12.1` release cut exists yet. Security fixes are applied to the **current source line (`0.12.1`) only** — older released lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|
-| Go         | `go/`        | 0.12.0  | :white_check_mark: latest only     |
-| Python     | `python/`    | 0.12.0  | :white_check_mark: latest only     |
-| TypeScript | `typescript/`| 0.12.0  | :white_check_mark: latest only     |
+| Go         | `go/`        | 0.12.1  | :white_check_mark: latest only     |
+| Python     | `python/`    | 0.12.1  | :white_check_mark: latest only     |
+| TypeScript | `typescript/`| 0.12.1  | :white_check_mark: latest only     |
 
-The table lists the **supported source line** for all three engines: security fixes land on `0.12.0` only. npm, PyPI and the Go module all serve `0.12.0`. Report vulnerabilities against either the published version you run or the current source line.
+The table lists the **supported source line** for all three engines: security fixes land on `0.12.1` only. npm, PyPI and the Go module all serve `0.12.0`, the latest published release; no `0.12.1` release cut exists yet. Report vulnerabilities against either the published version you run or the current source line.
 
 ## Reporting a Vulnerability
 
@@ -151,7 +151,7 @@ from this document should treat the table below as the authoritative scope — a
 | Token memory clearing / explicit `close()` | ✅ `Close()` clears the cached bearer | ✅ `close()` clears the cached bearer and closes the session | ⚠️ `close()` aborts in-flight calls and clears the cached bearer **only for a privately-owned `TokenManager`**; the shared process-wide manager is deliberately left intact for sibling clients |
 | Trusted base-URL allowlist | ✅ `go/config.go` | ✅ `python/mpesa/auth.py` | ✅ `typescript/src/config.ts` **and** `typescript/src/auth.ts` (TypeScript enforces it in both, so a hand-built `TokenManager` cannot bypass it) |
 | OAuth refresh rate limiting (3 failures / 5 s) | ✅ | ✅ | ✅ |
-| SSRF-hardened callback URL validation | ✅ | ✅ | ✅ |
+| SSRF-hardened callback URL validation | ✅ plus Unicode Cf gate and DNS-name fail-closed | ✅ with Unicode Cf strip and IDNA DNS validation | ⚠️ same URL/IP-literal blocklist, but no DNS-name fail-closed branch (malformed names pass); WHATWG URL normalization removes Cf from hosts |
 | Client-side transaction limits (per-transaction ceiling; per-day ceiling opt-in) | ✅ `go/limits.go`, enforced through `ValidateWithLimits` | ✅ `python/mpesa/limits.py`, enforced through each model's `validate()` | ✅ `typescript/src/limits.ts`, enforced through `MpesaClient._enforceLimits` |
 | 1 MiB body cap enforced before parsing — STK callback | ✅ `ParseSTKCallback` | ✅ `StkCallbackResult.from_json` | ✅ `parseSTKCallback` |
 | 1 MiB body cap enforced before parsing — async `Result` envelope | ✅ `ParseAsyncResultBody` (package-level and `Client`-scoped) | ✅ `AsyncResult.from_json` | ✅ `parseAsyncResultJson` / `parseAsyncResultBody` |
@@ -174,9 +174,13 @@ unique-local, unspecified, IPv6 and `::ffff:`-embedded IPv4 tails, bare `localho
 `2130706433`, `127.1`, including one appended with a trailing DNS root label) is identical
 across engines, and all three enforce it — verified identical by a ~22,500-case programmatic
 comparison in the 0.6.0 re-review (0.4.0's TypeScript divergences, including the trailing-dot
-bypass and the over-broad refusal of public IPv4-mapped hosts, are closed). But it guards the
-host **literal** only — a DNS name resolving to a private address passes in all three. It is not a
-DNS-rebinding filter, and should not be audited as one.
+bypass and the over-broad refusal of public IPv4-mapped hosts, are closed). Go and Python also
+reject Unicode Cf-decorated URLs and malformed DNS names; TypeScript's WHATWG URL removes Cf from
+the host, but its URL gate still lacks a DNS-name fail-closed branch, so "-bad.example",
+"bad..example.com" and "exa_mple.example.com" pass there. Raw non-ASCII IDN is accepted by Python
+and TypeScript (TypeScript punycodes it), while Go currently rejects raw non-ASCII labels as
+fail-closed. But it guards the host **literal** only — a DNS name resolving to a private address
+passes in all three. It is not a DNS-rebinding filter, and should not be audited as one.
 
 **On the transaction limits:** these are a LOCAL guard, not a control — the gateway stays the final
 authority, and an amount above your tier still fails there. All three engines check the

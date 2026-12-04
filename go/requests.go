@@ -617,6 +617,15 @@ func requireURLPolicy(field, v string, production bool) error {
 	if len(v) > maxURLLen {
 		return fmt.Errorf("mpesa: %s exceeds %d bytes (got %d)", field, maxURLLen, len(v))
 	}
+	// Unicode Cf gate: a zero-width/BOM/soft-hyphen rune is invisible to
+	// TrimSpace and to unicode.IsSpace alike, so a trailing one survived the
+	// shape gates below and made a blocked literal parse as a DNS name.
+	// Runs before the parser (Python parity: the same check precedes the
+	// shape gate in requests_sync.py). The error is value-free — a callback
+	// URL can carry a signed token.
+	if stripUnicodeCf(v) != v {
+		return fmt.Errorf("mpesa: %s must not contain Unicode format characters", field)
+	}
 	// Whitespace gate: TrimSpace-detecting leading/trailing whitespace before
 	// the parser, plus an any-position check so an internal space cannot ride
 	// through in a URL path (TS/Python already reject it). Errors report only
@@ -703,7 +712,57 @@ func requireURLPolicy(field, v string, production bool) error {
 			return fmt.Errorf("mpesa: %s must not point to an internal or private IP address (%s)", field, reason)
 		}
 	}
+	// DNS-name branch fails closed: a host that is neither an IP literal
+	// (judged above) nor a valid DNS name must never reach the resolver —
+	// that fall-through is how a decorated or malformed host slipped to
+	// getaddrinfo. Python parity: requests_sync.py:_is_valid_dns_name, with
+	// the root-dot strip already applied above.
+	if ip == nil && !isValidDNSHostname(host) {
+		return fmt.Errorf("mpesa: %s must have a valid host", field)
+	}
 	return nil
+}
+
+// stripUnicodeCf removes Unicode Cf (format) runes — zero-width space, word
+// joiner, BOM, soft hyphen — which neither TrimSpace nor unicode.IsSpace
+// detects. requireURLPolicy rejects any value this helper changes.
+func stripUnicodeCf(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// isValidDNSHostname reports whether host is a well-formed DNS name: at most
+// 253 bytes, every label 1-63 bytes of strict ASCII letters, digits and
+// hyphens with no leading or trailing hyphen, and no empty label.
+//
+// Port of python/mpesa/requests_sync.py:_is_valid_dns_name. Its IDNA
+// encode-then-LDH step has no stdlib equivalent (net/idna is not stdlib and
+// x/net is not a dependency), so it is implemented as the strict ASCII LDH
+// requirement itself: an already-encoded "xn--" label passes, while a raw
+// non-ASCII label fails closed (rejected) instead of reaching the resolver.
+func isValidDNSHostname(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func requireMSISDN(field, v string) (string, error) {
