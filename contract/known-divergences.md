@@ -439,13 +439,16 @@ remain are presentational, not policy gaps:
 - **Reason labels.** Go emits distinct labels (`nat64-well-known`,
   `nat64-local-use`, `cgnat`, `site-local`, `reserved`); Python/TS use a coarser
   label or boolean. The blocked sets are identical.
-- **No current divergence on numeric-host rejection.** Python `_url`
-  (`python/mpesa/requests_sync.py`) rejects a signed numeric host (e.g. `-1`)
-  and any invalid host, failing closed exactly like Go and TypeScript
-  (`_normalize_numeric_host` / `_BadNumericHost`, `_non_routable_reason`, the
-  DNS-name fail-closed branch); no signed-numeric-host-as-DNS-name gap
-  remains. DNS rebinding at connect time is an application/egress-proxy
-  control in all three engines.
+- **Partial divergence remains on DNS-name strictness.** Go and Python reject
+  Cf-decorated URLs and malformed DNS names and fail closed; TypeScript no
+  longer lacks those guards — it rejects Cf-decorated URLs explicitly and
+  fails closed on a malformed DNS name too, so names such as -bad.example,
+  bad..example.com and exa_mple.example.com no longer pass there. The
+  remaining divergence is raw non-ASCII IDN: Go's strict-ASCII LDH check
+  rejects it as fail-closed, while Python (IDNA) and TypeScript (WHATWG
+  punycoding) accept it. A signed numeric host remains rejected in all three.
+  DNS rebinding at connect time remains an application/egress-proxy control
+  in all three engines.
 
 ## ResultCode " 0 " (padded-quoted) classification — no fixture
 

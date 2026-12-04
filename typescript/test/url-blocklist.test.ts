@@ -205,3 +205,65 @@ describe("callback URLs with an empty authority", () => {
     expect(await expectRejectedBeforeFetch("https:///user:pass@host/")).not.toBe("");
   });
 });
+
+describe("malformed DNS names and Unicode Cf decorations (fail closed, before fetch)", () => {
+  it.each([
+    "http://-bad.example/cb",         // leading hyphen label
+    "http://bad..example.com/cb",     // empty label
+    "http://exa_mple.example.com/cb", // underscore — not strict ASCII LDH
+    "http://example.com-./cb",        // trailing hyphen after the root-label strip
+  ])("rejects malformed DNS host %s before fetch", async (url) => {
+    expect(await expectRejectedBeforeFetch(url)).toMatch(/must have a valid host/);
+  });
+
+  it("rejects a Cf-decorated blocked-IP host before fetch", async () => {
+    // WHATWG would strip the zero-width space from the host and hand
+    // 169.254.169.254 to the IP blocklist; the explicit Cf gate fires
+    // first, so the message names the format characters instead.
+    expect(await expectRejectedBeforeFetch("http://169.254.169.254\u200b/cb"))
+      .toMatch(/Unicode format characters/);
+  });
+
+  it("rejects a Cf decoration in the URL path before fetch", async () => {
+    expect(await expectRejectedBeforeFetch("https://example.com/a\u200b"))
+      .toMatch(/Unicode format characters/);
+  });
+
+  it("still allows a public DNS name, public IPv4-mapped IPv6, and raw or punycoded IDN callback hosts", async () => {
+    const client = new MpesaClient({ config: config() });
+    await expect(client.stkPush(stkReq("https://example.com/cb"))).resolves.toBeDefined();
+    // WHATWG punycodes the raw IDN to xn--bcher-kva.example, so both
+    // spellings reach the DNS-name gate as the same LDH name and pass.
+    await expect(client.stkPush(stkReq("https://bücher.example/cb"))).resolves.toBeDefined();
+    await expect(client.stkPush(stkReq("https://xn--bcher-kva.example/cb"))).resolves.toBeDefined();
+    // A public IPv4-mapped IPv6 literal passes: WHATWG normalises it to
+    // ::ffff:808:808 and the gate unwraps the embedded 8.8.8.8, which is
+    // public (private mapped addresses are blocked by the ranges pinned
+    // above). Bare public IPv4/IPv6 are covered in the earlier describe.
+    await expect(client.stkPush(stkReq("http://[::ffff:8.8.8.8]/cb"))).resolves.toBeDefined();
+    expect(fetchMock).toHaveBeenCalled();
+  });
+
+  it("accepts a 63-byte DNS label but rejects a 64-byte one before fetch", async () => {
+    // Reject asserted first: the accept half below populates fetchMock,
+    // which expectRejectedBeforeFetch requires to be untouched.
+    expect(await expectRejectedBeforeFetch(`https://${"a".repeat(64)}.example/cb`))
+      .toMatch(/must have a valid host/);
+    const client = new MpesaClient({ config: config() });
+    await expect(client.stkPush(stkReq(`https://${"a".repeat(63)}.example/cb`)))
+      .resolves.toBeDefined();
+  });
+
+  it("accepts a 253-char DNS host but rejects a 254-char one before fetch", async () => {
+    // 63.63.63.61 with three dots = 253; one more byte in the last label
+    // crosses the RFC 1035 total-length ceiling (see expectRejectedBeforeFetch
+    // ordering note in the label-boundary test above).
+    const host253 = ["a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(61)].join(".");
+    const host254 = ["a".repeat(63), "a".repeat(63), "a".repeat(63), "a".repeat(62)].join(".");
+    expect(host253).toHaveLength(253);
+    expect(await expectRejectedBeforeFetch(`https://${host254}/cb`))
+      .toMatch(/must have a valid host/);
+    const client = new MpesaClient({ config: config() });
+    await expect(client.stkPush(stkReq(`https://${host253}/cb`))).resolves.toBeDefined();
+  });
+});

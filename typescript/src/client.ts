@@ -579,6 +579,14 @@ function requireURLInner(field: string, value: string, requireHttps = false): vo
     // capability token, so neither the value nor a prefix of it is echoed.
     throw new Error(`mpesa: ${field} exceeds ${MAX_URL_LEN} bytes (got ${byteLen})`);
   }
+  // Unicode Cf gate (Go/Python parity): a zero-width-space/BOM/soft-hyphen
+  // rune is invisible to the whitespace gate and to URL parsing, so it
+  // survives everything below and lets a decorated host reach the
+  // resolver. Rejected here, BEFORE the parser, with a value-free
+  // message — a callback URL can carry a signed token.
+  if (/\p{Cf}/u.test(value)) {
+    throw new Error(`mpesa: ${field} must not contain Unicode format characters`);
+  }
   if (/\s/.test(value)) {
     throw new Error(`mpesa: ${field} must not contain whitespace`);
   }
@@ -674,6 +682,36 @@ function requireURLInner(field: string, value: string, requireHttps = false): vo
   if (isBlockedIP(host)) {
     throw new Error(`mpesa: ${field} must not point to an internal or private IP address`);
   }
+  // DNS-name branch fails closed (Go/Python parity): a host that is
+  // neither an IP literal (judged above) nor a well-formed DNS name must
+  // never reach the resolver — that fall-through is how a malformed name
+  // "-bad.example" / "bad..example.com" / "exa_mple.example.com" used to
+  // reach fetch. WHATWG `new URL()` punycodes a raw non-ASCII IDN host
+  // before `u.hostname` is read, so TypeScript accepts raw IDN input as
+  // the punycoded LDH name; Go rejects raw non-ASCII outright (no stdlib
+  // IDNA dependency). The helper itself still rejects a raw non-ASCII
+  // label if one ever reached it.
+  const isIPv4Literal = looksNumericIPv4(host) && parseNumericIPv4(host) !== null;
+  const isIPv6Literal = host.includes(":");
+  if (!isIPv4Literal && !isIPv6Literal && !isValidDNSHostname(host)) {
+    throw new Error(`mpesa: ${field} must have a valid host`);
+  }
+}
+
+/**
+ * Strict ASCII DNS-name check (Go/Python parity): host length 0 or >253
+ * rejected; every dot-separated label non-empty and <=63; strict ASCII
+ * letters/digits/hyphens (`^[A-Za-z0-9-]+$`); no leading or trailing
+ * hyphen. Already-punycoded `xn--` labels are ordinary LDH and pass.
+ */
+function isValidDNSHostname(host: string): boolean {
+  if (host.length === 0 || host.length > 253) return false;
+  for (const label of host.split(".")) {
+    if (label === "" || label.length > 63) return false;
+    if (!/^[A-Za-z0-9-]+$/.test(label)) return false;
+    if (label.startsWith("-") || label.endsWith("-")) return false;
+  }
+  return true;
 }
 
 /**
