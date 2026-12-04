@@ -323,6 +323,64 @@ func TestRequireURLLengthCap(t *testing.T) {
 	}
 }
 
+// TestRequireURLCfAndDNSHostGates pins the two fail-closed gates of the URL
+// policy: Unicode Cf format characters are refused before the parser (a Cf
+// rune is invisible to TrimSpace and \s alike, so a trailing one used to make
+// a blocked literal parse as a DNS name), and a host that is neither an IP
+// literal nor a valid DNS name fails closed instead of reaching the resolver
+// (python/mpesa/requests_sync.py:_is_valid_dns_name). Every error must stay
+// value-free: a callback URL can carry a capability token.
+func TestRequireURLCfAndDNSHostGates(t *testing.T) {
+	cases := []struct {
+		name    string
+		input   string
+		wantErr bool
+		wantMsg string
+	}{
+		// Cf-decorated blocked literals: the Cf gate fires first, so the
+		// message names the format characters, never the address.
+		{"cf decorated metadata IP", "http://169.254.169.254\u200b/hook", true, "Unicode format characters"},
+		{"cf decorated localhost", "http://localhost\u200b/hook", true, "Unicode format characters"},
+		{"cf decorated loopback IP", "http://127.0.0.1\u200b/hook", true, "Unicode format characters"},
+		// The undecorated blocked literal must still be rejected by the
+		// existing IP message, not by the new gates.
+		{"undecorated metadata IP still blocked", "http://169.254.169.254/hook", true, "internal or private IP address"},
+		// A valid public host must survive both gates untouched.
+		{"valid public host", "https://example.com/hook", false, ""},
+		// A decorated/malformed name must fail closed on the DNS branch.
+		{"invalid dns label leading hyphen", "http://-bad.example/hook", true, "must have a valid host"},
+		// A raw non-ASCII IDN label fails closed instead of reaching the
+		// resolver: the strict-ASCII LDH check has no IDNA encode step.
+		{"raw idn host rejected", "https://b\u00fccher.example/hook", true, "must have a valid host"},
+		// The pre-encoded punycode form of the same name is valid LDH.
+		{"pre-encoded idn host accepted", "https://xn--bcher-kva.example/hook", false, ""},
+		// An empty label (consecutive dots) is malformed in ASCII LDH.
+		{"empty dns label", "http://bad..example.com/hook", true, "must have a valid host"},
+		// Underscore is not LDH, even though RFC 1123 hosts use it.
+		{"underscore dns label", "http://exa_mple.example.com/hook", true, "must have a valid host"},
+		// The trailing root dot is stripped first, so the surviving label
+		// is "com-": a trailing hyphen must fail closed after the strip.
+		{"trailing hyphen label after root strip", "http://example.com-./hook", true, "must have a valid host"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := requireURL("TestURL", tc.input)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("requireURL(%q) error = %v, wantErr %v", tc.input, err, tc.wantErr)
+			}
+			if err == nil {
+				return
+			}
+			if !strings.Contains(err.Error(), tc.wantMsg) {
+				t.Errorf("error = %q, want substring %q", err, tc.wantMsg)
+			}
+			if strings.Contains(err.Error(), tc.input) {
+				t.Errorf("error echoes the URL: %q", err)
+			}
+		})
+	}
+}
+
 func TestNormalizeNumericHostWidths(t *testing.T) {
 	tests := []struct {
 		host    string
