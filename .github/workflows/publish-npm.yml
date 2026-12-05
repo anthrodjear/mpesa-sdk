@@ -451,8 +451,13 @@ jobs:
         # Behaviour:
         #   version absent                  -> exists=false -> publish + verify
         #   version present, identical bytes -> exists=true  -> skip
-        #   version present, different bytes -> hard fail (the published bytes
-        #                                       are not what was built)
+        #   version present, different bytes, identical CONTENTS
+        #                                     -> exists=true  -> skip + warning
+        #                                        (npm-CLI tarball generation is
+        #                                        not byte-reproducible; the code
+        #                                        is the same and immutable)
+        #   version present, different CONTENTS -> hard fail (the published code
+        #                                       is not what was built)
         #   registry unavailable            -> hard fail (never hide the problem)
         id: npm-version
         shell: bash
@@ -524,25 +529,75 @@ jobs:
           remote_shasum="$(node -p "JSON.parse(process.argv[1])['dist.shasum']" "$published")"
 
           # npm versions are immutable. Identical bytes mean an earlier run
-          # already published this tarball, so re-running is a safe no-op;
-          # different bytes mean the registry holds something we did not
-          # build, which must stop the release, not overwrite it.
+          # already published this tarball, so re-running is a safe no-op.
           if [ "$local_integrity" = "$remote_integrity" ] && [ "$local_shasum" = "$remote_shasum" ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "Version ${VERSION} is already on npm byte-for-byte; skipping publish."
             exit 0
           fi
 
-          # npm versions are immutable: a different registry copy cannot be
-          # overwritten, so there is no "fix it" action this job could take.
-          # PyPI publishes already hard-fail on this branch; a warn-and-skip
-          # here left the job GREEN while the published tarball was NOT the
-          # bytes this workflow built, which made SECURITY.md's "skip only on a
-          # byte-identical artifact" claim untrue. Fail instead: the release is
-          # either identical (skip) or blocked (retag vX.Y.Z+1).
-          echo "::error::@mpesa-sdk/core@${VERSION} is already on npm with different bytes; refusing to skip. npm versions are immutable - retag a NEW version (vX.Y.Z+1) if this release must be replaced."
+          # The digests differ. Two very different situations produce that,
+          # and only one of them is a problem:
+          #
+          #   (a) the SAME package packed by a different npm CLI. Tarball
+          #       generation is not byte-stable across npm CLI versions (gzip
+          #       framing, manifest field ordering), so the container digest
+          #       moves while every packaged file is identical. Nothing wrong
+          #       was published; the version simply cannot be replaced, so the
+          #       correct action is to skip and surface the drift.
+          #   (b) the registry serves genuinely different CONTENT - code this
+          #       workflow did not build. That must stop the release, because
+          #       npm cannot replace it and a green job would be a lie.
+          #
+          # So compare the packaged file CONTENTS, not the container bytes.
+          # That is the property this guard actually protects: "the registry
+          # serves the code this workflow built".
+          content="$(mktemp -d)"
+          trap 'rm -rf "${content}"' EXIT
+          if ! npm pack "$package@${VERSION}" --pack-destination "${content}" >/dev/null 2>&1; then
+            echo "Could not fetch the published ${package}@${VERSION} tarball for a content comparison." >&2
+            echo "The digest differs and the published contents could not be inspected, so this is treated as a mismatch." >&2
+            echo "  npm:    ${remote_integrity} ${remote_shasum}" >&2
+            echo "  local:  ${local_integrity} ${local_shasum}" >&2
+            exit 1
+          fi
+          remote_tgz="$(find "${content}" -name '*.tgz' -print -quit)"
+          if [ -z "${remote_tgz}" ]; then
+            echo "npm pack produced no tarball for ${package}@${VERSION}." >&2
+            exit 1
+          fi
+          mkdir -p "${content}/remote" "${content}/built"
+          tar -xzf "${remote_tgz}" -C "${content}/remote"
+          tar -xzf "${tarball}" -C "${content}/built"
+
+          # A sorted manifest of <sha256>  <relative path> for every packaged
+          # file. Container metadata (mtime, mode, gzip framing) is excluded
+          # by design: that is precisely the drift in case (a).
+          packaged_manifest() {
+            (cd "$1" && find . -type f | LC_ALL=C sort | while read -r f; do
+              printf '%s  %s\n' "$(sha256sum "$f" | cut -d' ' -f1)" "$f"
+            done)
+          }
+
+          if diff -u \
+              <(packaged_manifest "${content}/remote") \
+              <(packaged_manifest "${content}/built") \
+              > "${content}/manifest.diff"; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Version ${VERSION} is already on npm; the packaged contents are identical to the tarball this workflow built (byte digests differ, which is npm-CLI tarball generation, not code). Skipping publish."
+            echo "::warning::@mpesa-sdk/core@${VERSION} is already published with a byte-different but content-identical tarball. npm: ${remote_shasum}; built: ${local_shasum}. Skipping publish because npm versions are immutable - but the build and publish toolchains do not generate byte-reproducible tarballs. Pin the npm CLI version that packs the artifact so this drift stops recurring."
+            exit 0
+          fi
+
+          # Case (b): the registry holds different code. npm versions are
+          # immutable, so there is no "fix it" action this job could take;
+          # the release is either identical (skip above) or blocked (retag
+          # vX.Y.Z+1).
+          echo "::error::@mpesa-sdk/core@${VERSION} is already on npm with DIFFERENT CONTENT; refusing to skip. The registry serves code this workflow did not build. npm versions are immutable - retag a NEW version (vX.Y.Z+1) if this release must be replaced."
           echo "  npm:    ${remote_integrity} ${remote_shasum}" >&2
           echo "  local:  ${local_integrity} ${local_shasum}" >&2
+          echo "  packaged files that differ:" >&2
+          head -n 40 "${content}/manifest.diff" >&2
           exit 1
 
       - name: Publish with trusted publishing (OIDC, no token)
