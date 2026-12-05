@@ -103,6 +103,7 @@ func (r *STKCallbackResult) UnmarshalJSON(b []byte) error {
 	}
 	capWireStrings(&p)
 	*r = STKCallbackResult(p)
+	r.normalizeCallbackIDs()
 	r.metaCache = buildSTKMetadataCache(r.metadataItems())
 	return nil
 }
@@ -255,6 +256,39 @@ func (r STKCallbackResult) AmountMatches(expected int64) bool {
 	return ok && v == expected
 }
 
+// MpesaReceiptNumber returns the trimmed M-Pesa receipt, or "" when the
+// callback carries none. It is the Go parity spelling of Python's
+// `mpesa_receipt()` / TypeScript's `mpesaReceiptNumber()`, and it is what a
+// dedup key must be built from: a gateway (or an intermediary) that pads the
+// receipt with whitespace would otherwise produce a SECOND key for the same
+// payment, which is exactly the double-settlement asymmetry the append-only
+// dedup key has to collapse. Amount is deliberately NOT normalised here — a
+// whitespace-padded Amount is refused by the strict accessor, not trimmed.
+func (r STKCallbackResult) MpesaReceiptNumber() string {
+	v, _ := r.MetadataMap()["MpesaReceiptNumber"].(string)
+	return strings.TrimSpace(v)
+}
+
+// normalizeCallbackIDs trims the identity fields callers dedup and replay on.
+// Safaricom's JSON is not guaranteed to be whitespace-clean: the same callback
+// re-delivered (or one passed through a logging proxy) can arrive as
+// " RCPT1 "/" ws-CO_1 "/ 1032 instead of "RCPT1"/"ws_CO_1"/"1032". Those spell
+// all denote ONE transaction, but Go decoded them verbatim, so the
+// CheckoutRequestID a caller bound its order to, the ResultCode it classified
+// on and the receipt it built a dedup key from each had two spellings. Python's
+// `coerce_str` and TypeScript's `coerceWireString` already trim every metadata
+// and ID scalar; this method brings the callback's own ID fields to parity.
+//
+// It is called from BOTH decode paths (UnmarshalJSON and the bare-shape
+// assembly in ParseSTKCallback) so a hand-assembled result cannot drift.
+// Metadata VALUES are untouched: the strict Amount accessor keeps rejecting
+// whitespace-padded money rather than silently trimming it.
+func (r *STKCallbackResult) normalizeCallbackIDs() {
+	r.MerchantRequestID = strings.TrimSpace(r.MerchantRequestID)
+	r.CheckoutRequestID = strings.TrimSpace(r.CheckoutRequestID)
+	r.ResultCode = FlexString(strings.TrimSpace(r.ResultCode.String()))
+}
+
 // ParseSTKCallback decodes a raw callback POST body into its outcome,
 // accepting EITHER Safaricom's full envelope {"Body":{"stkCallback":…}}
 // OR a bare stkCallback result object (fixtures, replayed captures).
@@ -322,8 +356,10 @@ func ParseSTKCallback(body []byte) (*STKCallbackResult, error) {
 		CallbackMetadata:  union.CallbackMetadata,
 	}
 	// The bare-shape path does not go through STKCallbackResult.UnmarshalJSON,
-	// so cap its scalars here to keep the two paths identical.
+	// so cap its scalars here to keep the two paths identical, and normalise
+	// the identity fields for the same reason the envelope path does.
 	capWireStrings(res)
+	res.normalizeCallbackIDs()
 	res.metaCache = buildSTKMetadataCache(res.metadataItems())
 	return res, nil
 }

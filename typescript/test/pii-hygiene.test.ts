@@ -39,13 +39,37 @@ describe("logSafeRequest — MSISDN fields and aliases", () => {
       subscriberNumber: MSISDN,
       recipientNumber: MSISDN,
       nested: { PhoneNumber: MSISDN, items: [{ phone: MSISDN }] },
-      BillRefNumber: "ACCOUNT-42", // join key — deliberately NOT redacted
+      // A genuinely non-PII reconciliation key. "ACCOUNT-42" used to sit
+      // here and had to change: with the value scrub now running at the
+      // leaf (Go LogSafe / Python repr parity), "ACCOUNT-42" compacts to
+      // ACCOUNT42 — 7 letters, 2 digits, letter-dominant — and is masked as
+      // receipt-shaped in ALL THREE engines. Verified against
+      // go.LogSafe() and python scrub_text() before changing this.
+      BillRefNumber: "BILL-42",
     };
     const rendered = JSON.stringify(logSafeRequest(hostile));
     expect(rendered).not.toContain(MSISDN);
     expect(rendered).toContain("[REDACTED]");
     // Non-PII reconciliation data must survive logging.
-    expect(rendered).toContain("ACCOUNT-42");
+    expect(rendered).toContain("BILL-42");
+  });
+
+  it("value-scrubs free-text fields the redaction name sets do not list", () => {
+    // Mirrors python/tests/test_pii_hygiene.py: a payer number or receipt
+    // smuggled into `accountReference`, `remarks`, a nested object or an
+    // array element must not survive into a log line just because the field
+    // NAME is not in REDACTED_FIELDS / URL_FIELDS.
+    const hostile = {
+      accountReference: `ref ${MSISDN}`,
+      remarks: `payer ${MSISDN} receipt ${RECEIPT}`,
+      nested: { note: `call ${MSISDN}`, receipt: RECEIPT },
+      items: [`paid by ${MSISDN}`, "ok"],
+    };
+    const rendered = JSON.stringify(logSafeRequest(hostile));
+    expect(rendered).not.toContain(MSISDN);
+    expect(rendered).not.toContain(RECEIPT);
+    expect(rendered).toContain("[REDACTED]");
+    expect(JSON.parse(rendered).items[1]).toBe("ok");
   });
 });
 
@@ -122,6 +146,30 @@ describe("errorMessage PII scrub", () => {
     expect(err.requestId).toBe("req-1");
     expect(err.message).toContain("[400.000.01]");
     expect(err.message).toContain("requestId=req-1");
+  });
+
+  it("scrubs PII smuggled into requestId / errorCode (render tail)", () => {
+    // `requestId` and `errorCode` are interpolated into MpesaError.message
+    // as `requestId=<value>`, so a PII value a gateway echoed into them
+    // reached every log line. Go scrubs the same fields at parse time
+    // (go/errors.go); the TS behaviour previously asserted verbatim
+    // attributes (pin updated here: the scrubbed form is now expected).
+    const err = MpesaError.fromResponse(400, JSON.stringify({
+      requestId: `req-${MSISDN}`,
+      errorCode: `400.000.${MSISDN}`,
+      errorMessage: "failed",
+    }));
+    expect(err.message).not.toContain(MSISDN);
+    expect(err.requestId).not.toContain(MSISDN);
+    expect(err.requestId).toContain("[REDACTED]");
+    expect(err.errorCode).not.toContain(MSISDN);
+    expect(err.errorCode).toContain("[REDACTED]");
+    // Ordinary wire diagnostics are untouched by the scrub.
+    const plain = MpesaError.fromResponse(400, JSON.stringify({
+      requestId: "req-1", errorCode: "400.000.01", errorMessage: "failed",
+    }));
+    expect(plain.requestId).toBe("req-1");
+    expect(plain.errorCode).toBe("400.000.01");
   });
 
   it("scrubPiiFromMessage leaves ordinary diagnostic text unchanged", () => {

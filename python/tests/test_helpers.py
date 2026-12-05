@@ -65,6 +65,21 @@ def test_generate_password_rejects_empty_passkey():
         generate_password(SHORTCODE, "", at)
 
 
+def test_generate_password_binds_trimmed_passkey():
+    """A padded passkey passes the blank gate, but only the trimmed key may be
+    bound into the base64 plaintext (Go/TS parity): padding is invisible in the
+    derived Password, so a raw bind would mint a credential the other engines
+    cannot reproduce.
+    """
+    at = datetime(2021, 6, 28, 9, 24, 8, tzinfo=timezone.utc)
+    want, ts = generate_password(SHORTCODE, PASSKEY, at)
+    got, _ = generate_password(SHORTCODE, " " + PASSKEY + " ", at)
+    assert got == want, "padded passkey must derive the trimmed credential"
+    decoded = base64.b64decode(got)
+    assert b" " not in decoded, "password plaintext carries whitespace"
+    assert decoded == (SHORTCODE + PASSKEY + ts).encode()
+
+
 @pytest.mark.parametrize(
     "utc,want_ts",
     [

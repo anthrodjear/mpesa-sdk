@@ -27,6 +27,8 @@
  */
 
 import { constants, publicEncrypt, randomBytes, X509Certificate } from "node:crypto";
+// Acyclic: errors.ts imports nothing from this module.
+import { scrubPiiFromMessage } from "./errors.js";
 
 // ---------------------------------------------------------------------------
 // EAT timezone constants
@@ -83,6 +85,12 @@ export function generatePassword(
   if (typeof passkey !== "string" || passkey.trim() === "") {
     throw new Error("mpesa: passkey must not be empty");
   }
+  // Bind the TRIMMED passkey. The blank gate above accepts " pk ", and the
+  // padding would otherwise be concatenated into the base64 plaintext — the
+  // Password then exchanges fine while embedding whitespace nobody can see,
+  // and two engines (Go, Python) that bind the trimmed key would derive a
+  // different credential from the same input.
+  passkey = passkey.trim();
   const at = timestamp ?? new Date();
   if (Number.isNaN(at.getTime())) {
     throw new Error("mpesa: invalid Date cannot produce an EAT timestamp");
@@ -98,6 +106,13 @@ export function generatePassword(
 
   // Derive EAT timestamp once — single clock source
   const eatMs = at.getTime() + EAT_OFFSET_MS;
+  // A Date beyond ±8.64e15 ms round-trips to an Invalid Date, so the fields
+  // below would read NaN and the timestamp would render as "NaNNaNNaN...".
+  // Reject the un-representable instant instead of minting a well-formed
+  // looking credential from it.
+  if (!Number.isFinite(eatMs) || Math.abs(eatMs) > 8.64e15) {
+    throw new Error("mpesa: timestamp out of representable EAT range");
+  }
   const eatDate = new Date(eatMs);
 
   const y = eatDate.getUTCFullYear();
@@ -477,7 +492,16 @@ function redactField(key: string, value: unknown, ancestors: Set<object>): unkno
   return redactValue(value, ancestors);
 }
 
-/** Deep redacting copy over plain objects and arrays; other values pass through. */
+/**
+ * Deep redacting copy over plain objects and arrays; other values pass through.
+ *
+ * The FINAL value scrub runs here, at the leaf: a field the name sets above do
+ * not list (a free-text `remarks`, an `accountReference`, a caller-built
+ * wrapper object) can still carry an MSISDN or a receipt, and the value-based
+ * scrubber is what catches it — Go's `LogSafe` and Python's `safe_repr` both
+ * do exactly this, so a leaf here is the last place a raw identifier could
+ * survive into a log line.
+ */
 function redactValue(value: unknown, ancestors: Set<object>): unknown {
   if (Array.isArray(value)) {
     if (ancestors.has(value)) return "[CIRCULAR]";
@@ -502,6 +526,9 @@ function redactValue(value: unknown, ancestors: Set<object>): unknown {
     } finally {
       ancestors.delete(value);
     }
+  }
+  if (typeof value === "string") {
+    return scrubPiiFromMessage(value);
   }
   return value;
 }

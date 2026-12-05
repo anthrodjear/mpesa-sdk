@@ -48,13 +48,19 @@ name: Required checks
 #
 # SECURITY TRADE-OFF (interim): under `pull_request`, the workflow definition
 # comes from the PR merge ref, so a PR could still rewrite this gate. The
-# authoritative fix is an owner-configured ruleset REQUIRED WORKFLOW whose
-# definition is taken from `main`, or switching this trigger to
-# `pull_request_target` once that ruleset exists. The trigger cannot be
-# switched in this PR: doing so stops this very check from running and
-# deadlocks the merge. `.github/CODEOWNERS` protects edits in the meantime.
-# This job still never checks out or executes PR code and keeps a read-only
-# token. `workflow_run` and `push` triggers must not be added (see above).
+# authoritative fix is an owner-configured ruleset "Require workflows to pass
+# from `main`" entry, whose definition is taken from `main`.
+# `pull_request_target` is deliberately NOT the alternative it looks like: per
+# GitHub's docs it DOES run for fork PRs, with a read/write token and the
+# default branch's checkout context - the "pwn request" shape. What it buys is
+# the default-branch workflow definition (closing the gap above); what it
+# costs is a write-capable token on fork-triggered runs, which this check has
+# no need for (it never checks out or executes PR code). The trigger cannot be
+# switched in this PR either way: doing so stops this very check from running
+# and deadlocks the merge. `.github/CODEOWNERS` protects edits in the
+# meantime. This job still never checks out or executes PR code and keeps a
+# read-only token. `workflow_run` and `push` triggers must not be added (see
+# above).
 on:
   pull_request:
     branches: [main, develop]
@@ -149,11 +155,20 @@ jobs:
             exit 1
           }
 
-          # No self-hash check is needed: `pull_request_target` executes this
-          # workflow from the default branch, so a PR's copy of the file is
-          # never the definition that runs. PRs that edit the gate therefore
-          # pass or fail on the substance of their CI checks, not on a
-          # misleading "gate was edited" error.
+          # No self-hash check is needed, and the reason is NOT the one this
+          # comment used to give: the trigger above is `pull_request`, NOT
+          # `pull_request_target`. `pull_request_target` DOES take the workflow
+          # definition from the default branch, which would make a PR's copy of
+          # this file moot — but it is not free: per GitHub's docs it also runs
+          # for FORK pull requests, with a read/write token and the default
+          # branch's checkout context. That trade is refused here: the gate
+          # would buy the default-branch definition at the cost of a
+          # write-capable token on fork-triggered runs, where the event payload
+          # is controlled by a PR nobody reviewed. The design therefore stays
+          # on `pull_request`, where the definition comes from the PR merge
+          # ref, the interim CODEOWNERS stopgap is what guards edits, and the
+          # authoritative fix remains the owner-configured "Require workflows to
+          # pass from `main`" ruleset entry.
 
           # Every page of the commit's check runs, 100 per page. `gh api
           # --paginate` prints one JSON object per page instead of merging them,

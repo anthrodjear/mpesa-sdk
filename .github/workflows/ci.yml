@@ -7,6 +7,15 @@ on:
   # any checks and skip for exactly the direct-to-main case it protects.
   push:
     branches: [develop, main]
+  # Belt-and-braces for the release path: the tag SHA itself gets the full
+  # pipeline (go/python/typescript/security). publish-pypi.yml and
+  # publish-npm.yml both fire on a bare tag push from an arbitrary commit, and
+  # their release-gate job requires the four check runs below to report
+  # `success` for `github.sha` BEFORE anything is built. Without this trigger
+  # those check runs would never exist, so the gate could only ever fail. It
+  # does not weaken the other two triggers; it only makes the tag's own commit
+  # auditable by the same scanners every merge gets.
+    tags: ["v*"]
   # The pull_request run is NOT redundant: `required-checks.yml` is the gate
   # `Protect main` requires, and a push run must never be able to satisfy it.
   pull_request:

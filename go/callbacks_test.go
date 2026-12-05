@@ -271,3 +271,108 @@ func BenchmarkSTKCallbackMetadataAccessors(b *testing.B) {
 		_ = res.DuplicateKeys()
 	}
 }
+
+// A gateway — or a logging intermediary in front of it — can pad the wire
+// scalars with whitespace. Those spellings denote ONE transaction, but Go used
+// to decode CheckoutRequestID, ResultCode and the raw metadata receipt
+// verbatim, so a caller building an append-only dedup key on them (ADR-010)
+// saw two keys for one payment and could settle twice. Python's `coerce_str`
+// and TypeScript's `coerceWireString` already trim these scalars; these cases
+// pin the Go parity through MpesaReceiptNumber() and normalizeCallbackIDs().
+//
+// Note what is deliberately NOT normalised: the metadata map stays RAW, and
+// Amount (" 100") is still REFUSED rather than trimmed — a whitespace-padded
+// money value is a malformed one, and silently fixing it up would widen the
+// accepted-amount surface (go/money_hardening_test.go pins the rejection).
+func TestSTKCallbackPaddedIDsCollapseToOneDedupKey(t *testing.T) {
+	cases := []struct {
+		name         string
+		body         string
+		paddedAmount bool
+	}{
+		{
+			// The receipt alone carries padding; the amount is a genuine 100.
+			name: "padded receipt",
+			body: `{"Body":{"stkCallback":{"MerchantRequestID":"m-1","CheckoutRequestID":"ws_CO_1",` +
+				`"ResultCode":0,"CallbackMetadata":{"Item":[{"Name":"Amount","Value":100},` +
+				`{"Name":"MpesaReceiptNumber","Value":" RCPT1 "}]}}}}`,
+		},
+		{
+			// Every identity field carries padding, including the amount.
+			name: "padded everything",
+			body: `{"Body":{"stkCallback":{"MerchantRequestID":" m-1 ","CheckoutRequestID":" ws_CO_1 ",` +
+				`"ResultCode":" 0 ","CallbackMetadata":{"Item":[{"Name":"Amount","Value":" 100"},` +
+				`{"Name":"MpesaReceiptNumber","Value":" RCPT1 "}]}}}}`,
+			paddedAmount: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := ParseSTKCallback([]byte(tc.body))
+			if err != nil {
+				t.Fatalf("ParseSTKCallback: %v", err)
+			}
+			if res.MerchantRequestID != "m-1" {
+				t.Errorf("MerchantRequestID = %q, want trimmed", res.MerchantRequestID)
+			}
+			if res.CheckoutRequestID != "ws_CO_1" {
+				t.Errorf("CheckoutRequestID = %q, want trimmed", res.CheckoutRequestID)
+			}
+			if res.ResultCode.String() != "0" {
+				t.Errorf("ResultCode = %q, want trimmed", res.ResultCode.String())
+			}
+			if got := res.Classify(); got != ResultClassSuccess {
+				t.Errorf("code %q classified %q, want success", res.ResultCode.String(), got)
+			}
+			// The trimmed accessor is what a dedup key is built from ...
+			if got := res.MpesaReceiptNumber(); got != "RCPT1" {
+				t.Errorf("MpesaReceiptNumber = %q, want %q", got, "RCPT1")
+			}
+			// ... while the raw metadata view keeps the wire value.
+			if got := res.MetadataMap()["MpesaReceiptNumber"]; got != " RCPT1 " {
+				t.Errorf("MetadataMap receipt = %q, want the raw padded value", got)
+			}
+			// A padded amount stays refused: it is malformed money, not 100.
+			// go/money_hardening_test.go pins the same rejection for the
+			// Amount accessor; here it is asserted on the padded replay so the
+			// ID normalisation above cannot be read as a blanket trim.
+			if tc.paddedAmount {
+				if res.AmountMatches(100) {
+					t.Error("AmountMatches(100) = true for a whitespace-padded Amount, want rejection")
+				}
+				if _, ok := res.Amount(); ok {
+					t.Error("Amount() accepted a whitespace-padded wire value")
+				}
+			} else if !res.AmountMatches(100) {
+				t.Error("AmountMatches(100) = false for a genuine Amount, want true")
+			}
+		})
+	}
+}
+
+// The bare-shape decode bypasses STKCallbackResult.UnmarshalJSON, so its
+// identity fields must be normalised by the same call or the same callback
+// would produce two different dedup keys depending on which wire shape it
+// arrived in.
+func TestParseSTKCallbackBareShapeNormalizesPaddedIDs(t *testing.T) {
+	paddedBare := []byte(`{"MerchantRequestID":" m-1 ","CheckoutRequestID":" ws_CO_1 ",` +
+		`"ResultCode":" 0 ","CallbackMetadata":{"Item":[{"Name":"MpesaReceiptNumber","Value":" RCPT1 "}]}}`)
+	res, err := ParseSTKCallback(paddedBare)
+	if err != nil {
+		t.Fatalf("ParseSTKCallback: %v", err)
+	}
+	if res.MerchantRequestID != "m-1" || res.CheckoutRequestID != "ws_CO_1" ||
+		res.ResultCode.String() != "0" || res.MpesaReceiptNumber() != "RCPT1" {
+		t.Fatalf("bare-shape identity fields were not normalised: %+v", res)
+	}
+	envelope, err := ParseSTKCallback([]byte(`{"Body":{"stkCallback":` + string(paddedBare) + `}}`))
+	if err != nil {
+		t.Fatalf("ParseSTKCallback envelope: %v", err)
+	}
+	key := func(r *STKCallbackResult) string {
+		return r.CheckoutRequestID + "|" + r.ResultCode.String() + "|" + r.MpesaReceiptNumber()
+	}
+	if key(res) != key(envelope) {
+		t.Fatalf("bare key %q != envelope key %q", key(res), key(envelope))
+	}
+}
