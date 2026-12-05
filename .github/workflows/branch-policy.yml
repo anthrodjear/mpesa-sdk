@@ -90,12 +90,20 @@ jobs:
         env:
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_REPO: ${{ github.event.pull_request.head_repository.full_name }}
+          # head_repository is NULL for a PR created by the promotion bot
+          # (promote.yml mints the PR through the GitHub App token): the
+          # `pull_request` event payload then carries no head repository at
+          # all. Demanding the field failed the repo's own develop -> main
+          # promotion (flow#20: "HEAD_REPO was not supplied by the event"),
+          # so the expression falls back to this repository when the event
+          # supplies none. A fork PR ALWAYS carries the fork's full name, so
+          # the in-script guard below still rejects every real fork - the
+          # fallback only ever affects bot-created same-repo PRs.
+          HEAD_REPO: ${{ github.event.pull_request.head_repository.full_name || github.repository }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           : "${HEAD_REF:?HEAD_REF was not supplied by the event}"
-          : "${HEAD_REPO:?HEAD_REPO was not supplied by the event}"
 
           # THE fork guard, not an afterthought: there is deliberately no fork
           # filter at the job level (see the job comment above), so a fork PR
