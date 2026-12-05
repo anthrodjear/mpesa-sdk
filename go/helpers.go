@@ -38,6 +38,11 @@ func GeneratePassword(shortcode, passkey string, t time.Time) (password, timesta
 	if strings.TrimSpace(passkey) == "" {
 		return "", "", fmt.Errorf("mpesa: passkey must not be empty")
 	}
+	// Bind the TRIMMED passkey. The blank gate above accepts " pk ", and the
+	// padding would otherwise be concatenated into the base64 plaintext: the
+	// Password exchanges while carrying invisible whitespace, and the other
+	// two engines (TypeScript, Python) bind the trimmed key identically.
+	passkey = strings.TrimSpace(passkey)
 	timestamp = t.In(eatZone).Format(eatLayout)
 	password = base64.StdEncoding.EncodeToString([]byte(shortcode + passkey + timestamp))
 	return password, timestamp, nil
