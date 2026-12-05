@@ -323,6 +323,33 @@ func TestRequireURLLengthCap(t *testing.T) {
 	}
 }
 
+// A URL that url.Parse rejects used to be reported with `%w`, which unwraps
+// the *url.Error and echoes the ENTIRE URL — capability token included — into
+// whatever log or APM trace surfaces the validation error. The message must
+// name the field only.
+func TestRequireURLParseErrorIsValueFree(t *testing.T) {
+	// An unterminated IPv6 bracket makes url.Parse fail while every earlier
+	// gate (length, Cf, whitespace) passes, so the parse branch is the one
+	// that rejects it.
+	const withToken = "http://[fe80::1/cb?token=FAKE_CALLBACK_TOKEN"
+	err := requireURL("TestURL", withToken)
+	if err == nil {
+		t.Fatal("an unterminated IPv6 bracket was accepted")
+	}
+	if !strings.Contains(err.Error(), "is not a valid URL") {
+		t.Fatalf("error = %q, want the value-free parse message", err)
+	}
+	if strings.Contains(err.Error(), "FAKE_CALLBACK_TOKEN") {
+		t.Errorf("parse error echoes the callback token: %q", err)
+	}
+	if strings.Contains(err.Error(), withToken) {
+		t.Errorf("parse error echoes the URL: %q", err)
+	}
+	if strings.Contains(err.Error(), "missing") {
+		t.Errorf("parse error still unwraps url.Error: %q", err)
+	}
+}
+
 // TestRequireURLCfAndDNSHostGates pins the two fail-closed gates of the URL
 // policy: Unicode Cf format characters are refused before the parser (a Cf
 // rune is invisible to TrimSpace and \s alike, so a trailing one used to make
