@@ -144,7 +144,11 @@ auto-merged (see above).
   publishing (OIDC, `npm publish --provenance`, environment `npm`); no
   `NPM_TOKEN` is stored in the repository. Both publish workflows require an
   existing `vX.Y.Z` tag and a version equal to the checked-in literals, and
-  skip only on a byte-identical registry artifact. `go/vX.Y.Z` is created
+  skip only when the registry artifact's packaged contents match the built
+  tarball: a byte-digest difference alone — caused by the npm CLI that packed
+  the tarball, which is not byte-reproducible across versions — is surfaced as
+  a warning and skipped, while genuinely different published content blocks
+  the release. `go/vX.Y.Z` is created
   automatically by the `go-tag` job from the same commit as `vX.Y.Z`; CI
   reports registry lag informationally.
 
