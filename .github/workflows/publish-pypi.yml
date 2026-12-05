@@ -24,8 +24,152 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # Release gate: runs BEFORE anything is built or published.
+  #
+  # WHY THIS EXISTS. `on.push.tags: ["v*"]` accepts a version tag pushed from
+  # ANY commit — including one no reviewer ever merged, one whose CI never ran,
+  # or one crafted locally and force-pushed. A tag is a release authorisation,
+  # so the commit it names must be proven releasable first. Two properties are
+  # required:
+  #
+  #   1. ANCESTRY — the tagged commit is an ancestor of (or equal to) `main`.
+  #      A tag on an unmerged or dangling branch is not a release.
+  #   2. CI — the `go`, `python`, `typescript` and `security` check runs all
+  #      report `success` for the exact tagged SHA. ci.yml now also triggers on
+  #      `tags`, so those runs exist for the tag itself.
+  #
+  # The check-run poll below is the same logic as promote.yml's `reverse-sync`
+  # job (the audited version of this verification), and the permission scoping
+  # mirrors it: a read-only GITHUB_TOKEN, `contents: read` plus the `checks:
+  # read` scope the check-runs API actually requires. Nothing here writes.
+  # ---------------------------------------------------------------------------
+  release-gate:
+    name: Verify the release tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # `GET /commits/{ref}/check-runs` needs "Checks: read"; `contents: read`
+      # does NOT imply it. Read-only, like every other token use.
+      checks: read
+    steps:
+      - name: Check out the tag with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A tag push already checks the tag out; fetch-depth 0 exists so
+          # `git merge-base` can walk main's history at all. The ref read goes
+          # through the API with this job's read-only token and the git fetch
+          # below stays anonymous, so no credential is left in .git/config for
+          # any later step in this release path to inherit.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the tag to be a CI-green ancestor of main
+        env:
+          GH_REPO: ${{ github.repository }}
+          PUSH_SHA: ${{ github.sha }}
+          # Read-only default token: the step's own GH_TOKEN, no explicit
+          # header that could collide with it.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          api_read() {
+            gh api \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$@"
+          }
+
+          # -----------------------------------------------------------------
+          # 1. Ancestry. The tag must be reachable from main; `--is-ancestor`
+          # exits 0 for a strict ancestor AND for the equal case, so a tag cut
+          # cleanly on main passes and an unmerged branch does not.
+          # -----------------------------------------------------------------
+          # Read main's tip through the API with this job's read-only
+          # GITHUB_TOKEN, never an anonymous `git ls-remote`: the shared
+          # Actions egress IPs can hit unauthenticated rate limits, and a
+          # future private-repo flip would fail closed on the read with a
+          # misleading "could not read refs/heads/main" message.
+          MAIN_SHA=$(gh api "repos/$GH_REPO/git/refs/heads/main" --jq .object.sha)
+          if [ -z "$MAIN_SHA" ]; then
+            echo "::error::could not read refs/heads/main from the remote" >&2
+            exit 1
+          fi
+          # merge-base needs main's objects locally. Fetch the REF, never a
+          # raw SHA: uploadpack can refuse an arbitrary want.
+          git fetch --no-tags --quiet origin refs/heads/main
+          if ! git merge-base --is-ancestor HEAD "$MAIN_SHA"; then
+            echo "::error::release tag ${PUSH_SHA:0:7} is not an ancestor of main ${MAIN_SHA:0:7}; refusing to publish an unreviewed commit" >&2
+            exit 1
+          fi
+          echo "Ancestry OK: ${PUSH_SHA:0:7} is reachable from main ${MAIN_SHA:0:7}."
+
+          # -----------------------------------------------------------------
+          # 2. CI gate. The four bare check contexts ci.yml produces (no
+          # `name:` override on those jobs), with the same "every run under an
+          # expected name must succeed" rule as required-checks.yml: a second,
+          # red run under one of these names holds the release rather than
+          # letting a green run hide it. A tag push and its CI run start
+          # together, so the first polls may see NO check runs yet — wait
+          # instead of failing a release on a race.
+          # -----------------------------------------------------------------
+          EXPECTED='["go","python","typescript","security"]'
+          READY=0
+          DETAIL="no check runs were read"
+          # 30 attempts x 30s = 15 minutes. The CI being waited on takes ~4
+          # minutes (security job) and required-checks.yml budgets 25 minutes
+          # for the same four jobs, so a slow-but-legitimate tag release must
+          # not hard-fail here; a timeout reports its own remediation.
+          for attempt in $(seq 1 30); do
+            if PAGES=$(api_read "repos/$GH_REPO/commits/$PUSH_SHA/check-runs?per_page=100" --paginate); then
+              if VERDICT=$(printf '%s\n' "$PAGES" | jq -s -c --argjson want "$EXPECTED" '
+                  (map(.check_runs // []) | add // []) as $runs
+                  | [ $runs[] | select(.name as $n | $want | index($n)) ] as $mine
+                  | {
+                      missing: [ $want[] as $n
+                                 | select( ([ $mine[] | select(.name == $n) ] | length) == 0 )
+                                 | $n ],
+                      pending: [ $mine[] | select(.status != "completed") | .name ],
+                      failed:  [ $mine[] | select(.status == "completed"
+                                                  and (.conclusion // "") != "success") | .name ]
+                    }'); then
+                MISSING=$(printf '%s' "$VERDICT" | jq -r '.missing | join(", ")')
+                PENDING=$(printf '%s' "$VERDICT" | jq -r '.pending | join(", ")')
+                FAILED=$(printf '%s' "$VERDICT" | jq -r '.failed | join(", ")')
+                DETAIL="missing=[${MISSING:-none}] pending=[${PENDING:-none}] failed=[${FAILED:-none}]"
+                if [ -z "$MISSING$PENDING$FAILED" ]; then
+                  READY=1
+                  break
+                fi
+              else
+                DETAIL="check-run response could not be parsed (attempt ${attempt})"
+              fi
+            else
+              DETAIL="check-runs API read failed (attempt ${attempt}): ${PAGES:0:160}"
+            fi
+            if [ "$attempt" -lt 30 ]; then
+              sleep 30
+            fi
+          done
+
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::Release refused: go/python/typescript/security are not all success for tag SHA ${PUSH_SHA} after 15 minutes of polling (${DETAIL}). Nothing was built or published. Intended remediation: re-run the release-gate job once CI has completed." >&2
+            {
+              echo "### release-gate: FAILED - CI not green in time"
+              echo
+              echo "- tag SHA:  \`${PUSH_SHA}\`"
+              echo "- checks:   ${DETAIL}"
+              echo
+              echo "Nothing was built or published. **Remediation:** re-run the release-gate job once CI has completed."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "CI gate passed: go/python/typescript/security all success for ${PUSH_SHA}."
+
   build:
     name: Build and verify distributions
+    needs: release-gate
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -73,6 +217,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.validate.outputs.ref }}
+          # Nothing in this workflow pushes, and leaving the runner's
+          # GITHUB_TOKEN in .git/config would hand that credential to every
+          # install script the build steps execute below (same reason as the
+          # npm release path, which already sets this).
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -185,7 +334,9 @@ jobs:
 
   publish:
     name: Publish to PyPI
-    needs: build
+    # release-gate is transitive here through build, but naming it keeps the
+    # ordering explicit if `needs: build` is ever refactored away.
+    needs: [release-gate, build]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:

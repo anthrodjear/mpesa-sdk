@@ -436,6 +436,31 @@ jobs:
             esac
           }
 
+          # --- toolchain carve-out: build/test tooling is never automatic ---
+          #
+          # `typescript`, `vitest` and `@types/node` are the compiler, the test
+          # runner and the ambient Node typings that the release job actually
+          # runs (`npm run build`, `npm test`, `tsc --noEmit`). A patch bump of
+          # one of them recompiles the shipped dist/ and re-runs the suite that
+          # certifies it, so even though these are development dependencies in
+          # the manifest they must be human-reviewed before they can shape the
+          # published package. They are compared as a SET at the PR base versus
+          # the PR head: an unchanged set means the PR is not a toolchain bump
+          # and classification continues as before.
+          toolchain_declarations() {
+            local path="$1" ref="$2"
+            case "$path" in
+              */package.json)
+                gh api "repos/$GH_REPO/contents/$path?ref=$ref" --jq '.content' \
+                  | tr -d '\n' | base64 -d \
+                  | jq -S -c '.devDependencies // {} | {typescript: .typescript, vitest: .vitest, "@types/node": .["@types/node"]}'
+                ;;
+              *)
+                echo "UNKNOWN"
+                ;;
+            esac
+          }
+
           # Lockfiles and generated metadata carry no declarations of their
           # own; they change as a consequence of a manifest change. They are
           # tolerated in the changed-file set but never classified on.
@@ -465,6 +490,7 @@ jobs:
           else
             SEEN_DECLARATION=0
             PROD_TOUCHED=0
+            TOOLCHAIN_TOUCHED=0
             UNSEEN=""
             # Process substitution, not a pipe: `while ... | ...` would run the
             # body in a subshell and discard the counters set inside it.
@@ -488,6 +514,19 @@ jobs:
                 else
                   echo "    production declarations unchanged in $file - change is confined to development dependencies"
                 fi
+                # A toolchain bump is a DEVELOPMENT dependency change, so the
+                # production comparison above never reports it. Check it
+                # separately and force the fail-closed classification.
+                TOOL_BEFORE=$(toolchain_declarations "$file" "$PR_BASE_SHA")
+                TOOL_AFTER=$(toolchain_declarations "$file" "$HEAD_SHA")
+                if [ "$TOOL_BEFORE" = "UNKNOWN" ] || [ "$TOOL_AFTER" = "UNKNOWN" ]; then
+                  TOOLCHAIN_TOUCHED=1
+                elif [ "$TOOL_BEFORE" != "$TOOL_AFTER" ]; then
+                  echo "    BUILD/TEST TOOLCHAIN declaration changed in $file"
+                  echo "      base: $TOOL_BEFORE"
+                  echo "      head: $TOOL_AFTER"
+                  TOOLCHAIN_TOUCHED=1
+                fi
                 continue
               fi
               UNSEEN="${UNSEEN}${file} "
@@ -498,6 +537,13 @@ jobs:
               SKIP_REASON="these changed files are not dependency declarations this workflow can classify, so the change cannot be shown to be development-only: ${UNSEEN}"
             elif [ "$PROD_TOUCHED" = "1" ]; then
               DEPENDENCY_TYPE="direct:production"
+            elif [ "$TOOLCHAIN_TOUCHED" = "1" ]; then
+              # Fail-closed, same convention as "unreadable": UNKNOWN is never
+              # "development", so the merge gate cannot read this as eligible.
+              # A compiler/test-runner patch shapes the published dist and must
+              # be human-reviewed.
+              DEPENDENCY_TYPE="unknown"
+              SKIP_REASON="this PR bumps the build/test toolchain (typescript/vitest/@types/node); a patch of the compiler or test runner is left for manual owner review"
             elif [ "$SEEN_DECLARATION" = "0" ]; then
               DEPENDENCY_TYPE="unknown"
               SKIP_REASON="no dependency declaration file was changed, so there is nothing to classify as a development dependency"
