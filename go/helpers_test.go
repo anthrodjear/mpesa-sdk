@@ -84,6 +84,32 @@ func TestGeneratePasswordRejectsZeroTime(t *testing.T) {
 	}
 }
 
+// A padded passkey passes the blank gate, but only the trimmed passkey may be
+// bound into the base64 plaintext: padding is invisible in the derived
+// Password and the other two engines (TypeScript, Python) trim identically, so
+// a raw bind here would derive a different credential from the same input.
+func TestGeneratePasswordBindsTrimmedPasskey(t *testing.T) {
+	clock := time.Date(2021, 6, 28, 9, 24, 8, 0, time.UTC)
+	want, _, err := GeneratePassword(testShortcode, testPasskey, clock)
+	if err != nil {
+		t.Fatalf("GeneratePassword: %v", err)
+	}
+	got, _, err := GeneratePassword(testShortcode, " "+testPasskey+" ", clock)
+	if err != nil {
+		t.Fatalf("GeneratePassword with a padded passkey: %v", err)
+	}
+	if got != want {
+		t.Fatalf("padded passkey derived %q, want the trimmed value %q", got, want)
+	}
+	decoded, derr := base64.StdEncoding.DecodeString(got)
+	if derr != nil {
+		t.Fatalf("password is not base64: %v", derr)
+	}
+	if strings.Contains(string(decoded), " ") {
+		t.Fatalf("password plaintext carries whitespace: %q", decoded)
+	}
+}
+
 func TestNormalizePhone(t *testing.T) {
 	cases := []struct {
 		in      string

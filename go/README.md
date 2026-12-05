@@ -99,7 +99,7 @@ func stkCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resultCode := fmt.Sprint(res.Classify())
-	receipt := fmt.Sprint(res.MetadataMap()["MpesaReceiptNumber"]) // advisory, dedup component only
+	receipt := res.MpesaReceiptNumber()      // trimmed: same token as Python/TS
 	key := [3]string{res.CheckoutRequestID, resultCode, receipt}    // unique dedup key (ADR-010)
 	if !events.InsertUnique(key, body) { // persist BEFORE any settlement
 		w.WriteHeader(http.StatusOK) // at-least-once redelivery: ACK, ignore
@@ -126,7 +126,7 @@ func handleSTKEvent(ctx context.Context, key [3]string, raw []byte) {
 		q, err := client.STKQuery(ctx,
 			mpesa.STKQueryRequest{CheckoutRequestID: res.CheckoutRequestID})
 		if err == nil && q.ResultCode == "0" && res.AmountMatches(order.Amount) {
-			rcpt := fmt.Sprint(res.MetadataMap()["MpesaReceiptNumber"]) // advisory only
+			rcpt := res.MpesaReceiptNumber()                            // trimmed: same token as Python/TS
 			amount, ok := res.Amount()                                  // strict accessor: (int64, bool)
 			if ok {
 				paid = settle(order, rcpt, amount)                       // CAS + outbox, below

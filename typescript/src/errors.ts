@@ -468,8 +468,15 @@ export class MpesaError extends Error {
     const msgRaw = coerceEnvelopeField(env["errorMessage"]);
     const gotAny = ridRaw !== "" || codeRaw !== "" || msgRaw !== "";
     if (gotAny) {
-      return new MpesaError(statusCode, sanitizeWireString(ridRaw) || null,
-        sanitizeWireString(codeRaw) || null, sanitizeWireString(msgRaw) || null);
+      // Controls are stripped FIRST and the PII scrub runs second, the same
+      // order as sanitizeLoggerBody: a gateway echo of `2547\u000712345678` is
+      // only maskable once the injected separator is gone. `requestId` and
+      // `errorCode` reach the rendered message as `requestId=<value>`, so a PII
+      // value smuggled into them travelled into every log line the error
+      // produced — Go scrubs the same fields at parse time (go/errors.go).
+      const rid = scrubPiiFromMessage(sanitizeWireString(ridRaw)) || null;
+      const code = scrubPiiFromMessage(sanitizeWireString(codeRaw)) || null;
+      return new MpesaError(statusCode, rid, code, sanitizeWireString(msgRaw) || null);
     }
     // Not an envelope: the upstream bytes leave ONLY through the opt-in sink.
     if (errorLogger !== undefined) {

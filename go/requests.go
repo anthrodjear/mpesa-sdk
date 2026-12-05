@@ -636,9 +636,14 @@ func requireURLPolicy(field, v string, production bool) error {
 	if strings.IndexFunc(v, unicode.IsSpace) >= 0 {
 		return fmt.Errorf("mpesa: %s must not contain whitespace", field)
 	}
+	// The parse error is deliberately value-free. `%w` on a *url.Error echoes
+	// the whole parsed URL back — including any capability token in its path
+	// or query — into whatever log or APM trace surfaces the validation error.
+	// Field name only, exactly like the length and zone-identifier messages
+	// above.
 	u, err := url.Parse(v)
 	if err != nil {
-		return fmt.Errorf("mpesa: %s is not a valid URL: %w", field, err)
+		return fmt.Errorf("mpesa: %s is not a valid URL", field)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return fmt.Errorf("mpesa: %s must use http or https scheme, got %q", field, u.Scheme)

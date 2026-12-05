@@ -130,6 +130,15 @@ auto-merged (see above).
   not repeat, imitate, or promote it.
 - Cut a release tag **from `main` only**, after the automated `develop` →
   `main` promotion has completed. Never tag a `develop` commit.
+- **A tag publishes only when it is a CI-green ancestor of `main`.**
+  `publish-pypi.yml` and `publish-npm.yml` both run a `release-gate` job
+  before anything is built or published: it requires the tagged commit to be
+  an ancestor of (or equal to) `main`, and requires the `go`, `python`,
+  `typescript` and `security` check runs to all report `success` for that
+  exact SHA. `ci.yml` also runs on `v*` tag pushes, so those four check runs
+  exist for the tag itself. A tag on an unreviewed commit, or one with any of
+  the four checks not green, blocks the release with nothing built or
+  published.
 - A tag alone is **not** a publication: PyPI and npm publishing are separate,
   explicitly authorised owner actions. `publish-npm.yml` uses npm trusted
   publishing (OIDC, `npm publish --provenance`, environment `npm`); no

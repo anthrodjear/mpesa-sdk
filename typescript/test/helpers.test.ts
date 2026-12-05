@@ -158,6 +158,34 @@ describe("generatePassword", () => {
     ).toThrow("mpesa: passkey must not be empty");
   });
 
+  it("binds the TRIMMED passkey (padding never reaches the plaintext)", () => {
+    // " pk " passes the blank gate above; the derived credential must be the
+    // one the trimmed passkey produces (Go/Python parity), not a second,
+    // incompatible Password carrying invisible whitespace.
+    const want = generatePassword(
+      SHORTCODE,
+      PASSKEY,
+      new Date("2021-06-28T09:24:08Z"),
+    );
+    const got = generatePassword(
+      SHORTCODE,
+      ` ${PASSKEY} `,
+      new Date("2021-06-28T09:24:08Z"),
+    );
+    expect(got).toEqual(want);
+    expect(Buffer.from(got.password, "base64").toString("utf-8")).toBe(
+      SHORTCODE + PASSKEY + got.timestamp,
+    );
+  });
+
+  it("rejects an instant outside the representable Date range after the EAT shift", () => {
+    // +3h past the epoch ceiling round-trips to an Invalid Date, so the fields
+    // below would read NaN and the timestamp would render as "NaNNaNNaN...".
+    expect(() =>
+      generatePassword(SHORTCODE, PASSKEY, new Date(8.64e15)),
+    ).toThrow("mpesa: timestamp out of representable EAT range");
+  });
+
   it("password is valid base64", () => {
     const { password } = generatePassword(
       SHORTCODE,

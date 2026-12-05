@@ -1874,6 +1874,7 @@ func TestSTKQueryPayloadRendersRedacted(t *testing.T) {
 // Password must never appear, while the non-secret wire fields stay useful.
 func TestSTKPushPayloadRendersRedacted(t *testing.T) {
 	const b64Leaked = "MTc0Mzc5UEFTU0tFWTEyMw=="
+	const msisdnInTest = "254708374149"
 	p := stkPushPayload{
 		STKPushRequest: STKPushRequest{
 			BusinessShortCode: testShortcode,
@@ -1882,7 +1883,7 @@ func TestSTKPushPayloadRendersRedacted(t *testing.T) {
 			PartyA:            "254708374149",
 			PartyB:            testShortcode,
 			PhoneNumber:       "254708374149",
-			CallBackURL:       "https://example.com/callback",
+			CallBackURL:       "https://example.com/callback/FAKE_CALLBACK_TOKEN?u=1",
 			AccountReference:  "ref-1",
 			TransactionDesc:   "test",
 		},
@@ -1898,6 +1899,16 @@ func TestSTKPushPayloadRendersRedacted(t *testing.T) {
 	for name, rendered := range renderings {
 		if strings.Contains(rendered, b64Leaked) {
 			t.Errorf("%s leaks the Password: %s", name, rendered)
+		}
+		// The dispatched payload is the value a debug printf is most likely to
+		// print, so the callback capability token it carries must go with the
+		// password — this type does NOT promote the embedded request's own
+		// GoString, so a regressed field list here is a live pre-1.0 leak.
+		if strings.Contains(rendered, "FAKE_CALLBACK_TOKEN") {
+			t.Errorf("%s un-redacts the CallBackURL capability token: %s", name, rendered)
+		}
+		if strings.Contains(rendered, msisdnInTest) {
+			t.Errorf("%s un-redacts the customer MSISDN: %s", name, rendered)
 		}
 		if !strings.Contains(rendered, "[REDACTED]") {
 			t.Errorf("%s lost the redaction marker: %s", name, rendered)

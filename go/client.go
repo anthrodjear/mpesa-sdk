@@ -1800,7 +1800,13 @@ type stkPushPayload struct {
 }
 
 func (p stkPushPayload) GoString() string {
-	return redactCredentials(p, "Password")
+	// CallBackURL is redacted by NAME: the rendered payload is the request
+	// the dispatcher actually sent, and the URL may carry the callback
+	// capability token in its path or query. PartyA/PhoneNumber are the
+	// customer MSISDN — STKPushRequest.GoString already redacts all three,
+	// but this type does NOT promote the embedded hooks, so the dispatched
+	// wire value has to name them itself.
+	return redactCredentials(p, "Password", "CallBackURL", "PartyA", "PhoneNumber")
 }
 
 func (p stkPushPayload) Format(f fmt.State, verb rune) {

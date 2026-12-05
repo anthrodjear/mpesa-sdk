@@ -80,6 +80,10 @@ def generate_password(shortcode: str, passkey: str, at: datetime) -> tuple[str, 
     # misconfigured one, and all three engines now refuse it identically.
     if not (passkey or "").strip():
         raise ValueError("mpesa: passkey must not be empty")
+    # ... and the PASSED value is trimmed identically in all three
+    # engines: a " pk " would otherwise be concatenated into the base64
+    # plaintext, embedding padding nobody can see in the derived Password.
+    passkey = passkey.strip()
     timestamp = at.astimezone(EAT).strftime("%Y%m%d%H%M%S")
     password = base64.b64encode((shortcode + passkey + timestamp).encode()).decode()
     return password, timestamp

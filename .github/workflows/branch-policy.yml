@@ -51,6 +51,33 @@ permissions:
 
 jobs:
   flow:
+    # SECURITY - WHY THERE IS NO FORK FILTER IN THIS `if:`.
+    #
+    # promote.yml's `promote` / `mint-token` jobs guard with
+    # `github.event.pull_request.head_repository.full_name ==
+    # github.repository`. That pattern is correct for a WRITE job: a job
+    # skipped by the guard performs no write, and no write is the safe
+    # outcome. It is wrong here, because this job is a REQUIRED CHECK. Per
+    # GitHub's branch-protection semantics, a job skipped by a job-level `if:`
+    # reports as SUCCESS ("skipped" satisfies a required status check), so a
+    # `flow` job filtered out on fork PRs would report success for exactly the
+    # PRs this policy exists to judge - the skip would be a BYPASS, not a
+    # control. The job therefore runs for every PR into main, including fork
+    # PRs, and FAILS there (see the in-script check below): a failed required
+    # check is the only outcome branch protection honours.
+    #
+    # `github.event_name == 'pull_request'` is kept explicit so the check never
+    # slides onto another trigger (`push`, `workflow_run`, ...), each of which
+    # would place a `flow` context on a ref this policy cannot judge — see the
+    # "WHY ONLY pull_request" note above.
+    #
+    # Residual caveat (pre-existing, shared with the `required` gate): under
+    # `pull_request` the workflow definition comes from the PR merge ref, so a
+    # PR could rewrite this file to always pass. `.github/CODEOWNERS` requires
+    # owner review for edits under `.github/workflows/`, and the authoritative
+    # fix is the owner-configured "Require workflows to pass" ruleset entry
+    # whose definition is taken from `main`. See the "Interim gap" note above.
+    if: github.event_name == 'pull_request'
     # No `name:` override, deliberately: the check context is the bare job
     # id `flow`, which is what the `Protect main` ruleset must require.
     runs-on: ubuntu-latest
@@ -63,9 +90,23 @@ jobs:
         env:
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REPO: ${{ github.event.pull_request.head_repository.full_name }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           : "${HEAD_REF:?HEAD_REF was not supplied by the event}"
+          : "${HEAD_REPO:?HEAD_REPO was not supplied by the event}"
+
+          # THE fork guard, not an afterthought: there is deliberately no fork
+          # filter at the job level (see the job comment above), so a fork PR
+          # reaches this script and must FAIL here. A skipped job would count
+          # as a successful required check. The check sits where the branch
+          # decision is made, so editing the job-level condition cannot
+          # silently open this one.
+          if [ "$HEAD_REPO" != "$GH_REPO" ]; then
+            echo "::error::Branch-flow check ran for a fork PR from '${HEAD_REPO}'. Only PRs from this repository may be judged by branch flow." >&2
+            exit 1
+          fi
 
           case "$HEAD_REF" in
             develop)
