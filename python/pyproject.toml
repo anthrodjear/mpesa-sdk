@@ -55,7 +55,7 @@ classifiers = [
 # dependency floor is ever written down.
 dependencies = [
     "requests>=2.32.4,<3",
-    "cryptography>=48.0.1,<51",
+    "cryptography>=48.0.1,<52",
 ]
 
 [project.urls]
