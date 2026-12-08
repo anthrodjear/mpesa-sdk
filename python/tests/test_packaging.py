@@ -13,6 +13,7 @@ wheel) is verified where the real artifacts exist: the build job of
 
 import importlib.util
 import pathlib
+import re
 import subprocess
 import sys
 import tomllib
@@ -29,6 +30,16 @@ def _document() -> dict:
 
 def _project() -> dict:
     return _document()["project"]
+
+
+def _upper_bound_major(requirement: str) -> int:
+    """Major version of the exclusive upper bound in a requirement string.
+
+    ``cryptography>=48.0.1,<52`` yields 52; ``requests>=2.32.4,<3`` yields 3.
+    """
+    match = re.search(r"<\s*(\d+)", requirement)
+    assert match, f"no upper bound in {requirement!r}"
+    return int(match.group(1))
 
 
 def test_distribution_metadata_is_static_and_current():
@@ -68,11 +79,17 @@ def test_runtime_dependencies_keep_their_cve_floors():
 
     requests = next(d for d in dependencies if d.startswith("requests"))
     assert ">=2.32.4" in requests, "CVE-2024-35195 / CVE-2024-47081 floor"
-    assert "<3" in requests
+    # The ceiling is maintenance, not a CVE control: dependabot raising it is
+    # the expected move and must not redden CI, but a ceiling that drops to or
+    # below the floor's major would exclude the very series that carries the
+    # fix — so pin the RELATION (above the floor), not the literal bound.
+    assert _upper_bound_major(requests) > 2
 
     cryptography = next(d for d in dependencies if d.startswith("cryptography"))
-    assert ">=48.0.1" in cryptography
-    assert "<51" in cryptography
+    assert ">=48.0.1" in cryptography, "CVE floor for the 48.x series"
+    # Same relation for the cryptography ceiling: 48.0.1,<51 -> <52 is a
+    # routine dependabot bump, not a regression.
+    assert _upper_bound_major(cryptography) > 48
 
     # Dev tooling must not ride along as a runtime dependency.
     assert not any(d.startswith(("pytest", "ruff")) for d in dependencies)
