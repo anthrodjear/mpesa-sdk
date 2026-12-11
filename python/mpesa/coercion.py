@@ -52,6 +52,12 @@ __all__ = ["coerce_str", "coerce_int", "safe_json_int", "coerce_amount",
            "coerce_token", "first_wins", "coerce_opaque_str"]
 
 _MAX_STR_LEN = 4096
+#: Explicit container-nesting cap for coerce_str's JSON branch. The C
+#: recursion limits behind json.dumps changed across CPython versions
+#: (3.12+ tolerates far deeper nesting than 3.11), so relying on
+#: RecursionError made the refuse-deep-nesting behaviour version-dependent.
+#: Wire scalars are shallow; anything nested past this is hostile shape.
+_MAX_CONTAINER_DEPTH = 100
 #: Magnitude bound shared by GENERIC numeric paths (coerce_str/coerce_int):
 #: beyond +/-2**53 the difference between adjacent representable values
 #: exceeds one cent, so a converted value could no longer round-trip.
@@ -99,6 +105,27 @@ def safe_json_int(digits: str) -> int | None:
     return int(digits) if len(digits) <= 19 else None
 
 
+def _container_depth_exceeds(value: Any, limit: int) -> bool:
+    """True when a container nests deeper than ``limit`` levels.
+
+    Cycle-safe by construction: a cycle consumes one budget level per lap
+    and reports True instead of recursing forever. Recursion here is
+    bounded by the budget itself (at most ``limit + 1`` frames).
+    """
+    if not isinstance(value, (list, tuple, dict, set, frozenset)):
+        return False
+    if limit <= 0:
+        return True
+    children = (
+        (*value.keys(), *value.values())
+        if isinstance(value, dict)
+        else value
+    )
+    return any(
+        _container_depth_exceeds(child, limit - 1) for child in children
+    )
+
+
 def coerce_str(raw: Any) -> str | None:
     """Canonical string form of any decoded JSON value, or ``None``.
 
@@ -109,6 +136,7 @@ def coerce_str(raw: Any) -> str | None:
     | ``3599``/``3599.0``| ``"3599"``   | integral float de-junked    |
     | ``1.5``           | ``"1.5"``     |                             |
     | dict/list/other   | compact JSON  | JSON-serializable others    |
+    | nested past 100   | ``None``      | explicit depth cap (all Py versions) |
     | unserializable    | ``None``      | e.g. Decimal/bytes/cycles   |
     | ``None``          | ``None``      |                             |
 
@@ -138,6 +166,8 @@ def coerce_str(raw: Any) -> str | None:
         else:
             out = repr(raw)
     else:
+        if _container_depth_exceeds(raw, _MAX_CONTAINER_DEPTH):
+            return None
         try:
             out = json.dumps(raw, separators=(",", ":"))
         except (TypeError, ValueError, RecursionError):

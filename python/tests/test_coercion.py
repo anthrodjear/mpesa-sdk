@@ -121,6 +121,12 @@ def test_coerce_str_deep_nesting_returns_none_not_recursion_error():
     for _ in range(2000):
         blob = [blob]
     assert coerce_str(blob) is None
+    # Shallow containers still serialize (the cap is explicit, not the
+    # interpreter's version-dependent C recursion limit).
+    shallow: list = [1]
+    for _ in range(10):
+        shallow = [shallow]
+    assert coerce_str(shallow) == "[" * 11 + "1" + "]" * 11
 
 
 # ---- money hardening (M4/M5): shape gate on EVERY path, positive only -------

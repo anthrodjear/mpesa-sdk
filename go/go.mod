@@ -1,3 +1,3 @@
 module github.com/anthrodjear/mpesa-sdk/go
 
-go 1.26.11
+go 1.26.12

@@ -1,6 +1,6 @@
 # mpesa — M-Pesa Daraja SDK (Go engine)
 
-[![Go](https://img.shields.io/badge/Go-1.26.11+-00ADD8?logo=go)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
+[![Go](https://img.shields.io/badge/Go-1.26.12+-00ADD8?logo=go)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 [![version](https://img.shields.io/badge/version-0.12.1-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 A dependency-free Go client for the Safaricom **M-Pesa Daraja API** — standard
@@ -20,7 +20,7 @@ the [Python](https://pypi.org/project/mpesa-daraja-core/) and
 go get github.com/anthrodjear/mpesa-sdk/go
 ```
 
-Requires Go 1.26.11+ (the `go` directive in `go.mod` enforces it).
+Requires Go 1.26.12+ (the `go` directive in `go.mod` enforces it).
 
 ## Quick start
 

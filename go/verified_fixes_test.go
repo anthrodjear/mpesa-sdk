@@ -668,7 +668,7 @@ func TestMpesaErrorErrorScrubsDirectConstruction(t *testing.T) {
 		StatusCode:   400,
 		RequestID:    hostileMSISDN,
 		ErrorCode:    hostileReceipt,
-		ErrorMessage: "payer " + hostileMSISDN + " receipt " + hostileReceipt + "\nforged line [31m",
+		ErrorMessage: "payer " + hostileMSISDN + " receipt " + hostileReceipt + "\nforged line \\x1b[31m",
 	}
 	msg := e.Error()
 	assertPIIFree(t, "MpesaError.Error()", msg)

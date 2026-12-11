@@ -61,7 +61,7 @@ jobs:
           # scanned toolchain must be the same release: govulncheck matches
           # standard-library CVEs against the Go version that built the code, so
           # a mismatch hides every stdlib advisory in the line we actually ship.
-          go-version: '1.26.11'
+          go-version: '1.26.12'
       - name: Vet
         run: go vet ./...
         working-directory: go
@@ -423,11 +423,11 @@ jobs:
       # different release than the build.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          # Must match the `go` directive in go/go.mod (1.26.11). This job
+          # Must match the `go` directive in go/go.mod (1.26.12). This job
           # runs GOTOOLCHAIN=local, so a pin older than the directive makes
           # the build fail outright — that drift is precisely why the two
           # pins move together on every toolchain bump.
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -465,7 +465,7 @@ jobs:
         # Pinned, not `@latest`. `@latest` resolved mutable upstream content at
         # run time, so the scanner's behaviour could change without a commit
         # here. v1.1.4 declares `go 1.22.0`, so it builds under the pinned
-        # 1.26.11 toolchain without any download.
+        # 1.26.12 toolchain without any download.
         #
         # GOTOOLCHAIN=local, not `auto`: `auto` lets the go command silently
         # fetch a newer toolchain when a module needs one, which is precisely
