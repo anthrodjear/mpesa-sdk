@@ -66,11 +66,11 @@ def main() -> None:
                   f"{resp.response_description}")
 
     except MpesaError as exc:
+        # str(exc) only: it is the scrubbed render. The raw error_code /
+        # request_id attributes are deliberately NOT printed -- they stay
+        # verbatim for the retry probe/trace join, so a gateway echo of a
+        # payer number there would leak straight into this log line.
         print(f"\n✗ Daraja error: {exc}", file=sys.stderr)
-        if exc.error_code:
-            print(f"  errorCode:    {exc.error_code}", file=sys.stderr)
-        if exc.request_id:
-            print(f"  requestId:    {exc.request_id}", file=sys.stderr)
         sys.exit(1)
     except ValueError as exc:
         # The most common first-day failure: a bad MPESA_* env var shape or an

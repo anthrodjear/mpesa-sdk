@@ -189,8 +189,14 @@ def test_ack_nan_literal_raises_typed_value_error():
 
 
 def test_ack_deeply_nested_body_raises_typed_value_error_not_recursion():
+    # Version split: on <=3.11 the JSON decoder hits RecursionError first
+    # (wrapped into the typed ValueError); on 3.12+ the C scanner accepts
+    # the nesting and the shape gate raises instead. Either way the caller
+    # sees a typed ValueError, never a bare RecursionError/RuntimeError.
     client, session = make([FakeResponse(CONV_TOO_DEEP)])
-    with pytest.raises(ValueError, match="RecursionError"):
+    with pytest.raises(
+            ValueError,
+            match="RecursionError|unexpected ConversationResponse response shape"):
         client.b2c_payout(b2c())
 
 

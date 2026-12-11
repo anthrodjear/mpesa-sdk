@@ -679,6 +679,10 @@ describe("isAccepted", () => {
   it("returns false for non-zero ResponseCode", () => {
     expect(isAccepted({ ResponseCode: "1" })).toBe(false);
   });
+  it("accepts a numeric ResponseCode 0 (ACK coercion parity)", () => {
+    expect(isAccepted({ ResponseCode: 0 as unknown as string })).toBe(true);
+    expect(isAccepted({ ResponseCode: 1 as unknown as string })).toBe(false);
+  });
 });
 
 // ─── Section 12: parseAsyncResult ────────────────────────────────────────────
@@ -715,7 +719,8 @@ describe("parseAsyncResult", () => {
   it("parses and unwraps { Result: { ... } } envelope (Daraja wire shape)", () => {
     const result = parseAsyncResult({
       Result: {
-        ResultCode: "0", ResultDesc: "Completed",
+        ResultType: 0, ResultCode: "0", ResultDesc: "Completed",
+        OriginatorConversationID: "o-2", ConversationID: "cv-2", TransactionID: "t-2",
         MerchantRequestID: "m2", CheckoutRequestID: "c2",
       },
     });
@@ -727,20 +732,26 @@ describe("parseAsyncResult", () => {
 
   it("accepts ResultCode as string (cross-language parity)", () => {
     const result = parseAsyncResult({
-      Result: { ResultCode: "1032", ResultDesc: "Request cancelled by user" },
+      Result: {
+        ResultType: 0, ResultCode: "1032", ResultDesc: "Request cancelled by user",
+        OriginatorConversationID: "o", ConversationID: "c", TransactionID: "t",
+      },
     });
     expect(result.ResultCode).toBe("1032");
   });
 
   it("coerces numeric ResultCode/ResultDesc via String() (Go FlexString parity)", () => {
+    const six = {
+      OriginatorConversationID: "o", ConversationID: "c", TransactionID: "t",
+    };
     const numeric = parseAsyncResult({
-      Result: { ResultCode: 0, ResultDesc: 0 },
+      Result: { ResultType: 0, ResultCode: 0, ResultDesc: 0, ...six },
     });
     expect(numeric.ResultCode).toBe("0");
     expect(numeric.ResultDesc).toBe("0");
 
     const wrapped = parseAsyncResult({
-      Result: { ResultCode: 1032, ResultDesc: "Request cancelled by user" },
+      Result: { ResultType: 0, ResultCode: 1032, ResultDesc: "Request cancelled by user", ...six },
     });
     expect(wrapped.ResultCode).toBe("1032");
   });
@@ -782,6 +793,52 @@ describe("parseAsyncResult", () => {
   });
 });
 
+// ─── C2: six-scalar async results (fail-closed everywhere) ──────────────────
+// Real Daraja async bodies carry all six scalars; a body missing any one is
+// a forged/truncated callback and must not reach a settlement decision.
+
+describe("C2 six-scalar async results", () => {
+  const SIX = {
+    ResultType: 0,
+    ResultCode: "0",
+    ResultDesc: "Completed",
+    OriginatorConversationID: "o-1",
+    ConversationID: "c-1",
+    TransactionID: "t-1",
+  };
+  const SIX_KEYS = Object.keys(SIX);
+
+  it("parseAsyncResult requires all six scalars", () => {
+    const ok = parseAsyncResult({ Result: { ...SIX } });
+    expect(ok.ResultCode).toBe("0");
+    for (const key of SIX_KEYS) {
+      const body: Record<string, unknown> = { ...SIX };
+      delete body[key];
+      expect(() => parseAsyncResult({ Result: body }), key).toThrow(
+        /invalid async result envelope/,
+      );
+    }
+  });
+
+  it("ParsedAsyncResult.parse requires all six scalars and names the missing ones", () => {
+    expect(ParsedAsyncResult.parse({ Result: { ...SIX } }).TransactionID).toBe("t-1");
+    for (const key of SIX_KEYS) {
+      const body: Record<string, unknown> = { ...SIX };
+      delete body[key];
+      expect(() => ParsedAsyncResult.parse({ Result: body }), key).toThrow(
+        new RegExp(`missing[^\\n]*${key}`),
+      );
+    }
+  });
+
+  it("parseAsyncResultJson/Body inherit the six-scalar gate", () => {
+    const almost = { ...SIX } as Record<string, unknown>;
+    delete almost["TransactionID"];
+    expect(() => parseAsyncResultJson(JSON.stringify({ Result: almost }))).toThrow();
+    expect(() => parseAsyncResultBody(JSON.stringify({ Result: almost }))).toThrow();
+  });
+});
+
 describe("async-result shape failures use the typed error contract", () => {
   it("throws MpesaDecodeError from all three entry points (not a raw TypeError)", () => {
     const flat = { ResultCode: "0", ResultDesc: "ok" };
@@ -817,7 +874,7 @@ describe("parseAsyncResultJson", () => {
 
   it("parses a valid wrapped envelope from a string", () => {
     const result = parseAsyncResultJson(
-      '{"Result":{"ResultCode":"0","ResultDesc":"Completed","MerchantRequestID":"m1"}}',
+      '{"Result":{"ResultType":0,"ResultCode":"0","ResultDesc":"Completed","OriginatorConversationID":"o1","ConversationID":"c1","TransactionID":"t1","MerchantRequestID":"m1"}}',
     );
     expect(result.ResultCode).toBe("0");
     expect(result.ResultDesc).toBe("Completed");
@@ -826,7 +883,7 @@ describe("parseAsyncResultJson", () => {
 
   it("parses a valid wrapped envelope from Uint8Array bytes", () => {
     const bytes = new TextEncoder().encode(
-      '{"Result":{"ResultCode":1032,"ResultDesc":"Request cancelled by user"}}',
+      '{"Result":{"ResultType":0,"ResultCode":1032,"ResultDesc":"Request cancelled by user","OriginatorConversationID":"o","ConversationID":"c","TransactionID":"t"}}',
     );
     const result = parseAsyncResultJson(bytes);
     expect(result.ResultCode).toBe("1032");
@@ -903,13 +960,14 @@ describe("parseAsyncResultJson", () => {
   });
 
   it("accepts a body of exactly 1 MiB", () => {
-    const overhead = new TextEncoder().encode(
-      '{"Result":{"ResultCode":"0","ResultDesc":""}}',
-    ).length;
+    const prefix =
+      '{"Result":{"ResultType":0,"ResultCode":"0","ResultDesc":"' +
+      '","OriginatorConversationID":"o","ConversationID":"c","TransactionID":"t"}}';
+    const overhead = new TextEncoder().encode(prefix).length;
     const exact =
-      '{"Result":{"ResultCode":"0","ResultDesc":"' +
+      '{"Result":{"ResultType":0,"ResultCode":"0","ResultDesc":"' +
       "A".repeat(MAX_ASYNC_RESULT_BYTES - overhead) +
-      '"}}';
+      '","OriginatorConversationID":"o","ConversationID":"c","TransactionID":"t"}}';
     expect(new TextEncoder().encode(exact).length).toBe(MAX_ASYNC_RESULT_BYTES);
     const result = parseAsyncResultJson(exact);
     expect(result.ResultCode).toBe("0");
@@ -1081,7 +1139,10 @@ describe("ParsedAsyncResult", () => {
 
   it("normalizes ResultType/ResultCode across wire encodings", () => {
     const result = ParsedAsyncResult.parse({
-      Result: { ResultType: "0", ResultCode: "0", ResultDesc: "ok" },
+      Result: {
+        ResultType: "0", ResultCode: "0", ResultDesc: "ok",
+        OriginatorConversationID: "o", ConversationID: "c", TransactionID: "t",
+      },
     });
     expect(result.ResultType).toBe(0);
     expect(result.ResultCode).toBe("0");
@@ -1090,8 +1151,8 @@ describe("ParsedAsyncResult", () => {
   it("parameters() is a first-wins map (duplicate keys keep the first)", () => {
     const result = ParsedAsyncResult.parse({
       Result: {
-        ResultCode: 0,
-        ResultDesc: "ok",
+        ResultType: 0, ResultCode: 0, ResultDesc: "ok",
+        OriginatorConversationID: "o", ConversationID: "c", TransactionID: "t",
         ResultParameters: {
           ResultParameter: [
             { Key: "TransactionReceipt", Value: "AAA111" },
@@ -1112,18 +1173,27 @@ describe("ParsedAsyncResult", () => {
   });
 
   it("normalizes single-object and list ReferenceData shapes", () => {
+    const six = {
+      ResultType: 0, ResultCode: 0, ResultDesc: "ok",
+      OriginatorConversationID: "o", ConversationID: "c", TransactionID: "t",
+    };
     const single = ParsedAsyncResult.parse({
-      Result: { ResultCode: 0, ResultDesc: "ok", ReferenceData: { ReferenceItem: { Key: "K", Value: "V" } } },
+      Result: { ...six, ReferenceData: { ReferenceItem: { Key: "K", Value: "V" } } },
     });
     expect(single.referenceItems()).toEqual([{ Key: "K", Value: "V" }]);
     const list = ParsedAsyncResult.parse({
-      Result: { ResultCode: 0, ResultDesc: "ok", ReferenceData: { ReferenceItem: [{ Key: "A", Value: "1" }, { Key: "B", Value: "2" }] } },
+      Result: { ...six, ReferenceData: { ReferenceItem: [{ Key: "A", Value: "1" }, { Key: "B", Value: "2" }] } },
     });
     expect(list.referenceItems()).toHaveLength(2);
   });
 
   it("tolerates absent ResultParameters / ReferenceData", () => {
-    const result = ParsedAsyncResult.parse({ Result: { ResultCode: 1, ResultDesc: "fail" } });
+    const result = ParsedAsyncResult.parse({
+      Result: {
+        ResultType: 0, ResultCode: 1, ResultDesc: "fail",
+        OriginatorConversationID: "o", ConversationID: "c", TransactionID: "",
+      },
+    });
     expect(result.parameters().size).toBe(0);
     expect(result.transactionReceipt()).toBeNull();
     expect(result.referenceItems()).toEqual([]);
@@ -1134,11 +1204,17 @@ describe("ParsedAsyncResult", () => {
   it("rejects a missing/malformed Result wrapper with a typed error", () => {
     expect(() => ParsedAsyncResult.parse({})).toThrow(/missing or malformed Result/);
     expect(() => ParsedAsyncResult.parse([])).toThrow(/missing or malformed Result/);
-    expect(() => ParsedAsyncResult.parse({ Result: { ResultDesc: "x" } })).toThrow(/missing ResultCode/);
+    // All-but-ResultCode: the missing-scalar message names the absent key.
+    expect(() => ParsedAsyncResult.parse({
+      Result: {
+        ResultType: 0, ResultDesc: "x",
+        OriginatorConversationID: "o", ConversationID: "c", TransactionID: "t",
+      },
+    })).toThrow(/missing ResultCode/);
   });
 
   it("parseAsyncResultBody applies the 1 MiB cap before parsing", () => {
-    expect(() => parseAsyncResultBody('{"Result":{"ResultCode":0,"ResultDesc":"ok"}}')).not.toThrow();
+    expect(() => parseAsyncResultBody('{"Result":{"ResultType":0,"ResultCode":0,"ResultDesc":"ok","OriginatorConversationID":"o","ConversationID":"c","TransactionID":"t"}}')).not.toThrow();
     const oversize = '{"Result":{"ResultCode":0,"ResultDesc":"' + "A".repeat(1_048_577) + '"}}';
     const byteLen = new TextEncoder().encode(oversize).length;
     expect(() => parseAsyncResultBody(oversize)).toThrow(

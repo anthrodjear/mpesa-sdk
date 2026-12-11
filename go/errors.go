@@ -105,16 +105,20 @@ var ErrRefreshRateLimited = errors.New("mpesa: refresh rate limited")
 // Deprecated: use MpesaError instead.
 type Error = MpesaError
 
+// Error renders the envelope scrubbed at the render boundary: parseError
+// already sanitizes+scrubs, but a DIRECTLY constructed MpesaError (fields
+// are exported) must not be able to smuggle an MSISDN, receipt or control
+// rune into a log line through Error() either.
 func (e *MpesaError) Error() string {
 	parts := []string{fmt.Sprintf("HTTP %d", e.StatusCode)}
 	if e.ErrorMessage != "" {
-		parts = append(parts, e.ErrorMessage)
+		parts = append(parts, scrubPII(sanitizeWireString(e.ErrorMessage, maxWireFieldBytes)))
 	}
 	if e.ErrorCode != "" {
-		parts = append(parts, "["+e.ErrorCode+"]")
+		parts = append(parts, "["+scrubPII(sanitizeWireString(e.ErrorCode, maxWireFieldBytes))+"]")
 	}
 	if e.RequestID != "" {
-		parts = append(parts, "requestId="+e.RequestID)
+		parts = append(parts, "requestId="+scrubPII(sanitizeWireString(e.RequestID, maxWireFieldBytes)))
 	}
 	return "mpesa: " + strings.Join(parts, " ")
 }
@@ -150,9 +154,10 @@ type ErrorLogger interface {
 // fields are sanitized (control runes stripped, byte-capped) so hostile or
 // corrupted gateway output can never inject newlines/escapes into logs, then
 // scrubbed for MSISDNs and receipt-like tokens so a gateway echo cannot write
-// customer PII into an error a caller logs. ErrorCode and StatusCode are
-// deliberately NOT scrubbed: the 401 retry probe keys on the exact wire code
-// and callers branch on the status, so both must survive byte-for-byte.
+// customer PII into an error a caller logs — ErrorCode included (C9). The
+// 401 retry probe is unaffected: Client.post keys on a SEPARATE raw decode
+// of the body, never on this scrubbed field, and the dotted diagnostic
+// codes themselves ("401.003.01") survive scrubPII byte-for-byte.
 //
 // Two distinct failure modes are handled separately:
 //
@@ -173,7 +178,7 @@ func parseError(status int, contentType string, body []byte, logger ErrorLogger)
 	e := &MpesaError{
 		StatusCode:   status,
 		RequestID:    scrubPII(sanitizeWireString(string(env.RequestID), maxWireFieldBytes)),
-		ErrorCode:    sanitizeWireString(string(env.ErrorCode), maxWireFieldBytes),
+		ErrorCode:    scrubPII(sanitizeWireString(string(env.ErrorCode), maxWireFieldBytes)),
 		ErrorMessage: scrubPII(sanitizeWireString(string(env.ErrorMessage), maxWireFieldBytes)),
 	}
 	if notJSON || (env.ErrorCode == "" && env.ErrorMessage == "" && env.RequestID == "") {
@@ -182,10 +187,19 @@ func parseError(status int, contentType string, body []byte, logger ErrorLogger)
 			// The logger is the ONE surface that sees raw gateway bytes, so
 			// it is the surface that needs the most protection: hand it a
 			// sanitized, scrubbed, byte-capped snippet, never the raw body.
-			logger.LogError(status, sanitizeWireString(contentType, maxWireFieldBytes), errorLogSnippet(body))
+			callErrorLogger(logger, status, sanitizeWireString(contentType, maxWireFieldBytes), errorLogSnippet(body))
 		}
 	}
 	return e
+}
+
+// callErrorLogger invokes the diagnostic sink with panic recovery: a
+// panicking ErrorLogger must never crash the request path that merely
+// observed a gateway error. The panic value is discarded unformatted —
+// it is arbitrary caller data.
+func callErrorLogger(logger ErrorLogger, status int, contentType string, body []byte) {
+	defer func() { _ = recover() }()
+	logger.LogError(status, contentType, body)
 }
 
 // errorLogSnippet renders a non-envelope body for the optional ErrorLogger.
@@ -205,6 +219,18 @@ func errorLogSnippet(body []byte) []byte {
 	stripped := sanitizeWireString(string(body), maxResponseLen)
 	scrubbed := scrubPII(stripped)
 	return []byte(sanitizeWireString(scrubbed, maxSnippetBytes))
+}
+
+// containsStripRune reports whether s carries any rune sanitizeWireString
+// would strip (Cc, Cf, Zl/Zp). It is the allocation-free guard letting
+// scrubPII skip the builder on the common clean-string path.
+func containsStripRune(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
 }
 
 // sanitizeWireString strips control runes — the C0 range and DEL, plus the

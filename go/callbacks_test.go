@@ -141,30 +141,18 @@ func TestParseSTKCallbackEnvelopeAndBare(t *testing.T) {
 	}
 }
 
-// Go TOLERATES a callback whose ResultDesc is absent, while the Python and
-// TypeScript parsers REJECT the very same body: Go's ResultDesc is a plain
-// string field with no presence check (go/callbacks.go), while Python and
-// TypeScript require all four wire scalars.
-//
-// A shared fixture cannot express "these engines legitimately differ" --
-// one body, three outcomes -- so the divergence is pinned HERE, engine by
-// engine, and tracked in contract/known-divergences.md.
-func TestParseSTKCallbackToleratesMissingResultDesc(t *testing.T) {
+// C1 (2026-12-11): Go now REJECTS a callback missing any of the four wire
+// scalars, matching Python/TypeScript — the former Go-only tolerance for an
+// absent ResultDesc is deliberately removed (see verified_fixes_test.go for
+// the full four-scalar matrix).
+func TestParseSTKCallbackRejectsMissingResultDesc(t *testing.T) {
 	payload := []byte(`{"Body":{"stkCallback":{"MerchantRequestID":"m","CheckoutRequestID":"ws_CO_1","ResultCode":"0"}}}`)
 	res, err := ParseSTKCallback(payload)
-	if err != nil {
-		t.Fatalf("ParseSTKCallback must tolerate an absent ResultDesc: %v", err)
+	if err == nil {
+		t.Fatalf("ParseSTKCallback accepted a callback without ResultDesc: %+v", res)
 	}
-	if res.ResultDesc != "" {
-		t.Fatalf("ResultDesc = %q, want empty", res.ResultDesc)
-	}
-	// The tolerance is scoped to that ONE scalar: the rest of the body
-	// still parses, so a caller sees a usable callback, not a zero value.
-	if res.ResultCode.String() != "0" || res.CheckoutRequestID != "ws_CO_1" {
-		t.Fatalf("result = %+v", res)
-	}
-	if got := res.Classify(); got != ResultClassSuccess {
-		t.Fatalf("code 0 classified %q", got)
+	if !strings.Contains(err.Error(), "ResultDesc") {
+		t.Fatalf("error %q does not name the missing scalar", err)
 	}
 }
 
@@ -212,7 +200,7 @@ func TestParseSTKCallbackRejectsMalformed(t *testing.T) {
 // plus stray bare-side keys of an incompatible type: the old envelope-first
 // decode ignored those extra keys and succeeded, so this must too.
 func TestParseSTKCallbackEnvelopeWinsOverStrayBareField(t *testing.T) {
-	payload := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"ws_CO_1","ResultCode":0}},"ResultCode":[]}`)
+	payload := []byte(`{"Body":{"stkCallback":{"MerchantRequestID":"m","CheckoutRequestID":"ws_CO_1","ResultCode":0,"ResultDesc":"ok"}},"ResultCode":[]}`)
 	res, err := ParseSTKCallback(payload)
 	if err != nil {
 		t.Fatalf("valid envelope with a stray bare key was rejected: %v", err)
@@ -226,7 +214,7 @@ func TestParseSTKCallbackEnvelopeWinsOverStrayBareField(t *testing.T) {
 // returns an independent map: callers may mutate the result freely without
 // corrupting later calls or DuplicateKeys.
 func TestSTKCallbackMetadataCacheIsIndependent(t *testing.T) {
-	payload := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"ws_CO_1","ResultCode":0,` +
+	payload := []byte(`{"Body":{"stkCallback":{"MerchantRequestID":"m","CheckoutRequestID":"ws_CO_1","ResultCode":0,"ResultDesc":"ok",` +
 		`"CallbackMetadata":{"Item":[{"Name":"Amount","Value":10},` +
 		`{"Name":"Receipt","Value":"AAA"},{"Name":"Receipt","Value":"BBB"}]}}}}`)
 	res, err := ParseSTKCallback(payload)
@@ -255,7 +243,7 @@ func TestSTKCallbackMetadataCacheIsIndependent(t *testing.T) {
 // factor visible: each accessor call returns a fresh map copy (so callers can
 // mutate it) but no longer re-decodes every item's raw JSON value.
 func BenchmarkSTKCallbackMetadataAccessors(b *testing.B) {
-	body := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"ws_CO_1","ResultCode":0,` +
+	body := []byte(`{"Body":{"stkCallback":{"MerchantRequestID":"m","CheckoutRequestID":"ws_CO_1","ResultCode":0,"ResultDesc":"ok",` +
 		`"CallbackMetadata":{"Item":[` +
 		`{"Name":"Amount","Value":1.0},` +
 		`{"Name":"MpesaReceiptNumber","Value":"NLJ7RT61SV"},` +
@@ -294,14 +282,14 @@ func TestSTKCallbackPaddedIDsCollapseToOneDedupKey(t *testing.T) {
 			// The receipt alone carries padding; the amount is a genuine 100.
 			name: "padded receipt",
 			body: `{"Body":{"stkCallback":{"MerchantRequestID":"m-1","CheckoutRequestID":"ws_CO_1",` +
-				`"ResultCode":0,"CallbackMetadata":{"Item":[{"Name":"Amount","Value":100},` +
+				`"ResultCode":0,"ResultDesc":"ok","CallbackMetadata":{"Item":[{"Name":"Amount","Value":100},` +
 				`{"Name":"MpesaReceiptNumber","Value":" RCPT1 "}]}}}}`,
 		},
 		{
 			// Every identity field carries padding, including the amount.
 			name: "padded everything",
 			body: `{"Body":{"stkCallback":{"MerchantRequestID":" m-1 ","CheckoutRequestID":" ws_CO_1 ",` +
-				`"ResultCode":" 0 ","CallbackMetadata":{"Item":[{"Name":"Amount","Value":" 100"},` +
+				`"ResultCode":" 0 ","ResultDesc":"ok","CallbackMetadata":{"Item":[{"Name":"Amount","Value":" 100"},` +
 				`{"Name":"MpesaReceiptNumber","Value":" RCPT1 "}]}}}}`,
 			paddedAmount: true,
 		},
@@ -356,7 +344,7 @@ func TestSTKCallbackPaddedIDsCollapseToOneDedupKey(t *testing.T) {
 // arrived in.
 func TestParseSTKCallbackBareShapeNormalizesPaddedIDs(t *testing.T) {
 	paddedBare := []byte(`{"MerchantRequestID":" m-1 ","CheckoutRequestID":" ws_CO_1 ",` +
-		`"ResultCode":" 0 ","CallbackMetadata":{"Item":[{"Name":"MpesaReceiptNumber","Value":" RCPT1 "}]}}`)
+		`"ResultCode":" 0 ","ResultDesc":"ok","CallbackMetadata":{"Item":[{"Name":"MpesaReceiptNumber","Value":" RCPT1 "}]}}`)
 	res, err := ParseSTKCallback(paddedBare)
 	if err != nil {
 		t.Fatalf("ParseSTKCallback: %v", err)

@@ -575,9 +575,11 @@ func TestNewFamilyGatewayAnsweredErrorsKeepTheDailyReservation(t *testing.T) {
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
-				// ResponseCode as a NUMBER: the ack models want a string, so
-				// json.Unmarshal fails AFTER the gateway answered.
-				_, _ = w.Write([]byte(`{"ResponseCode": 0}`))
+				// OriginatorConversationID as an ARRAY: a rigid string
+				// field, so json.Unmarshal fails AFTER the gateway
+				// answered. (ResponseCode is FlexString since C3 and now
+				// coerces a numeric spelling instead of failing.)
+				_, _ = w.Write([]byte(`{"OriginatorConversationID": []}`))
 			},
 			wantAs: func(err error) bool {
 				return strings.Contains(err.Error(), "mpesa: decode ")
@@ -1626,7 +1628,7 @@ func TestNewFamiliesIdentifierTypeAllowlistFailsClosed(t *testing.T) {
 					t.Errorf("%s %q accepted, want allowlist rejection", tc.name, bad)
 					continue
 				}
-				want := fmt.Sprintf("mpesa: %s %q not in {%s}", tc.field, bad, tc.valid)
+				want := fmt.Sprintf("mpesa: %s not in {%s} (got %d bytes)", tc.field, tc.valid, len(bad))
 				if err.Error() != want {
 					t.Errorf("%s %q error:\n got %q\nwant %q", tc.name, bad, err.Error(), want)
 				}

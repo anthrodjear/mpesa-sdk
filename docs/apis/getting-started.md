@@ -38,6 +38,26 @@ Authoritative algorithm (official "Algorithm for Generating Security Credentials
 
 These certs are for API security credentials only — NOT for the M-PESA Organization portal login.
 
+### Certificate fingerprints (verify before use)
+
+Both files in `assets/certs/` are **PEM** (`-----BEGIN CERTIFICATE-----`, CRLF);
+their SHA-256 **X.509 fingerprints** — SHA-256 over the DER encoding of the
+certificate (the standard fingerprint form, `openssl x509 -fingerprint -sha256`) —
+are:
+
+| File | Encoding on disk | SHA-256 fingerprint of the DER encoding |
+|---|---|---|
+| `assets/certs/SandboxCertificate.cer` | PEM | `A542C3C67B598A337A1CC741E5434C70DE565081E5C853E05A51C843764766F0` |
+| `assets/certs/ProductionCertificate.cer` | PEM | `9417915212AC708D3AC82B710E71D976FA0EB783F467B159C15AD7216EF2C16B` |
+
+Verify a downloaded or supplied copy before trusting it for `SecurityCredential`
+encryption (a substituted certificate would silently redirect initiator-password
+ciphertext): decode the PEM block to DER and hash it, e.g.
+`openssl x509 -in <file>.cer -noout -fingerprint -sha256`
+(colon-separated output; remove the colons to compare with the table), or
+base64-decode the PEM body and take SHA-256 over those DER bytes. Do not hash the
+PEM file bytes themselves — the fingerprint is over DER only.
+
 `SecurityCredential(cert, password)` parses the certificate and performs the
 RSA encryption on every call and does **not** cache; build the credential
 **once per process** (read the cert once, call `SecurityCredential` once) and

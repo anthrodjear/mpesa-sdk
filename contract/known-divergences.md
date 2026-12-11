@@ -19,11 +19,13 @@ subset of engines:
 | STK Push `BusinessShortCode` | Go, Python, TypeScript (0.5.1 patch: TS `stkPush` gained the check) | 5–10 ASCII digits |
 | STK Push `PartyB` | Go, TypeScript — **not Python** (`STKPushRequest.validate()` never calls `_shortcode` for `party_b`) | 5–10 ASCII digits |
 | STK Query `BusinessShortCode` | Go, Python, TypeScript | 5–10 digits; Go's model layer treats an EMPTY value as optional, Python's and TS's `validate()` require it (both clients inject the config shortcode first, so the difference is invisible on the client path and visible only to a direct `validate()` call) |
-| B2C `PartyA` | Python and Go | 5–10 ASCII digits (TS: non-empty only; Go enforced in the Unreleased review-fix line) |
+| B2C `PartyA` | Go, Python, TypeScript | 5–10 ASCII digits (TS routed through `requireShortcode` in the C6 fix; Go enforced in the Unreleased review-fix line) |
+| TxStatus / AccountBalance `PartyA` | Go, Python, TypeScript | 5–10 ASCII digits (TS routed through `requireShortcode` in the C6 fix; previously TS checked non-empty only) |
+| B2C / TxStatus / Reversal / AccountBalance `Remarks` printable gate | Go, Python, TypeScript | Printable (no control/format runes) plus the trimmed length cap — B2C/Reversal 2–100, TxStatus/AccountBalance 1–100 (C6 adds the printable gate to TS's four `requireLengthRange` Remarks sites, joining Go `requirePrintable` / Python `_free_text`, which already gated all four) |
 | C2B Register/Simulate `ShortCode` | Python only | 5–10 ASCII digits (Go/TS: injected, unchecked) |
 | TxStatus/Reversal identifier length caps | Python only | ≤ 64 printable chars, identifier types ≤ 12 (Go caps B2B/Tax `SenderIdentifierType`/`ReceiverIdentifierType` at ≤ 12 printable chars only; TxStatus/AccountBalance/Reversal have no length gate) |
-| Identifier-type VALUE allowlist | **Go only** | Go refuses a supplied non-empty identifier-type value outside the documented set — `{"4"}` for TxStatus `IdentifierType`, AccountBalance `IdentifierType`, B2B `SenderIdentifierType`/`ReceiverIdentifierType` and Tax `SenderIdentifierType`/`ReceiverIdentifierType`, `{"11"}` for Reversal `ReceiverIdentifierType` (wire key `RecieverIdentifierType`, Safaricom's misspelling; the language field is `ReceiverIdentifierType`) — locally, before any network I/O, with `mpesa: <Field> "<value>" not in {<set>}`. Python and TypeScript still forward the value to the gateway, which answers `500.001.1001` / `500.002.1001`. An EMPTY value must stay accepted in every engine: it means "use the client-side default", which each client injects before validating |
-| QR `Size` digit-length cap | Python, Go, TypeScript | Python/Go ≤ 12 ASCII digits; TS digits-only gate, no length cap |
+| Identifier-type VALUE allowlist | **Go only** | Go refuses a supplied non-empty identifier-type value outside the documented set — `{"4"}` for TxStatus `IdentifierType`, AccountBalance `IdentifierType`, B2B `SenderIdentifierType`/`ReceiverIdentifierType` and Tax `SenderIdentifierType`/`ReceiverIdentifierType`, `{"11"}` for Reversal `ReceiverIdentifierType` (wire key `RecieverIdentifierType`, Safaricom's misspelling; the language field is `ReceiverIdentifierType`) — locally, before any network I/O, with a length-only error that never echoes the value: `mpesa: <Field> not in {<set>} (got <n> bytes)` (e.g. `mpesa: IdentifierType not in {4} (got 2 bytes)`). Python and TypeScript still forward the value to the gateway, which answers `500.001.1001` / `500.002.1001`. An EMPTY value must stay accepted in every engine: it means "use the client-side default", which each client injects before validating |
+| QR `Size` digit-length cap | Python, Go, TypeScript | ≤ 12 ASCII digits in all three (C6 caps TS `Size` to 1–12 digits; previously TS was digits-only with no length cap) |
 | B2C `Occassion` / TxStatus `Occasion` length cap | Python only | ≤ 100 chars (Go/TS: no length gate) |
 | URL port bounds | Go, Python, TypeScript | `0 < port ≤ 65535` (TS rejects `0` since the B2 review fix; `> 65535` via `new URL`) |
 
@@ -54,7 +56,7 @@ because the client injects the default *before* it validates. Pinned by
 (`TestNewFamiliesIdentifierTypeAllowlistFailsClosed`), which assert that empty
 and the documented value are accepted while `"99"`, `"abc"`, a whitespace-padded
 `"4 "` and a documented value on the WRONG field are rejected with an error
-naming the field and the valid set. Python and TypeScript do not yet carry the
+naming the field and the valid set — length only, never the value. Python and TypeScript do not yet carry the
 same allowlist, so identical integration code still fails at a different layer
 depending on the language chosen — that is this entry's point, and closing it
 means adding the same allowlist to the other two engines, not removing it from
@@ -112,13 +114,18 @@ either a typed SDK error with the four fields (null where meaningless) or a
 documented exception-type contract in `docs/apis/` stating exactly which
 type each path raises so callers can write one catch clause per engine.
 
-## STK callback without `ResultDesc`
+## STK callback without `ResultDesc` — RESOLVED (C1)
 
-**The divergence.** A callback body that omits `ResultDesc`:
+**Resolved.** All three engines now require **all four** STK callback
+scalars — `ResultCode`, `ResultDesc`, `MerchantRequestID` and
+`CheckoutRequestID` — before a callback parses. An empty inner envelope
+rejects, and Go additionally rejects case-variant keys (exact-case keys
+are probed before decode, as the async wrapper probe does).
 
-- **Go** — `go/callbacks.go`: `STKCallbackResult.ResultDesc` is a plain
-  string field, so an absent key leaves it empty and `ParseSTKCallback`
-  returns the callback.
+- **Go** — `ParseSTKCallback` (`go/callbacks.go`, package-level and the
+  `Client`-scoped wrapper in `go/results.go`) requires all four scalars.
+  Previously `ResultDesc` was a plain string field, so an absent key left
+  it empty and the callback was returned.
 - **Python** — `python/mpesa/callbacks.py`: `StkCallbackResult.from_json`
   lists `ResultDesc` among the required wire scalars and raises
   `ValueError("mpesa: unexpected STK callback shape: missing ResultDesc")`.
@@ -126,18 +133,11 @@ type each path raises so callers can write one catch clause per engine.
   includes `ResultDesc`, so `StkCallback.parse` throws
   `MpesaDecodeError` naming the missing key.
 
-**Why it is not a fixture.** The body has three outcomes — parses, raises,
-raises — and the corpus asserts a single expected class, result code and
-metadata map. Asserting "two engines raise" is an engine-specific claim,
-not a wire contract.
-
-**What would close it.** Align the three engines on one shape rule — either
-Go requires `ResultDesc` too, or Python and TypeScript tolerate its
-absence — and express the agreed behaviour as an ordinary fixture. Until
-then the only executable pin is an engine-specific test outside the shared
-corpus (`go/callbacks_test.go`, `python/tests/test_callbacks.py`,
-`typescript/test/callbacks.test.ts`), and that pin must be kept in step
-with this list.
+The behaviour is now one shared rule and is expressible as an ordinary
+fixture; the per-engine pins (`go/callbacks_test.go`,
+`python/tests/test_callbacks.py`, `typescript/test/callbacks.test.ts`) must
+be kept in step with it. This entry is retained as the resolution record
+so the old divergence is not rediscovered as a bug in a future audit.
 
 ## Error envelope with a non-scalar member
 
@@ -316,6 +316,14 @@ engine-specific test for this.
   `len(value.encode("utf-8"))` / `Buffer.byteLength(value,"utf8")`) so the
   parser-work bound is identical; phone-error messages report length only
   with the engine's own unit wording (`bytes` Go, `characters` Py/TS).
+  Precisely, for `normalizePhone`/`NormalizePhone`/`normalize_phone`: Go
+  gates and reports `len(s)` in **bytes**; Python gates on UTF-8 **bytes**
+  but its error reports `len(raw)` in **characters** (code points);
+  TypeScript gates and reports the JS `.length` in **UTF-16 code units**
+  (`typescript/src/helpers.ts` `normalizePhone` — it does **not** convert
+  to bytes, despite its "characters" wording). A multibyte input can
+  therefore pass one engine's fail-fast gate and trip another's; the
+  reported numbers are diagnostic lengths only, never the value.
 - **Masked consumer-key rendering shape:** Go renders empty → `""`, ≤8 runes →
   `"****"`, 9+ → `first4…last4` (U+2026); Python renders empty → `""`, 1–7
   characters → a same-length `"*"` run (documented as a deliberate
@@ -388,6 +396,47 @@ ordering key across clients in the latter two engines. Sink registration is
 process-wide in Python/TypeScript, so the last explicit registration wins;
 constructing a client without a sink never clears another client's sink.
 
+### `amountBucket` format: three renderings of one coarse band
+
+The sink field carries only a power-of-ten magnitude band, never an exact
+amount — but its rendering differs per engine, so a sink consumer must parse
+it per engine:
+
+| Engine | Rendering of the 10⁵ band (e.g. 250000) | Zero / absent / non-positive |
+|---|---|---|
+| Go | `"1e5"` (`1e<exponent>` string, `go/config.go` `amountBucket`) | `"0"` (the string, never null/empty) |
+| Python | `"10^5"` (`10^<exponent>` string, `amount_bucket` in `python/mpesa/config.py`) | `None` |
+| TypeScript | `5` (bare number exponent, `securityAmountBucket` in `typescript/src/types.ts`) | `null` |
+
+**Do not unify.** The bucket is a coarse, presentational magnitude signal
+for a per-engine log pipeline, not a wire value: every engine guarantees
+only that the exact amount cannot be reconstructed from it. Unifying the
+rendering would break existing sink schemas and dashboards in the other
+engines for no security or correctness gain, so the three formats are
+recorded here as a deliberate, documented divergence instead.
+
+### Certificate PEM handling: Go first-block-only vs Python/TypeScript scan-past
+
+`SecurityCredential` / `security_credential` / `securityCredential` accept
+PEM or DER in all three engines, but they find the certificate block
+differently when the input carries more than one PEM block:
+
+- **Go** — `pem.Decode` returns the **first** block only
+  (`go/helpers.go`): if that first block is not a CERTIFICATE block (for
+  example a PRIVATE KEY block placed first), the bytes are handed to
+  `x509.ParseCertificate` and parsing fails.
+- **Python** — `load_pem_x509_certificate` **scans past** non-CERTIFICATE
+  blocks, so a private-key-block-first input is accepted (documented in
+  `python/mpesa/helpers.py` as an intentional divergence). Verified
+  against `cryptography`'s loader behaviour.
+- **TypeScript** — Node's `X509Certificate` (OpenSSL PEM reader) likewise
+  **scans past** non-CERTIFICATE blocks, so key-first input is accepted.
+
+Consequence: only the certificate reaches key handling in any engine, and
+the divergence accepts-or-rejects a *prefixed* PEM bundle — it never
+changes which key encrypts the credential. Feed each engine a bare
+certificate (PEM or DER) to avoid the difference entirely.
+
 ## PII redaction and URL policy differences (Phase 5.2 / 6.4)
 
 All three engines now block the same five address ranges **before** DNS/network
@@ -403,14 +452,23 @@ remain are presentational, not policy gaps:
   `parseAsyncResult` envelope caps scalars in UTF-16 code units.
 - **MSISDN shapes — parity.** All three engines are separator-tolerant and
   mask the same Kenyan shapes (`2547…`, `2541…`, `07…`, `01…`, plus the
-  `+254…` spelling). A separator may sit between any two digits (whitespace,
-  hyphen/en-dash, soft hyphen, zero-width characters, the replacement
-  character), but it is never part of the match: the compacted token must
-  still be exactly TEN ASCII digits, so a split MSISDN (`2547 05912645`) is
-  masked everywhere while short numbers and 14-digit timestamps are untouched
-  in all three engines. Full-width (non-ASCII) digits remain unredacted by
-  design, as before — masking them would change caller-visible render output
-  for a shape Safaricom itself does not send.
+  `+254…` spelling). Under the C11 grammar, **zero or more** separators
+  (`sep*`) may sit between any two digits — **including inside the prefix
+  digits themselves** (`254`, `+254`, `07`/`01`) — in all three engines
+  (Go `piiSeparatorClass` in `go/pii.go`, Python `_SEPARATORS` in
+  `python/mpesa/_redaction.py`, TypeScript `PII_SEPARATOR_CLASS` in
+  `typescript/src/errors.ts`). The separator class is Unicode whitespace,
+  hyphen variants (ASCII `-`, U+2010/U+2011, plus U+2013 en-dash and
+  U+2014 em-dash added by C11), soft hyphen (U+00AD), zero-width
+  characters (including U+2060 word joiner and U+FEFF, also added by C11)
+  and the replacement character (U+FFFD). A separator is never part of
+  the match: the compacted token must still be exactly TEN ASCII digits,
+  so a split MSISDN (`2547 05912645`, or with separators inside the `254`
+  prefix) is masked everywhere while short numbers, 14-digit timestamps,
+  shortcodes and values such as `401.003.01` stay untouched in all three
+  engines. Full-width (non-ASCII) digits remain unredacted by design, as
+  before — masking them would change caller-visible render output for a
+  shape Safaricom itself does not send.
 - **Receipt floor — a NEW divergence, introduced by 0.12.0.** Go and
   TypeScript mask a separator-joined candidate only when it compacts to a
   real M-Pesa receipt token: **7–20** characters carrying at least two ASCII
@@ -449,6 +507,27 @@ remain are presentational, not policy gaps:
   punycoding) accept it. A signed numeric host remains rejected in all three.
   DNS rebinding at connect time remains an application/egress-proxy control
   in all three engines.
+- **SSRF residual spellings (waived, ledger-only).** The blocked set above
+  is the shared CIDR/name policy, but three exotic spellings are **not**
+  blocked in any engine and are accepted as documented residuals rather
+  than fixed: (a) **6to4** `2002::/16` literals embedding a private IPv4
+  (`2002:0a00:0001::` for `10.0.0.1`) — the `/16` is in no engine's blocked
+  list; (b) **IPv4-compatible** `::/96` literals (`::127.0.0.1`,
+  `::7f00:1`) — only the exact `::` (unspecified) and `::1` (loopback)
+  forms are blocked; (c) **Python only:** a `%`-suffixed public host is a
+  legacy spelling kept accepted as a name (`8.8.8.8%09`) after the part
+  before `%` is judged on its own, so a blocked literal hiding behind the
+  same suffix is still rejected (`python/mpesa/requests_sync.py` `_url`).
+  These forms need a gateway/egress stack that routes them to the embedded
+  address to matter, and Daraja callback registration is itself the
+  control; they are recorded here so "identical blocked set" is never read
+  as covering them.
+- **`*.localhost` hosts (C12, aligned).** All three engines now reject
+  `*.localhost` names (any subdomain of `localhost`, after trailing-dot
+  stripping) alongside bare `localhost`, rather than only the exact name.
+  The same C12 pass closes TS `%2e`-suffixed hosts and makes Go/Python
+  block the `::ffff:0:a.b.c.d` embedded-v4 form like TypeScript. This is
+  an alignment, not a residual divergence.
 
 ## ResultCode " 0 " (padded-quoted) classification — no fixture
 

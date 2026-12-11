@@ -1,6 +1,6 @@
 # mpesa — M-Pesa Daraja SDK (Go engine)
 
-[![Go](https://img.shields.io/badge/Go-1.26.11+-00ADD8?logo=go)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
+[![Go](https://img.shields.io/badge/Go-1.26.12+-00ADD8?logo=go)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 [![version](https://img.shields.io/badge/version-0.12.1-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 A dependency-free Go client for the Safaricom **M-Pesa Daraja API** — standard
@@ -20,7 +20,7 @@ the [Python](https://pypi.org/project/mpesa-daraja-core/) and
 go get github.com/anthrodjear/mpesa-sdk/go
 ```
 
-Requires Go 1.26.11+ (the `go` directive in `go.mod` enforces it).
+Requires Go 1.26.12+ (the `go` directive in `go.mod` enforces it).
 
 ## Quick start
 
@@ -65,9 +65,9 @@ verdict arrives on your `CallBackURL` — or poll `STKQuery`. See
 
 `tokenOnFile`, `repo`, `events`, `enqueue`, `limiter`, `db`, `log`, `markPendingReconcile` and `client` are application code; credentials come from `mpesa.NewClientFromEnv()` — no key/secret/passkey literal anywhere.
 
-A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. Keep the established four-layer hierarchy intact — settle only via `STKQuery` bound to your stored `CheckoutRequestID`; gate the endpoint with `NewCallbackToken()`/`CallbackTokenEqual()`; bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route (`429` + `Retry-After`) and log **structured identifiers only** (`checkout_request_id`, result code, event key) — never full bodies, tokens or secrets.
+A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. Keep the established four-layer hierarchy intact — settle only via `STKQuery` bound to your stored `CheckoutRequestID`; gate the endpoint with `NewCallbackToken()` and the client-scoped `client.VerifyCallbackToken()` (the package-level `CallbackTokenEqual()` compares without emitting a security event); bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route per-IP **before** the token gate (`429` + `Retry-After`) and log **structured identifiers only** (`checkout_request_id`, result code, event key) — never full bodies, tokens or secrets.
 
-**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler method-gates, token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `ParseSTKCallback` only parses and validates.
+**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler method-gates, rate-limits per-IP **before** the token gate (cheap rejection first, so token probing is throttled too), token-gates via the client-scoped `client.VerifyCallbackToken` (so a mismatch emits a `callback_token_mismatch` security event), reads at most 1 MiB, parses via the client-scoped `client.ParseSTKCallback` (so a rejection emits `callback_parse_rejected`), persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `client.ParseSTKCallback` only parses and validates. **Storage:** never persist outbound `Password`/`SecurityCredential` values, and minimise + encrypt-at-rest any persisted raw callback body (it carries MSISDNs and receipts) — see ADR-010, "Credential & callback storage".
 
 ```go
 // tokenOnFile was generated with mpesa.NewCallbackToken() and stored with the order.
@@ -78,14 +78,14 @@ func stkCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	got := strings.TrimPrefix(r.URL.Path, "/mpesa/callback/")
-	if !mpesa.CallbackTokenEqual(tokenOnFile, got) {
-		http.NotFound(w, r) // identical answer for wrong and unknown paths
-		return
-	}
-	if !limiter.Allow(r.RemoteAddr) { // 5th control: route rate limit
+	if !limiter.Allow(r.RemoteAddr) { // 5th control FIRST: per-IP rate limit before the token gate
 		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(http.StatusTooManyRequests) // 429: over budget, retry later
+		return
+	}
+	got := strings.TrimPrefix(r.URL.Path, "/mpesa/callback/")
+	if !client.VerifyCallbackToken(tokenOnFile, got) { // client-scoped: emits callback_token_mismatch
+		http.NotFound(w, r) // identical answer for wrong and unknown paths
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20)) // 1 MiB cap
@@ -93,7 +93,7 @@ func stkCallback(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK) // always ACK Safaricom
 		return
 	}
-	res, err := mpesa.ParseSTKCallback(body)
+	res, err := client.ParseSTKCallback(body) // client-scoped: emits callback_parse_rejected
 	if err != nil || res == nil {
 		w.WriteHeader(http.StatusOK) // malformed: ACK, never 5xx
 		return
@@ -113,7 +113,7 @@ func stkCallback(w http.ResponseWriter, r *http.Request) {
 
 // --- app-side worker (runs after the 200 has been sent) ---
 func handleSTKEvent(ctx context.Context, key [3]string, raw []byte) {
-	res, err := mpesa.ParseSTKCallback(raw)
+	res, err := client.ParseSTKCallback(raw)
 	if err != nil || res == nil {
 		return
 	}

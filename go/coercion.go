@@ -36,11 +36,13 @@ func (f *FlexString) UnmarshalJSON(b []byte) error {
 	}
 	var num json.Number
 	if err := json.Unmarshal(b, &num); err == nil {
-		*f = FlexString(num.String())
+		*f = FlexString(dejunkBareNumber(num.String()))
 		return nil
 	}
 	if len(s) > 0 && (s[0] == '[' || s[0] == '{') {
-		return fmt.Errorf("mpesa: cannot parse %s as string", b)
+		// Length only, never the token: a coercion error must not echo a
+		// gateway-supplied value into caller logs.
+		return fmt.Errorf("mpesa: cannot parse value as string (%d bytes)", len(b))
 	}
 	*f = FlexString(s)
 	return nil
@@ -48,6 +50,32 @@ func (f *FlexString) UnmarshalJSON(b []byte) error {
 
 // String returns the coerced wire representation of the value.
 func (f FlexString) String() string { return string(f) }
+
+// maxExactIntegerFloat is 2^53, the largest magnitude at which every integer
+// is exactly representable in float64. Bare integral tokens beyond it keep
+// their wire spelling rather than a rounded de-junking.
+const maxExactIntegerFloat = 9007199254740992.0
+
+// dejunkBareNumber canonicalises a BARE JSON number token: an integral token
+// spellings like "0.0"/"1e2" collapse to "0"/"100" (Python coerce_str
+// parity), so a numeric ResultCode/ResponseCode classifies and compares the
+// same however Daraja spelled it. Quoted strings never reach here — they
+// keep their exact spelling — and non-integral or beyond-2^53 tokens also
+// keep theirs.
+func dejunkBareNumber(s string) string {
+	if !strings.ContainsAny(s, ".eE") {
+		return s
+	}
+	f, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || math.Abs(f) > maxExactIntegerFloat {
+		return s
+	}
+	v, cerr := floatToInt64(f)
+	if cerr != nil {
+		return s
+	}
+	return strconv.FormatInt(v, 10)
+}
 
 // FlexInt64 coerces JSON numbers or numeric strings into an int64. OAuth's
 // expires_in arrives as the STRING "3599" in official captures and as a bare
@@ -87,7 +115,8 @@ func (f *FlexInt64) UnmarshalJSON(b []byte) error {
 			*f = FlexInt64(v)
 			return nil
 		}
-		return fmt.Errorf("mpesa: cannot parse %s as integer", b)
+		// Length only, never the token (see FlexString).
+		return fmt.Errorf("mpesa: cannot parse value as integer (%d bytes)", len(b))
 	}
 	// Strict integer fast path for bare numbers.
 	if v, err := strconv.ParseInt(s, 10, 64); err == nil {
@@ -99,7 +128,7 @@ func (f *FlexInt64) UnmarshalJSON(b []byte) error {
 		*f = FlexInt64(v)
 		return nil
 	}
-	return fmt.Errorf("mpesa: cannot parse %s as integer", b)
+	return fmt.Errorf("mpesa: cannot parse value as integer (%d bytes)", len(b))
 }
 
 // maxExactInt64Float is the smallest float64 that is NOT a valid int64.
@@ -122,7 +151,7 @@ const maxExactInt64Float = 9223372036854775808.0
 // there is no rounding problem there.
 func floatToInt64(f float64) (int64, error) {
 	if math.IsNaN(f) || math.IsInf(f, 0) || f < math.MinInt64 || f >= maxExactInt64Float {
-		return 0, fmt.Errorf("mpesa: value %v is outside the int64 range", f)
+		return 0, fmt.Errorf("mpesa: value is outside the int64 range")
 	}
 	return int64(f), nil
 }
@@ -137,13 +166,13 @@ func floatToInt64(f float64) (int64, error) {
 func parseIntegralFloat(s string) (int64, error) {
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) {
-		return 0, fmt.Errorf("not an integral float: %q", s)
+		return 0, fmt.Errorf("not an integral float (%d bytes)", len(s))
 	}
 	// Range gate BEFORE the conversion: int64(f) for f >= 2^63 is
 	// implementation-defined and silently negative on amd64.
 	v, cerr := floatToInt64(f)
 	if cerr != nil {
-		return 0, fmt.Errorf("not an integral float: %q", s)
+		return 0, fmt.Errorf("not an integral float (%d bytes)", len(s))
 	}
 	// Precision gate: if the original string was an integer (no decimal
 	// point), verify the round-trip matches. This catches values like
@@ -151,7 +180,7 @@ func parseIntegralFloat(s string) (int64, error) {
 	// MinInt64, losing the fact they were out of range.
 	if !strings.Contains(s, ".") && !strings.Contains(s, "e") && !strings.Contains(s, "E") {
 		if strconv.FormatInt(v, 10) != s {
-			return 0, fmt.Errorf("not an integral float: %q", s)
+			return 0, fmt.Errorf("not an integral float (%d bytes)", len(s))
 		}
 	}
 	return v, nil

@@ -27,6 +27,7 @@
 package mpesa
 
 import (
+	"fmt"
 	"math"
 	"strconv"
 	"sync"
@@ -256,6 +257,13 @@ func itoaKes(v int64) string {
 // Kept separate from the daily check so the per-transaction gate is available
 // to ValidateWithLimits without a Client (and hence without TrackDaily state).
 func checkPerTransaction(service Service, amount int64, limits ServiceLimits) error {
+	// C5: unconditional 10^12 magnitude guard (Py/TS parity via
+	// maxCallbackAmount). It runs BEFORE the configurable ceiling so even
+	// an explicit unlimited (0/negative) ceiling cannot admit a magnitude
+	// the money paths refuse everywhere else.
+	if amount > maxCallbackAmount {
+		return fmt.Errorf("mpesa: %s Amount %d exceeds the maximum supported amount %d KES", service, amount, maxCallbackAmount)
+	}
 	if max, ok := limits.ceiling(limits.MaxPerTransaction); ok && amount > max {
 		return &LimitError{
 			Service:    string(service),

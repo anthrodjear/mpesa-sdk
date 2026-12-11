@@ -44,7 +44,7 @@ import { createHash } from "node:crypto";
 import { Config, ConfigError, Environment, normalizeBaseUrl } from "./config.js";
 import {
   MpesaError,
-  decodeJsonObject,
+  stripRenderControls,
   tryDecodeJsonObject,
   type ErrorLogger,
 } from "./errors.js";
@@ -90,6 +90,11 @@ import {
   emitSecurityEvent,
   securityAmountBucket,
   decodeQRCodeResponse,
+  decodeSTKPushResponse,
+  decodeSTKQueryResponse,
+  decodeConversationResponse,
+  decodeC2BAckResponse,
+  decodeBillAckResponse,
 } from "./types.js";
 // Re-exported so consumers of client.js (and the package barrel in index.ts,
 // which already re-exports MpesaClientOptions from here) can name the sink
@@ -333,7 +338,9 @@ const B2B_COMMANDS = new Set<string>([
 // ─── Validation helpers ───────────────────────────────────────────────────────
 
 function requireNonEmpty(field: string, value: string): void {
-  if (value.trim().length === 0) {
+  // typeof guard: an untyped-JS missing field must raise this field-named
+  // error, not a raw TypeError from `.trim()` on undefined.
+  if (typeof value !== "string" || value.trim().length === 0) {
     throw new Error(`mpesa: ${field} is required`);
   }
 }
@@ -355,6 +362,9 @@ function isPrintableUnicode(value: string): boolean {
 
 /** Printable, length-capped identifier (Python `_printable` parity). */
 function requirePrintableMaxLen(field: string, value: string, max: number): void {
+  if (typeof value !== "string") {
+    throw new Error(`mpesa: ${field} is required`);
+  }
   if (!isPrintableUnicode(value)) {
     throw new Error(`mpesa: ${field} contains non-printable characters`);
   }
@@ -376,7 +386,7 @@ function requirePrintableMaxLenIfSet(
   value: string | undefined,
   max: number,
 ): void {
-  if (value === undefined || value.trim().length === 0) return;
+  if (value === undefined || (typeof value === "string" && value.trim().length === 0)) return;
   requirePrintableMaxLen(field, value, max);
 }
 
@@ -627,6 +637,17 @@ function requireURLInner(field: string, value: string, requireHttps = false): vo
   if (authority.includes("@") || u.username !== "" || u.password !== "") {
     throw new Error(`mpesa: ${field} must not contain embedded credentials`);
   }
+  // C12: a %-encoded dot (%2e) inside the RAW host — "example.com%2e",
+  // "example%2ecom" — is a disguised host spelling: WHATWG percent-decodes
+  // it to a dot and the result reduces to an ordinary valid (or blocked)
+  // host, so judging only the decoded hostname lets the disguise through.
+  // Reject it at the raw-authority layer (path/query percents unaffected).
+  if (!authority.startsWith("[")) {
+    const rawHostOnly = authority.split(":")[0] ?? "";
+    if (/%2e/i.test(rawHostOnly)) {
+      throw new Error(`mpesa: ${field} must have a valid host`);
+    }
+  }
   const rawHost = u.hostname;
   if (!rawHost) {
     throw new Error(`mpesa: ${field} must have a non-empty host`);
@@ -634,7 +655,15 @@ function requireURLInner(field: string, value: string, requireHttps = false): vo
   let host = rawHost.toLowerCase();
   if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
   const zoneIdx = host.indexOf("%");
-  if (zoneIdx !== -1) host = host.slice(0, zoneIdx);
+  if (zoneIdx !== -1) {
+    // Zone-ids exist only on IPv6 literals ("fe80::1%eth0"). On any other
+    // host a "%" can only be a disguise that the slice below would reduce
+    // to a valid-looking host (the example.com%2e class) — fail closed.
+    if (!host.includes(":")) {
+      throw new Error(`mpesa: ${field} must have a valid host`);
+    }
+    host = host.slice(0, zoneIdx);
+  }
   // Strip the DNS root label ONCE, before EVERY check below. The root
   // label is optional in DNS ("localhost." IS "localhost"), so a host is
   // judged by its VALUE, never by its spelling. Doing this only inside
@@ -651,7 +680,10 @@ function requireURLInner(field: string, value: string, requireHttps = false): vo
   if (host === "") {
     throw new Error(`mpesa: ${field} must have a valid host`);
   }
-  if (host === "localhost") {
+  if (host === "localhost" || host.endsWith(".localhost")) {
+    // C12: *.localhost resolves to loopback on common resolvers (RFC 6761
+    // safe-halting aside, browsers/OS resolvers map it locally) — same
+    // refusal as the bare name, at any depth.
     throw new Error(`mpesa: ${field} must not point to localhost`);
   }
   // Numeric-host normalization (inet_aton parity with the Go/Python fixes):
@@ -772,7 +804,7 @@ function assertCanonicalAmountPayload(payload: unknown): void {
 }
 
 function requireLengthRange(field: string, value: string, min: number, max: number): void {
-  const n = [...value.trim()].length;
+  const n = typeof value === "string" ? [...value.trim()].length : 0;
   if (n < min || n > max) {
     throw new Error(`mpesa: ${field} must be ${min}-${max} characters, got ${n}`);
   }
@@ -790,7 +822,7 @@ function requireLengthRange(field: string, value: string, min: number, max: numb
  * @returns The trimmed wire value (what actually goes on the request).
  */
 function requireShortcode(field: string, value: string): string {
-  const v = (value || "").trim();
+  const v = typeof value === "string" ? value.trim() : "";
   if (!/^\d{5,10}$/.test(v)) {
     throw v === ""
       ? new Error(`mpesa: ${field} is required`)
@@ -1282,12 +1314,12 @@ export class MpesaClient {
    *   injectable). After a private clear, a subsequent use would mint a
    *   fresh bearer — but a closed client dispatches nothing.
    *
-   * **In-flight OAuth residual:** `close()` does NOT cancel an OAuth
-   * refresh already in flight. A `_doRefresh` that has already started
-   * may still COMMIT after the clear — re-caching a token and bumping
-   * `_generation` on a private manager (or refreshing a shared one)
-   * after `clear()`. That re-cached token is never USED by this closed
-   * client, which dispatches nothing further.
+   * **In-flight OAuth guard:** `close()` does NOT cancel an OAuth refresh
+   * already in flight, but `clear()` bumps the manager's clear epoch, so
+   * that refresh's commit is refused (no cache write, no generation bump).
+   * Its pre-close awaiters still receive their snapshot, which the
+   * pre-dispatch guards above then refuse — the closed client dispatches
+   * nothing further and no re-mint is issued after close.
    *
    * `close()` is idempotent: a second call is a no-op.
    */
@@ -1322,7 +1354,7 @@ export class MpesaClient {
    */
   toJSON(): { environment: string; timeout: number } {
     return {
-      environment: this._config.environment.name,
+      environment: stripRenderControls(this._config.environment.name),
       timeout: this._timeoutMs,
     };
   }
@@ -1337,7 +1369,9 @@ export class MpesaClient {
    * ```
    */
   toString(): string {
-    return `MpesaClient(${this._config.environment.name}, timeout=${this._timeoutMs})`;
+    return stripRenderControls(
+      `MpesaClient(${this._config.environment.name}, timeout=${this._timeoutMs})`,
+    );
   }
 
   /**
@@ -1827,6 +1861,15 @@ export class MpesaClient {
       );
     }
     requirePositiveInt("Amount", r.amount);
+    // Field-named guards before the phone normalizer: an untyped-JS caller
+    // omitting either phone field gets "PartyA/PhoneNumber is required",
+    // never a raw TypeError from inside normalizePhone.
+    if (typeof r.partyA !== "string" || r.partyA.trim().length === 0) {
+      throw new Error("mpesa: PartyA is required");
+    }
+    if (typeof r.phoneNumber !== "string" || r.phoneNumber.trim().length === 0) {
+      throw new Error("mpesa: PhoneNumber is required");
+    }
     r.partyA = normalizePhone(r.partyA);
     r.phoneNumber = normalizePhone(r.phoneNumber);
     this._requireURL("CallBackURL", r.callBackURL);
@@ -1871,7 +1914,7 @@ export class MpesaClient {
     return this._post(
       STK_PUSH_PATH,
       payload,
-      (body) => decodeJsonObject<STKPushResponse>(body, STK_PUSH_PATH),
+      (body) => decodeSTKPushResponse(body, STK_PUSH_PATH),
       { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
@@ -1947,12 +1990,12 @@ export class MpesaClient {
       BusinessShortCode: effectiveShortcode,
     };
 
-    return this._post(STK_QUERY_PATH, payload, (body) => {
-      const parsed = decodeJsonObject<STKQueryResponse>(body, STK_QUERY_PATH);
-      // Normalize the string|number wire trap to string (parseAsyncResult
-      // pattern) so callers always observe `ResultCode: string`.
-      return { ...parsed, ResultCode: String(parsed.ResultCode ?? "") };
-    }, { ...(r.signal !== undefined && { signal: r.signal }) });
+    // decodeSTKQueryResponse coerces every present scalar (ResultCode
+    // included) through coerceWireString, so callers always observe
+    // `ResultCode: string` regardless of the wire spelling.
+    return this._post(STK_QUERY_PATH, payload, (body) =>
+      decodeSTKQueryResponse(body, STK_QUERY_PATH),
+    { ...(r.signal !== undefined && { signal: r.signal }) });
   }
 
   /**
@@ -1998,6 +2041,9 @@ export class MpesaClient {
     // parity) — overlong ids are rejected by the gateway with
     // 500.002.1001, so fail fast here instead.
     requireLengthRange("OriginatorConversationID", r.originatorConversationID, 1, 19);
+    if (!r.commandID) {
+      throw new Error("mpesa: CommandID is required");
+    }
     if (!B2C_COMMANDS.has(r.commandID.value)) {
       throw new Error(
         `mpesa: B2C CommandID ${JSON.stringify(r.commandID.value)} not in {SalaryPayment, BusinessPayment, PromotionPayment}`,
@@ -2009,8 +2055,14 @@ export class MpesaClient {
     // transaction / 500_000 per day; approved-tier merchants raise via
     // Config limits).
     requireMinInt("B2C Amount", r.amount, 10);
-    requireNonEmpty("PartyA", r.partyA);
+    // C6: PartyA is the paying shortcode — same 5–10 digit shape gate as
+    // B2B/Bill (returns the trimmed wire value).
+    r.partyA = requireShortcode("PartyA", r.partyA);
     r.partyB = normalizePhone(r.partyB);
+    // C6+C7: trim first (the trimmed value is what is validated AND sent),
+    // printable gate, then the trimmed-length range.
+    r.remarks = (typeof r.remarks === "string" ? r.remarks : "").trim();
+    requirePrintableMaxLen("Remarks", r.remarks, 100);
     requireLengthRange("Remarks", r.remarks, 2, 100);
     this._requireURL("QueueTimeOutURL", r.queueTimeOutURL);
     this._requireURL("ResultURL", r.resultURL);
@@ -2041,7 +2093,7 @@ export class MpesaClient {
       payload,
       (body) =>
         ackWithOriginator(
-          decodeJsonObject<ConversationResponse>(body, B2C_PATH),
+          decodeConversationResponse(body, B2C_PATH),
           r.originatorConversationID,
         ),
       { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
@@ -2096,6 +2148,9 @@ export class MpesaClient {
     // `requireMaxLenIfSet` / Python `_printable(..., 12)` parity).
     requirePrintableMaxLenIfSet("SenderIdentifierType", r.senderIdentifierType, 12);
     requirePrintableMaxLenIfSet("ReceiverIdentifierType", r.receiverIdentifierType, 12);
+    if (!r.commandID) {
+      throw new Error("mpesa: CommandID is required");
+    }
     if (!B2B_COMMANDS.has(r.commandID.value)) {
       throw new Error(
         `mpesa: B2B CommandID ${JSON.stringify(r.commandID.value)} not in {BusinessPayBill, BusinessBuyGoods}`,
@@ -2140,7 +2195,7 @@ export class MpesaClient {
       payload,
       (body) =>
         ackWithOriginator(
-          decodeJsonObject<ConversationResponse>(body, B2B_PATH),
+          decodeConversationResponse(body, B2B_PATH),
           r.originatorConversationID,
         ),
       { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
@@ -2188,6 +2243,9 @@ export class MpesaClient {
     // Identifier types: same "capped only when set" rule as b2bPayment.
     requirePrintableMaxLenIfSet("SenderIdentifierType", r.senderIdentifierType, 12);
     requirePrintableMaxLenIfSet("ReceiverIdentifierType", r.receiverIdentifierType, 12);
+    if (!r.commandID) {
+      throw new Error("mpesa: CommandID is required");
+    }
     if (r.commandID.value !== CommandID.TaxRemittance.value) {
       throw new Error("mpesa: TaxRemittance CommandID must be TaxRemittance");
     }
@@ -2242,7 +2300,7 @@ export class MpesaClient {
       payload,
       (body) =>
         ackWithOriginator(
-          decodeJsonObject<ConversationResponse>(body, TAX_REMITTANCE_PATH),
+          decodeConversationResponse(body, TAX_REMITTANCE_PATH),
           r.originatorConversationID,
         ),
       { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
@@ -2293,7 +2351,11 @@ export class MpesaClient {
     }
     requireNonEmpty("Initiator", r.initiator);
     requireNonEmpty("SecurityCredential", r.securityCredential);
-    requireNonEmpty("PartyA", r.partyA);
+    // C6: PartyA is an organization shortcode — 5–10 digit shape gate.
+    const partyA = requireShortcode("PartyA", r.partyA);
+    // C6+C7: trimmed remarks are validated (printable + range) and sent.
+    r.remarks = (typeof r.remarks === "string" ? r.remarks : "").trim();
+    requirePrintableMaxLen("Remarks", r.remarks, 100);
     requireLengthRange("Remarks", r.remarks, 1, 100);
     this._requireURL("ResultURL", r.resultURL);
     this._requireURL("QueueTimeOutURL", r.queueTimeOutURL);
@@ -2306,7 +2368,7 @@ export class MpesaClient {
       Initiator: r.initiator,
       SecurityCredential: r.securityCredential,
       CommandID: commandID,
-      PartyA: r.partyA,
+      PartyA: partyA,
       IdentifierType: identifierType,
       ResultURL: r.resultURL,
       QueueTimeOutURL: r.queueTimeOutURL,
@@ -2326,7 +2388,7 @@ export class MpesaClient {
     }
 
     return this._post(TX_STATUS_PATH, payload, (body) =>
-      decodeJsonObject<ConversationResponse>(body, TX_STATUS_PATH),
+      decodeConversationResponse(body, TX_STATUS_PATH),
       { ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
@@ -2370,6 +2432,9 @@ export class MpesaClient {
     requireNonEmpty("TransactionID", r.transactionID);
     requirePositiveInt("Amount", r.amount);
     requireNonEmpty("ReceiverParty", r.receiverParty);
+    // C6+C7: trimmed remarks are validated (printable + range) and sent.
+    r.remarks = (typeof r.remarks === "string" ? r.remarks : "").trim();
+    requirePrintableMaxLen("Remarks", r.remarks, 100);
     requireLengthRange("Remarks", r.remarks, 2, 100);
     this._requireURL("ResultURL", r.resultURL);
     this._requireURL("QueueTimeOutURL", r.queueTimeOutURL);
@@ -2395,7 +2460,7 @@ export class MpesaClient {
     return this._post(
       REVERSAL_PATH,
       payload,
-      (body) => decodeJsonObject<ConversationResponse>(body, REVERSAL_PATH),
+      (body) => decodeConversationResponse(body, REVERSAL_PATH),
       { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
@@ -2432,7 +2497,11 @@ export class MpesaClient {
     }
     requireNonEmpty("Initiator", r.initiator);
     requireNonEmpty("SecurityCredential", r.securityCredential);
-    requireNonEmpty("PartyA", r.partyA);
+    // C6: PartyA is an organization shortcode — 5–10 digit shape gate.
+    r.partyA = requireShortcode("PartyA", r.partyA);
+    // C6+C7: trimmed remarks are validated (printable + range) and sent.
+    r.remarks = (typeof r.remarks === "string" ? r.remarks : "").trim();
+    requirePrintableMaxLen("Remarks", r.remarks, 100);
     requireLengthRange("Remarks", r.remarks, 1, 100);
     this._requireURL("QueueTimeOutURL", r.queueTimeOutURL);
     this._requireURL("ResultURL", r.resultURL);
@@ -2453,7 +2522,7 @@ export class MpesaClient {
     };
 
     return this._post(ACCOUNT_BALANCE_PATH, payload, (body) =>
-      decodeJsonObject<ConversationResponse>(body, ACCOUNT_BALANCE_PATH),
+      decodeConversationResponse(body, ACCOUNT_BALANCE_PATH),
       { ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
@@ -2486,6 +2555,9 @@ export class MpesaClient {
     // `c2bResponseTypes` / Python `rt not in (Completed, Cancelled)`
     // parity): silently remapping them sent a wire value the caller never
     // asked for, so the alias is now a loud local failure instead.
+    if (!r.responseType) {
+      throw new Error("mpesa: ResponseType is required");
+    }
     if (
       r.responseType.value !== "Completed" &&
       r.responseType.value !== "Cancelled"
@@ -2506,7 +2578,7 @@ export class MpesaClient {
     };
 
     return this._post(C2B_REGISTER_PATH, payload, (body) =>
-      decodeJsonObject<C2BAckResponse>(body, C2B_REGISTER_PATH),
+      decodeC2BAckResponse(body, C2B_REGISTER_PATH),
       { ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
@@ -2534,6 +2606,9 @@ export class MpesaClient {
     if (!r.shortCode) r.shortCode = this._config.shortcode;
 
     // Validate
+    if (!r.commandID) {
+      throw new Error("mpesa: CommandID is required");
+    }
     if (
       r.commandID.value !== TransactionType.BillPayGoods.value &&
       r.commandID.value !== TransactionType.BillPayGoodsGoods.value
@@ -2566,7 +2641,7 @@ export class MpesaClient {
     return this._post(
       C2B_SIMULATE_PATH,
       payload,
-      (body) => decodeJsonObject<C2BAckResponse>(body, C2B_SIMULATE_PATH),
+      (body) => decodeC2BAckResponse(body, C2B_SIMULATE_PATH),
       { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
@@ -2650,7 +2725,7 @@ export class MpesaClient {
     return this._post(
       BILL_REGISTER_PATH,
       payload,
-      (body) => decodeJsonObject<BillAckResponse>(body, BILL_REGISTER_PATH),
+      (body) => decodeBillAckResponse(body, BILL_REGISTER_PATH),
       { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
@@ -2689,7 +2764,7 @@ export class MpesaClient {
     return this._post(
       BILL_QUERY_PATH,
       payload,
-      (body) => decodeJsonObject<BillAckResponse>(body, BILL_QUERY_PATH),
+      (body) => decodeBillAckResponse(body, BILL_QUERY_PATH),
       { ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
@@ -2699,7 +2774,9 @@ export class MpesaClient {
    *
    * Every field beyond `shortCode`/`billRefNumber` is OPTIONAL and an
    * omitted one is OMITTED from the wire payload, not sent as
-   * zero/empty — partial updates are the point of the endpoint. A
+   * zero/empty — partial updates are the point of the endpoint. An
+   * `amount` of `0` counts as unset exactly like an omitted one (Go/Py
+   * parity, C8): it is neither validated, charged to limits, nor sent. A
    * WHITESPACE-ONLY `expiryDate`/`callBackURL` counts as unset (Go/Python
    * blank-and-omit parity): no validation error and no wire key.
    * `shortCode` ← config shortcode when empty.
@@ -2724,7 +2801,8 @@ export class MpesaClient {
     r.shortCode = requireShortcode("ShortCode", r.shortCode);
     requireNonEmpty("BillRefNumber", r.billRefNumber);
     requirePrintableMaxLen("BillRefNumber", r.billRefNumber, 32);
-    if (r.amount !== undefined) requirePositiveInt("Amount", r.amount);
+    // C8: amount 0 = unset (omitted below), never a validation failure.
+    if (r.amount !== undefined && r.amount !== 0) requirePositiveInt("Amount", r.amount);
     // Go/Python BLANK-AND-OMIT parity: a whitespace-only optional counts as
     // UNSET, not as a malformed value — skip validation and leave it out of
     // the wire payload below. A genuinely supplied value still gets the
@@ -2747,7 +2825,7 @@ export class MpesaClient {
     // has nothing to spend, and the daily accumulator cannot add
     // `undefined`.
     let rollbackDaily: () => void = () => {};
-    if (r.amount !== undefined) {
+    if (r.amount !== undefined && r.amount !== 0) {
       rollbackDaily = this._enforceLimits("bill", r.amount);
     }
 
@@ -2756,7 +2834,7 @@ export class MpesaClient {
       ShortCode: r.shortCode,
       BillRefNumber: r.billRefNumber,
     };
-    if (r.amount !== undefined) {
+    if (r.amount !== undefined && r.amount !== 0) {
       payload["Amount"] = r.amount;
     }
     if (r.expiryDate?.trim()) {
@@ -2777,7 +2855,7 @@ export class MpesaClient {
     return this._post(
       BILL_UPDATE_PATH,
       payload,
-      (body) => decodeJsonObject<BillAckResponse>(body, BILL_UPDATE_PATH),
+      (body) => decodeBillAckResponse(body, BILL_UPDATE_PATH),
       { onTransportError: rollbackDaily, ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
@@ -2816,7 +2894,7 @@ export class MpesaClient {
     return this._post(
       BILL_DELETE_PATH,
       payload,
-      (body) => decodeJsonObject<BillAckResponse>(body, BILL_DELETE_PATH),
+      (body) => decodeBillAckResponse(body, BILL_DELETE_PATH),
       { ...(r.signal !== undefined && { signal: r.signal }) },
     );
   }
@@ -2844,19 +2922,22 @@ export class MpesaClient {
     requireNonEmpty("MerchantName", r.merchantName);
     requireNonEmpty("RefNo", r.refNo);
     requirePositiveInt("Amount", r.amount);
+    if (!r.trxCode) {
+      throw new Error("mpesa: TrxCode is required");
+    }
     if (!QR_TRX_CODES.has(r.trxCode.value)) {
       throw new Error(
         `mpesa: TrxCode ${JSON.stringify(r.trxCode.value)} not in {BG, WA, PB, SM, SB}`,
       );
     }
-    const cpi = r.cpi.trim();
+    const cpi = typeof r.cpi === "string" ? r.cpi.trim() : "";
     if (cpi.length < 5 || cpi.length > 12) {
       throw new Error(`mpesa: CPI ${JSON.stringify(cpi)} must be 5-12 digits`);
     }
     if (!/^\d+$/.test(cpi)) {
       throw new Error(`mpesa: CPI ${JSON.stringify(cpi)} must be digits only`);
     }
-    const size = r.size.trim();
+    const size = typeof r.size === "string" ? r.size.trim() : "";
     // STRICT canonical gate: `parseInt("300px", 10)` is 300 and
     // `parseInt("3.5", 10)` is 3, so a numeric parse alone let malformed
     // strings reach the gateway (which echoes Size into logs). Allow an
@@ -2864,6 +2945,11 @@ export class MpesaClient {
     // carries this VALIDATED value, never the caller's raw input.
     if (!/^\d+$/.test(size) || Number(size) <= 0) {
       throw new Error(`mpesa: Size ${JSON.stringify(size)} must be a positive integer`);
+    }
+    // C6: cap the digit run at 12 — a longer run is a malformed Size no
+    // QR payload can carry, rejected locally with a length-only message.
+    if (size.length > 12) {
+      throw new Error(`mpesa: Size must be 1-12 digits (got ${size.length} digits)`);
     }
     r.cpi = cpi;
     r.size = size;

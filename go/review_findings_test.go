@@ -315,7 +315,7 @@ func TestIdentifierTypeAllowlistFailsClosed(t *testing.T) {
 					t.Errorf("%s %q accepted, want allowlist rejection", tc.name, bad)
 					continue
 				}
-				want := fmt.Sprintf("mpesa: %s %q not in {%s}", tc.field, bad, tc.valid)
+				want := fmt.Sprintf("mpesa: %s not in {%s} (got %d bytes)", tc.field, tc.valid, len(bad))
 				if err.Error() != want {
 					t.Errorf("%s %q error:\n got %q\nwant %q", tc.name, bad, err.Error(), want)
 				}

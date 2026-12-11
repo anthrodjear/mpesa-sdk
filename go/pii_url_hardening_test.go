@@ -435,7 +435,7 @@ func TestScalarCaps(t *testing.T) {
 	}
 
 	async := []byte(`{"Result":{"ResultType":0,"ResultCode":0,"ResultDesc":"` + long +
-		`","OriginatorConversationID":"o","ConversationID":"c"}}`)
+		`","OriginatorConversationID":"o","ConversationID":"c","TransactionID":"t"}}`)
 	a, err := ParseAsyncResultBody(async)
 	if err != nil {
 		t.Fatalf("ParseAsyncResultBody: %v", err)

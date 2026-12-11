@@ -143,14 +143,17 @@ func (r STKCallbackResult) LogSafe() map[string]any {
 
 // SafeMetadataMap is the log-safe form of MetadataMap: the same flattened,
 // first-wins values with every MSISDN and receipt-like token replaced by
-// [REDACTED]. MetadataMap itself stays raw for callers that display wire
-// values to an authorised operator; this is the form for logs and errors.
+// [REDACTED] — in KEYS as well as values, recursively through decoded
+// containers (see scrubPIIValue). MetadataMap itself stays raw for callers
+// that display wire values to an authorised operator; this is the form for
+// logs and errors.
 func (r STKCallbackResult) SafeMetadataMap() map[string]any {
 	md := r.MetadataMap()
+	out := make(map[string]any, len(md))
 	for k, v := range md {
-		md[k] = scrubPIIValue(v)
+		out[scrubPII(k)] = scrubPIIValue(v)
 	}
-	return md
+	return out
 }
 
 func (r STKCallbackResult) metadataItems() []MetadataItem {
@@ -289,8 +292,81 @@ func (r *STKCallbackResult) normalizeCallbackIDs() {
 	r.ResultCode = FlexString(strings.TrimSpace(r.ResultCode.String()))
 }
 
+// stkScalarKeys are the four wire scalars every real Daraja callback
+// carries (Python StkCallbackResult.from_json parity).
+var stkScalarKeys = []string{"MerchantRequestID", "CheckoutRequestID", "ResultCode", "ResultDesc"}
+
+// missingExactKeys names every key in keys absent from obj (exact case).
+func missingExactKeys(obj map[string]json.RawMessage, keys []string) []string {
+	var missing []string
+	for _, k := range keys {
+		if _, ok := obj[k]; !ok {
+			missing = append(missing, k)
+		}
+	}
+	return missing
+}
+
+// caseVariantScalars names every scalar that ALSO appears under a
+// case-variant key. encoding/json matches struct fields case-insensitively,
+// so without this probe a "resultcode" spelling decodes silently into
+// ResultCode — a shape Python (exact dict keys) refuses.
+func caseVariantScalars(obj map[string]json.RawMessage, keys []string) []string {
+	var variants []string
+	for _, k := range keys {
+		for present := range obj {
+			if present != k && strings.EqualFold(present, k) {
+				variants = append(variants, k)
+				break
+			}
+		}
+	}
+	return variants
+}
+
+// probeSTKCallbackInner resolves the inner outcome object's exact-case keys
+// BEFORE the typed decode, mirroring the async wrapper probe: Go's
+// case-insensitive field matching cannot be trusted to enforce the wire
+// shape. ok=false means "not probed" (unparseable or non-object shapes) and
+// the legacy decode below owns the error. envelope=true with inner=nil
+// means a Body object without stkCallback. variant names the wrapper key
+// ("Body" or "stkCallback") that appeared under a case-variant spelling —
+// Go's union decode would let the LAST such key win, so a variant beside
+// (or instead of) the exact key must reject outright.
+func probeSTKCallbackInner(body []byte) (inner map[string]json.RawMessage, envelope bool, variant string, ok bool) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(body, &top); err != nil {
+		return nil, false, "", false
+	}
+	if len(caseVariantScalars(top, []string{"Body"})) > 0 {
+		return nil, false, "Body", true
+	}
+	if rawBody, hasBody := top["Body"]; hasBody {
+		var bodyObj map[string]json.RawMessage
+		if err := json.Unmarshal(rawBody, &bodyObj); err != nil {
+			return nil, false, "", false
+		}
+		if len(caseVariantScalars(bodyObj, []string{"stkCallback"})) > 0 {
+			return nil, true, "stkCallback", true
+		}
+		rawInner, hasInner := bodyObj["stkCallback"]
+		if !hasInner {
+			return nil, true, "", true
+		}
+		var innerObj map[string]json.RawMessage
+		if err := json.Unmarshal(rawInner, &innerObj); err != nil {
+			return nil, false, "", false
+		}
+		return innerObj, true, "", true
+	}
+	if len(top) == 0 {
+		return nil, false, "", false // {} / null: legacy path owns the message
+	}
+	return top, false, "", true
+}
+
 // ParseSTKCallback decodes a raw callback POST body into its outcome,
-// accepting EITHER Safaricom's full envelope {"Body":{"stkCallback":…}}
+// accepting EITHER Safaricom's full envelope {"Body":{"stkCallback":{…}}}
 // OR a bare stkCallback result object (fixtures, replayed captures).
 // Shape problems are loud errors; absent CallbackMetadata stays tolerated —
 // read values defensively via MetadataMap. Bodies carry NO signature: cap
@@ -299,16 +375,41 @@ func (r *STKCallbackResult) normalizeCallbackIDs() {
 // it is NOT origin authentication; settle via STKQuery before any
 // irreversible action.
 //
-// Both shapes are decoded in ONE pass via a union struct. The former two-pass
-// approach decoded a bare body once into an envelope probe (scanning all of it
-// only to find no Body key) and then again into the bare shape — a full second
-// scan of the body (+71% CPU at 1 MiB). On the rare decode-error path the old
-// cheap envelope probe is replayed so both prior outcomes are preserved: a
-// valid envelope still wins, and error text keeps its original stage
-// attribution. Valid callbacks never reach that path.
+// Decode runs in two stages on EVERY valid callback: (1) the exact-case
+// probe above resolves the inner object's keys (top-level / Body /
+// stkCallback maps) and enforces the wrapper and four-scalar rules Go's
+// case-insensitive struct matching cannot; (2) one union decode handles
+// either shape. The probe's extra passes are bounded by the same 1 MiB
+// body cap, and callbacks are a low-frequency ingestion path, so the
+// cost is accepted for exact-case correctness. On the rare decode-error
+// path the old envelope probe is replayed so both prior outcomes are
+// preserved: a valid envelope still wins, and error text keeps its
+// original stage attribution.
+
 func ParseSTKCallback(body []byte) (*STKCallbackResult, error) {
 	if len(body) > maxCallbackBodyBytes {
 		return nil, fmt.Errorf("mpesa: callback body too large (%d bytes, max %d)", len(body), maxCallbackBodyBytes)
+	}
+	// C1: require all four scalars under exact-case keys (probe before
+	// decode). An empty inner envelope, a missing scalar, or a case-variant
+	// key rejects fail-closed, matching Python/TypeScript.
+	if inner, envelope, variant, probed := probeSTKCallbackInner(body); probed {
+		if variant != "" {
+			return nil, fmt.Errorf("mpesa: unexpected stk callback shape: "+
+				"case-variant key for %s", variant)
+		}
+		if envelope && inner == nil {
+			return nil, fmt.Errorf("mpesa: unexpected stk callback shape: " +
+				"missing Body.stkCallback")
+		}
+		if variants := caseVariantScalars(inner, stkScalarKeys); len(variants) > 0 {
+			return nil, fmt.Errorf("mpesa: unexpected stk callback shape: "+
+				"case-variant key for %s", strings.Join(variants, ", "))
+		}
+		if missing := missingExactKeys(inner, stkScalarKeys); len(missing) > 0 {
+			return nil, fmt.Errorf("mpesa: unexpected stk callback shape: "+
+				"missing %s", strings.Join(missing, ", "))
+		}
 	}
 	var union struct {
 		Body *struct {

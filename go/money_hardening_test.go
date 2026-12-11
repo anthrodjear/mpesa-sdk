@@ -129,8 +129,8 @@ func TestSTKCallbackAmountRejectsMissingAmount(t *testing.T) {
 		name    string
 		payload string
 	}{
-		{"no metadata", `{"Body":{"stkCallback":{"CheckoutRequestID":"ws_CO_1","ResultCode":0}}}`},
-		{"other key only", `{"Body":{"stkCallback":{"CheckoutRequestID":"ws_CO_1","ResultCode":0,` +
+		{"no metadata", `{"Body":{"stkCallback":{"MerchantRequestID":"m","CheckoutRequestID":"ws_CO_1","ResultCode":0,"ResultDesc":"ok"}}}`},
+		{"other key only", `{"Body":{"stkCallback":{"MerchantRequestID":"m","CheckoutRequestID":"ws_CO_1","ResultCode":0,"ResultDesc":"ok",` +
 			`"CallbackMetadata":{"Item":[{"Name":"Receipt","Value":"ABC"}]}}}}`},
 	}
 	for _, tc := range cases {
@@ -175,7 +175,7 @@ func TestSTKCallbackAmountRejectsDuplicateMetadata(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			payload := []byte(`{"Body":{"stkCallback":{"CheckoutRequestID":"ws_CO_1","ResultCode":0,` +
+			payload := []byte(`{"Body":{"stkCallback":{"MerchantRequestID":"m","CheckoutRequestID":"ws_CO_1","ResultCode":0,"ResultDesc":"ok",` +
 				`"CallbackMetadata":{"Item":[` + tc.item + `]}}}}`)
 			res, err := ParseSTKCallback(payload)
 			if err != nil {

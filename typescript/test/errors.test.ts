@@ -621,5 +621,96 @@ describe("MpesaError — separator tolerance on the caller-facing surfaces", () 
 });
 
 // ---------------------------------------------------------------------------
+// C11 separator grammar: sep* (zero or more) between ANY digits — including
+// inside the 254/+254/0 prefixes — plus U+2013/U+2014/U+2060/U+FEFF in the
+// separator class. Safe values (timestamps, shortcodes, dotted error codes)
+// must still survive byte-for-byte.
+// ---------------------------------------------------------------------------
+
+describe("scrubPiiFromMessage — C11 sep* grammar and extended separators", () => {
+  const MSISDN = "254712345678";
+
+  it("masks MSISDNs split by en/em dashes, word joiner and BOM", () => {
+    for (const token of [
+      "2547\u201305912645", // en dash U+2013
+      "2547\u201405912645", // em dash U+2014
+      "2547\u206005912645", // word joiner U+2060
+      "2547\ufeff05912645", // BOM / zero-width no-break space U+FEFF
+    ]) {
+      const scrubbed = scrubPiiFromMessage(`payer ${token} end`);
+      expect(scrubbed, token).toBe("payer [REDACTED] end");
+      expect(scrubbed, token).not.toContain(MSISDN);
+    }
+  });
+
+  it("masks MSISDNs split inside the prefix and by runs of separators", () => {
+    for (const token of [
+      "25 47 05912645", // split inside 254
+      "2 5 4 7 05912645", // every prefix digit separated
+      "25--4705912645", // sep* run inside the prefix
+      "+ 2547 05912645", // separator after +
+      "0\u2014\u2014712345678", // sep* run between 0 and the 7
+      "2547  05912645", // double space inside the subscriber part
+    ]) {
+      const scrubbed = scrubPiiFromMessage(`payer ${token} end`);
+      expect(scrubbed, token).toContain("[REDACTED]");
+      expect(scrubbed, token).not.toContain("254705912645");
+      expect(scrubbed, token).not.toContain("0712345678");
+    }
+  });
+
+  it("masks receipts split by the extended separators", () => {
+    expect(scrubPiiFromMessage("NLJ7\u2014RT61SV")).toBe("[REDACTED]");
+    expect(scrubPiiFromMessage("NLJ7\u2013RT61SV")).toBe("[REDACTED]");
+    expect(scrubPiiFromMessage("NLJ7\ufeffRT61SV")).toBe("[REDACTED]");
+  });
+
+  it("does not over-redact safe values under the widened grammar", () => {
+    for (const value of [
+      "20241231235959", // 14-digit timestamp
+      "254 379", // split shortcode — never a full MSISDN
+      "401.003.01", // dotted error code
+      "600992", // shortcode
+      "250000 KES", // amount + currency
+      "ts 20241231235959 code 401.003.01 order Order123 ref AG_20191219_000043f",
+      "The service request is processed successfully.",
+    ]) {
+      expect(scrubPiiFromMessage(value), value).toBe(value);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C9 direct-constructor render scrubbing: a hand-raised MpesaError must not
+// render a smuggled MSISDN or a control character through requestId /
+// errorCode / errorMessage — renderMessage scrubs every interpolated field.
+// ---------------------------------------------------------------------------
+
+describe("MpesaError direct constructor — render scrubbing", () => {
+  it("scrubs PII and strips controls from requestId/errorCode in the render", () => {
+    const err = new MpesaError(
+      400,
+      "req-254712345678\n\x1b[31m",
+      "400.000.254712345678",
+      "payer 254712345678 failed",
+    );
+    expect(err.message).not.toContain("254712345678");
+    expect(err.message).not.toContain("\n");
+    expect(err.message).not.toContain("\x1b");
+    expect(err.message).toContain("[REDACTED]");
+    expect(err.requestId).not.toContain("254712345678");
+    expect(err.errorCode).not.toContain("254712345678");
+  });
+
+  it("strips controls smuggled into a hand-raised errorMessage render", () => {
+    const err = new MpesaError(400, null, null, "line1\nline2\x07bell\u200bzwsp");
+    expect(err.message).not.toContain("\n");
+    expect(err.message).not.toContain("\x07");
+    expect(err.message).not.toContain("\u200b");
+    expect(err.message).toBe("mpesa: HTTP 400 line1line2bellzwsp");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // MpesaDecodeError + the guarded decoders
 // ---------------------------------------------------------------------------

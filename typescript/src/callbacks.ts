@@ -41,7 +41,7 @@
 import { MetadataMap } from "./types.js";
 import { coerceAmount, coerceWireInt, coerceWireString } from "./coercion.js";
 import { ResultClass, classifyResultCode } from "./classification.js";
-import { MpesaDecodeError, scrubPiiFromMessage } from "./errors.js";
+import { MpesaDecodeError, scrubRenderText } from "./errors.js";
 import { bodyTooLargeError } from "./_bounded-read.js";
 import type { MetadataItem } from "./types.js";
 
@@ -322,7 +322,7 @@ export class StkCallback {
 
   /**
    * Log-safe, PII-free object for structured logging. Every whitelisted
-   * string passes through {@link scrubPiiFromMessage}: an UNSIGNED callback
+   * string passes through {@link scrubRenderText}: an UNSIGNED callback
    * can put a payer MSISDN or a receipt token in free text such as
    * `ResultDesc`, so field-name whitelisting alone is not enough. Join keys
    * (`MerchantRequestID` / `CheckoutRequestID`) stay verbatim unless they
@@ -333,10 +333,10 @@ export class StkCallback {
     ResultCode: string; ResultDesc: string; duplicateKeys: number;
   } {
     return {
-      MerchantRequestID: scrubPiiFromMessage(this.MerchantRequestID),
-      CheckoutRequestID: scrubPiiFromMessage(this.CheckoutRequestID),
-      ResultCode: scrubPiiFromMessage(this.ResultCode),
-      ResultDesc: scrubPiiFromMessage(this.ResultDesc),
+      MerchantRequestID: scrubRenderText(this.MerchantRequestID),
+      CheckoutRequestID: scrubRenderText(this.CheckoutRequestID),
+      ResultCode: scrubRenderText(this.ResultCode),
+      ResultDesc: scrubRenderText(this.ResultDesc),
       duplicateKeys: this.duplicateKeys(),
     };
   }
@@ -348,7 +348,7 @@ export class StkCallback {
 
   /** Credential/PII-safe single-line rendering. */
   toString(): string {
-    return `StkCallback(code=${scrubPiiFromMessage(this.ResultCode)}, duplicates=${this.duplicateKeys()})`;
+    return `StkCallback(code=${scrubRenderText(this.ResultCode)}, duplicates=${this.duplicateKeys()})`;
   }
 }
 

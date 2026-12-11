@@ -88,6 +88,13 @@ _MAX_URL_BYTES = 8192
 # Phase 6.4 widened the shared set with NAT64 (64:ff9b::/96 and
 # 64:ff9b:1::/48), legacy site-local (fec0::/10), CGNAT (100.64/10) and
 # the class-E/reserved block (240/4, including the broadcast address).
+# The IPv4-translated block (0:0:0:0:ffff:0::/96 -- the ``::ffff:0:a.b.c.d``
+# spelling, Go ``isIPv4Translated``) is refused UNCONDITIONALLY, embedded
+# address included: ``ipaddress`` does not unwrap it via ``ipv4_mapped``
+# (that property covers only the disjoint mapped ``::ffff:a.b.c.d`` range,
+# whose embedded v4 is judged on its own in :func:`_ip_literals` and stays
+# allowed when public). Note the Python literal ``::ffff:0:0/96`` would be
+# the MAPPED range, not this one -- hence the explicit hextet spelling.
 # (network, reason) -- reason is descriptive, not wire-visible.
 _BLOCKED_NETWORKS: tuple[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, str], ...] = (
     (ipaddress.ip_network("0.0.0.0/8"), "reserved"),
@@ -101,6 +108,7 @@ _BLOCKED_NETWORKS: tuple[tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, st
     (ipaddress.ip_network("240.0.0.0/4"), "reserved"),
     (ipaddress.ip_network("64:ff9b::/96"), "nat64"),
     (ipaddress.ip_network("64:ff9b:1::/48"), "nat64"),
+    (ipaddress.ip_network("0:0:0:0:ffff:0::/96"), "ipv4-translated"),
     (ipaddress.ip_network("fec0::/10"), "site-local"),
     (ipaddress.ip_network("fe80::/10"), "link-local"),
     (ipaddress.ip_network("fc00::/7"), "unique-local"),
@@ -365,12 +373,27 @@ def _is_valid_dns_name(host: str) -> bool:
     literal (e.g. ``169.254.169.254`` with a trailing invisible ``Cf`` rune)
     was accepted as "DNS" and handed to ``getaddrinfo``. IDNA-encode each
     label, then require strict LDH shape; no value is echoed by the caller.
+
+    C12 hardening on top of the LDH gate:
+
+    * a label carrying a non-ASCII ``Nd`` digit (Arabic-Indic, fullwidth,
+      mathematical, ...) is refused outright -- sibling resolvers fold
+      some of those spellings to ASCII digits, which would resurrect a
+      numeric host this validator judged as a name;
+    * a label whose IDNA-FOLDED form is numeric (all ASCII digits, or a
+      ``0x`` hex octet) while the original label is not ASCII is refused:
+      superscript/circled digits (category ``No``) survive the ``Nd``
+      check but fold to digits under IDNA/NFKC. A plain ASCII digit label
+      (``123.example.com``) is untouched.
     """
     name = host.rstrip(".")
     if not name or len(name) > 253:
         return False
     for label in name.split("."):
         if not label:
+            return False
+        if any(not ch.isascii()
+               and unicodedata.category(ch) == "Nd" for ch in label):
             return False
         try:
             ascii_label = label.encode("idna").decode("ascii")
@@ -380,6 +403,13 @@ def _is_valid_dns_name(host: str) -> bool:
                 or not _DNS_LABEL_RE.fullmatch(ascii_label)
                 or ascii_label.startswith("-") or ascii_label.endswith("-")):
             return False
+        if not label.isascii():
+            folded = ascii_label.lower()
+            if folded.isdigit():
+                return False
+            if (folded.startswith("0x") and len(folded) > 2
+                    and all(c in "0123456789abcdef" for c in folded[2:])):
+                return False
     return True
 
 
@@ -444,7 +474,22 @@ def _url(field_name: str, value: str, *, require_https: bool = False) -> None:
     host = (parsed.hostname or "").strip()
     if not host or not (port is None or 0 < port <= 65535):
         raise ValueError(f"mpesa: {field_name} must have a valid host")
-    if host.rstrip(".").lower() == "localhost":
+    # C12: bare ``localhost`` AND every ``*.localhost`` subdomain are
+    # refused, judged on the IDNA-folded host as well as the raw one, so a
+    # fullwidth spelling that folds to "localhost" cannot slip through as
+    # a DNS name. Lookalikes ("localhost.example.com", "not-localhost.com")
+    # stay accepted: only a terminal ``localhost`` label is blocked.
+    bare_host = host.rstrip(".").lower()
+    folded_host = bare_host
+    try:
+        folded_host = ".".join(
+            label.encode("idna").decode("ascii")
+            for label in bare_host.split(".")).lower()
+    except (UnicodeError, ValueError):
+        folded_host = bare_host
+    if (bare_host == "localhost" or bare_host.endswith(".localhost")
+            or folded_host == "localhost"
+            or folded_host.endswith(".localhost")):
         raise ValueError(f"mpesa: {field_name} must not point to localhost")
     try:
         reason = _non_routable_reason(host)

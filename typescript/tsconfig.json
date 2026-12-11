@@ -13,6 +13,14 @@
     // (headers, callback payload maps) — narrow before use; do not assume presence.
     "exactOptionalPropertyTypes": true,
     "noUncheckedIndexedAccess": true,
+    // noUnusedLocals/noUnusedParameters: dead code fails the typecheck. This is
+    // the real gate behind CI's former "Lint" step, which only re-ran this same
+    // tsc invocation under a linter's name (no ESLint/Biome is configured).
+    // noFallthroughCasesInSwitch: every case must end in break/return/throw (or
+    // be an intentionally empty grouping case), never fall through silently.
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
     "forceConsistentCasingInFileNames": true,
     "declaration": true,
     "declarationMap": true,

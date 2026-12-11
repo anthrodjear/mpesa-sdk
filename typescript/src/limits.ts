@@ -239,11 +239,6 @@ export function resolveTransactionLimits(
   return resolved;
 }
 
-/** The configured ceilings for one service bucket. */
-export function limitsFor(limits: TransactionLimits, service: LimitService): ServiceLimits {
-  return limits[service];
-}
-
 /**
  * Fail-fast per-transaction ceiling check. Called by the client AFTER the
  * existing minimum checks (which stay exactly as they were) and BEFORE any
