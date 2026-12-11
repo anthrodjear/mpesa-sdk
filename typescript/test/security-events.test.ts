@@ -123,6 +123,9 @@ beforeEach(() => {
 afterEach(() => {
   configureSecurityEventSink(null);
   vi.restoreAllMocks();
+  // Match audit-client.test.ts: a test's stubEnv of the process-wide TLS
+  // switch must not leak into later tests (the guard would fail them closed).
+  vi.unstubAllEnvs();
 });
 
 // ---------------------------------------------------------------------------
@@ -433,21 +436,19 @@ describe("not wired in TypeScript", () => {
 
   it("tls_pin_failed is Go-only — the TLS-downgrade guard fires but emits no pin event", async () => {
     configureSecurityEventSink(sink);
-    // Exercise the real guard site: NODE_TLS_REJECT_UNAUTHORIZED=0 makes
-    // TokenManager construction fail closed. That refusal is a configuration
-    // gate, not an SPKI pin-verification failure, so no tls_pin_failed (or
-    // any other) event is emitted for it.
-    const had = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
-    try {
-      expect(() => new TokenManager({
-        baseUrl: "https://sandbox.safaricom.co.ke",
-        consumerKey: "k", consumerSecret: "s",
-      })).toThrow(/NODE_TLS_REJECT_UNAUTHORIZED/);
-    } finally {
-      if (had === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = had;
-    }
+    // Exercise the real guard site: stubbing the process-wide disable switch
+    // makes TokenManager construction fail closed. The stub is vitest-managed
+    // (vi.stubEnv, undone in afterEach) so this file contains no direct
+    // process.env assignment — and it exercises the guard's detection path
+    // only: NO network connection is ever made, so no TLS session exists to
+    // downgrade. That refusal is a configuration gate, not an SPKI
+    // pin-verification failure, so no tls_pin_failed (or any other) event is
+    // emitted for it.
+    vi.stubEnv("NODE_TLS_REJECT_UNAUTHORIZED", "0");
+    expect(() => new TokenManager({
+      baseUrl: "https://sandbox.safaricom.co.ke",
+      consumerKey: "k", consumerSecret: "s",
+    })).toThrow(/NODE_TLS_REJECT_UNAUTHORIZED/);
     await flush();
     expect(events.map((e) => e.event)).not.toContain("tls_pin_failed");
     expect(events).toEqual([]);
