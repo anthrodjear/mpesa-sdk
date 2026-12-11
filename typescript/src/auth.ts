@@ -35,7 +35,6 @@ import { MpesaDecodeError, MpesaError, decodeJsonObject } from "./errors.js";
 import { ConfigError, TRUSTED_BASE_URLS, normalizeBaseUrl } from "./config.js";
 import { readBodyBounded, bodyTooLargeError } from "./_bounded-read.js";
 import { emitSecurityEvent } from "./types.js";
-import type { OAuthToken } from "./types.js";
 import { assertTLSVerificationEnabled } from "./tls-guard.js";
 
 /**
@@ -197,7 +196,10 @@ function refreshCadence(expiresInSec: number): number {
  *
  * Daraja sends a string (`"3599"`), a number (`120`), or garbage. Every
  * unusable outcome — non-numeric or trailing-garbage strings (strict full
- * string digit gate), `1e999` (JSON → Infinity), ±Infinity — becomes 0, which
+ * string digit gate), fractional/exponent strings (`"120.0"`, `"1e3"`),
+ * `1e999` (JSON → Infinity), ±Infinity, and fractional or unsafe bare
+ * numbers (`1.5`, `1e30` — C4 grammar: one strict-int grammar for both
+ * engines; Go/Py bare-fractional parity) — becomes 0, which
  * {@link refreshCadence} already maps to the documented 50-minute fallback.
  * The same 0 covers a MISSING field (documented fallback, keep it).
  *
@@ -205,7 +207,10 @@ function refreshCadence(expiresInSec: number): number {
  * @returns Finite seconds, or 0 for absent/unusable values.
  */
 function normalizeExpiresIn(raw: unknown): number {
-  if (typeof raw === "number") return Number.isFinite(raw) ? raw : 0;
+  // Bare numbers must be INTEGRAL safe integers: a fractional 1.5 would
+  // otherwise mint a ~1s cadence (sub-safety-margin branch) and storm
+  // Daraja's token invalidation; 1e30/non-finite are equally unusable.
+  if (typeof raw === "number") return Number.isSafeInteger(raw) ? raw : 0;
   if (typeof raw === "string") {
     // Full-string parse, NOT parseInt: parseInt("3599garbage") === 3599
     // would turn a malformed TTL into a working token with a false expiry.
@@ -289,6 +294,15 @@ export class TokenManager {
   private _expiresAt: number = 0;
   /** Generation counter — bumped on every successful refresh. */
   private _generation: number = 0;
+  /**
+   * Clear epoch — bumped by {@link TokenManager.clear} ONLY (never exposed
+   * via {@link TokenManager.generation}). A refresh captures the epoch at
+   * entry; if `clear()` lands while its OAuth GET is in flight, the mint
+   * must not COMMIT (no cache write, no expiry, no generation bump) when it
+   * lands — the commit guard Go/Python apply at close, scoped to the clear
+   * epoch so the manager stays usable for the next mint.
+   */
+  private _clearEpoch: number = 0;
   /** In-flight refresh promise for single-flight dedup. Carries the coherent (token, gen) pair. */
   private _refreshPromise: Promise<TokenSnapshot> | null = null;
   /** Consecutive refresh failures; reset on success (Go `refreshFailures` parity). */
@@ -499,17 +513,22 @@ export class TokenManager {
    * Called by `MpesaClient.close()` ONLY for a PRIVATELY-OWNED manager;
    * the process-wide shared manager is never cleared.
    *
-   * **Concurrency residual:** an in-flight `_doRefresh` promise is NOT
-   * cancelled. If a refresh is already in progress when `clear()` runs,
-   * its `_fetchToken` critical section may still COMMIT — re-caching a
-   * token and bumping `_generation` — after this returns. Clearing does
-   * not race-guard against that; a closed `MpesaClient` simply dispatches
-   * nothing further (its `_closed` flag refuses every endpoint, so no
-   * re-cached token can be USED through the closed client).
+   * **In-flight guard:** a refresh already in flight when `clear()` runs
+   * captured the pre-clear epoch at entry. When its OAuth GET lands, the
+   * commit is REFUSED for that epoch: the mint is not cached, expiry is
+   * not set, and `_generation` is not bumped (Go/Python commit-guard
+   * semantics, scoped to the epoch so the manager remains usable — the
+   * next caller simply mints again). The pre-clear awaiters still receive
+   * the snapshot they asked for, so a racing `MpesaClient` pre-dispatch
+   * guard (closed/aborted) keeps its typed `NotDispatchedError` + refund
+   * semantics instead of a stray token-leg error; a closed client
+   * dispatches nothing further, so that snapshot can never be used
+   * through it.
    */
   clear(): void {
     this._token = null;
     this._expiresAt = 0;
+    this._clearEpoch++;
   }
 
   // ── Private ───────────────────────────────────────────────────────────────
@@ -650,6 +669,9 @@ export class TokenManager {
    * token, its expiry and the generation, with no `await` in between.
    */
   private async _fetchToken(): Promise<TokenSnapshot> {
+    // Clear-epoch captured BEFORE any await (see clear()): a clear() that
+    // lands while the GET is in flight makes this mint's commit stale.
+    const epochAtStart = this._clearEpoch;
     // Node re-reads NODE_TLS_REJECT_UNAUTHORIZED per connection: re-assert
     // before the Basic-auth GET so a post-construction downgrade cannot put
     // consumer credentials on an unverified channel.
@@ -753,12 +775,28 @@ export class TokenManager {
       if (!accessToken) {
         throw new Error("mpesa: oauth response missing access_token");
       }
+      // Bearer-token control-char rejection: a token carrying Cc/Cf/Zl/Zp
+      // runes (newline, ANSI escape, zero-width format) can never be a real
+      // Daraja bearer — refuse it at decode instead of caching a credential
+      // that would forge log lines or break the Authorization header. The
+      // token itself is never echoed into the error.
+      if (/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(accessToken)) {
+        throw new Error("mpesa: oauth response access_token contains control characters");
+      }
 
       // Wire type is string ("3599"), not number — Safaricom quirk.
       // Non-finite/garbage TTLs normalize to 0 → 50-minute fallback cadence.
       const expiresInSec = normalizeExpiresIn(parsed["expires_in"]);
 
       const now = this._now();
+      if (epochAtStart !== this._clearEpoch) {
+        // clear() landed while this mint was in flight (commit guard): do
+        // NOT cache, set expiry, or bump the generation. The snapshot is
+        // still returned to the pre-clear awaiters (see clear() doc), paired
+        // with the generation that minted nothing new — the next caller
+        // mints (and commits) afresh under the new epoch.
+        return [accessToken, this._generation];
+      }
       this._token = accessToken;
       this._expiresAt = now + refreshCadence(expiresInSec);
       this._generation++;

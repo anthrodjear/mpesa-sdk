@@ -12,7 +12,7 @@
 # Rule selection principle: correctness first, then the defect classes that
 # actually apply to a payments SDK. Nothing is selected for style.
 
-target-version = "py311" # matches setup-python '3.11' in the CI python job
+target-version = "py311" # matches the requires-python floor in pyproject.toml (>=3.11); the CI python matrix's primary leg is also 3.11
 line-length = 88
 
 [lint]

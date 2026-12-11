@@ -773,18 +773,19 @@ describe("Bill Manager — query / update / delete", () => {
     }
   });
 
-  it("update rejects amount: 0 as non-positive BEFORE any dispatch", async () => {
-    const client = makeClient();
-    // TypeScript has no Go/Python "Amount: 0 means unset" sentinel: an
-    // explicit 0 is a mistake, not a partial update. Omitting the key is
-    // how a partial update is spelled.
+  it("update treats amount: 0 as unset (C8 parity — omitted and dispatched); NaN still rejects", async () => {
+    // C8 reverses the old TS-only rule: amount 0 now means "unset" exactly
+    // like Go/Python — no validation error, no Amount key on the wire. A
+    // genuinely malformed amount (NaN) is still rejected before dispatch.
+    const seen = mockTransport(() => BILL_ACK_WITHOUT_REF);
+    await makeClient().billUpdate({ shortCode: "600000", billRefNumber: "INV-001", amount: 0 });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.body).toEqual({ ShortCode: "600000", BillRefNumber: "INV-001" });
+
     await expect(
-      client.billUpdate({ shortCode: "600000", billRefNumber: "INV-001", amount: 0 }),
+      makeClient().billUpdate({ shortCode: "600000", billRefNumber: "INV-001", amount: Number.NaN }),
     ).rejects.toThrow("positive whole number");
-    await expect(
-      client.billUpdate({ shortCode: "600000", billRefNumber: "INV-001", amount: Number.NaN }),
-    ).rejects.toThrow("positive whole number");
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(seen).toHaveLength(1); // NaN attempt never dispatched
   });
 
   it("update drops a whitespace-only payerNumber/payerName instead of sending spaces", async () => {

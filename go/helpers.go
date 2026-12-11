@@ -28,7 +28,10 @@ const eatLayout = "20060102150405"
 // time.Time is rejected with an error instead of emitting well-formed
 // garbage like "00010101030000".
 func GeneratePassword(shortcode, passkey string, t time.Time) (password, timestamp string, err error) {
-	if t.IsZero() {
+	// The input's OWN year is the gate (Python/TS parity): any year-1
+	// instant — the zero time, or a June in year 1 that IsZero passes —
+	// renders as well-formed garbage ("00010615150000"), so refuse it.
+	if t.IsZero() || t.Year() <= 1 {
 		return "", "", fmt.Errorf("mpesa: zero time.Time cannot produce an EAT timestamp")
 	}
 	// Fail fast on a misconfigured passkey instead of emitting a

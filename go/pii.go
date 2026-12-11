@@ -32,9 +32,10 @@ const (
 	// INSIDE an identifier: Unicode whitespace (including the C1 NEL, the
 	// \x1c-\x1f information separators and the U+2000–U+200A / U+3000 space
 	// runs), soft hyphen (U+00AD), zero-width characters (ZWSP/ZWNJ/ZWJ),
-	// the Unicode replacement character (U+FFFD — what a lossy UTF-8 decode
-	// emits for invalid bytes) and hyphen variants (ASCII "-" plus
-	// U+2010/U+2011).
+	// word joiner (U+2060) and BOM (U+FEFF), the Unicode replacement
+	// character (U+FFFD — what a lossy UTF-8 decode emits for invalid
+	// bytes) and hyphen variants (ASCII "-" plus U+2010/U+2011/U+2013
+	// en dash/U+2014 em dash).
 	//
 	// Character-for-character the set inside Python's _SEPARATORS class
 	// (python/mpesa/_redaction.py) and TypeScript's PII_SEPARATOR_CLASS
@@ -46,7 +47,7 @@ const (
 	// full digit, letter and length rules below, so "254 379", a 14-digit
 	// timestamp, a service name or an opaque lowercase key never masks.
 	// (RE2 hex escapes are \x{...}; there is no \uXXXX form.)
-	piiSeparatorClass = `\t\n\v\f\r \x1c-\x1f\x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{ad}\x{fffd}\x{200b}\x{200c}\x{200d}\x{2010}\x{2011}-`
+	piiSeparatorClass = `\t\n\v\f\r \x1c-\x1f\x{85}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{ad}\x{fffd}\x{200b}\x{200c}\x{200d}\x{2060}\x{feff}\x{2010}\x{2011}\x{2013}\x{2014}-`
 )
 
 var (
@@ -62,23 +63,24 @@ var (
 	// 14-digit Timestamp; letters and symbols are valid boundaries.
 	//
 	// Separator tolerance (python/mpesa/_redaction.py and
-	// typescript/src/errors.ts parity): an optional piiSeparatorClass
-	// character is allowed between any two digits, so a token the gateway
-	// split on its way through a log-formatting or broken-UTF-8 hop
+	// typescript/src/errors.ts parity): ZERO OR MORE piiSeparatorClass
+	// characters are allowed between any two digits — including inside the
+	// prefixes themselves ("2 5 4 7...", "25\u200b47...") — so a token the
+	// gateway split on its way through a log-formatting or broken-UTF-8 hop
 	// ("2547 05912645", "2547\u200b05912645", "2547\ufffd05912645") is
 	// masked, not left in cleartext. Separators are not digits: the
-	// compacted token is still exactly TEN ASCII digits, so "254 379" and
-	// timestamps never mask. Every digit class is ASCII ([0-9]): a
-	// full-width MSISDN stays unredacted by design, the same rejection
-	// Python and TypeScript implement.
+	// compacted token is still exactly TEN ASCII digits (0-form) or TWELVE
+	// (254-form), so "254 379" and timestamps never mask. Every digit class
+	// is ASCII ([0-9]): a full-width MSISDN stays unredacted by design, the
+	// same rejection Python and TypeScript implement.
 	msisdnPattern = regexp.MustCompile(
-		`(^|[^0-9])(0[17](?:[` + piiSeparatorClass + `]?[0-9]){8}` +
-			`|254[17](?:[` + piiSeparatorClass + `]?[0-9]){8}` +
-			`|\+254[17](?:[` + piiSeparatorClass + `]?[0-9]){8})`)
+		`(^|[^0-9])((?:\+[` + piiSeparatorClass + `]*2[` + piiSeparatorClass + `]*5[` + piiSeparatorClass + `]*4[` + piiSeparatorClass + `]*[17](?:[` + piiSeparatorClass + `]*[0-9]){8})` +
+			`|(?:0[` + piiSeparatorClass + `]*[17](?:[` + piiSeparatorClass + `]*[0-9]){8})` +
+			`|(?:2[` + piiSeparatorClass + `]*5[` + piiSeparatorClass + `]*4[` + piiSeparatorClass + `]*[17](?:[` + piiSeparatorClass + `]*[0-9]){8}))`)
 
 	// receiptPattern is a deliberately WIDE candidate, not the receipt rule:
-	// an uppercase-alphanumeric run of 6-20 characters with an optional
-	// piiSeparatorClass character between any two characters (NLJ7RT61SV,
+	// an uppercase-alphanumeric run of 6-20 characters with zero or more
+	// piiSeparatorClass characters between any two characters (NLJ7RT61SV,
 	// NLJ7-RT61SV, NLJ7\u200bRT61SV). scrubReceipt compacts the candidate and
 	// applies the real rules — 7-20 characters carrying at least two ASCII
 	// letters AND one ASCII digit AND letter-dominant (python _mask_receipt
@@ -89,7 +91,7 @@ var (
 	// verbatim. The class is uppercase-only, so the lowercase/digit segments
 	// of opaque keys ("AG_20191219_000043f") keep their existing safe-render
 	// behaviour.
-	receiptPattern = regexp.MustCompile(`[A-Z0-9](?:[` + piiSeparatorClass + `]?[A-Z0-9]){5,19}`)
+	receiptPattern = regexp.MustCompile(`[A-Z0-9](?:[` + piiSeparatorClass + `]*[A-Z0-9]){5,19}`)
 
 	// separatorPattern strips the separator class from a receipt candidate
 	// so its compacted length and letter/digit mix can be checked.
@@ -178,7 +180,16 @@ func isReceiptShaped(candidate string) bool {
 
 // scrubPII redacts both MSISDNs and receipt-like tokens. Use it for strings
 // that have no field context (error-envelope text, safe callback renders).
+// Control classes (Cc/Cf/Zl/Zp) are stripped FIRST — the same strip the
+// error path already applies — so a token split by a BEL/ESC/ZWSP rejoins
+// and masks whole instead of leaking around the separator grammar, and no
+// render can carry log-injecting runes. The strip never truncates
+// (limit = len(s)); digit-free strings without strip runes keep the
+// allocation-free fast path.
 func scrubPII(s string) string {
+	if containsStripRune(s) {
+		s = sanitizeWireString(s, len(s))
+	}
 	if !hasDigit(s) {
 		return s
 	}
@@ -187,8 +198,20 @@ func scrubPII(s string) string {
 
 // scrubPIIValue is scrubPII for an already-decoded value. Callback metadata
 // decodes integral MSISDNs as int64/int, so a string-only scrub would miss
-// the most common wire encoding.
-func scrubPIIValue(v any) any {
+// the most common wire encoding. It recurses into decoded containers:
+// map keys AND values are scrubbed, slice elements likewise, and a
+// json.RawMessage (decodedValue's fallback for composite tokens) is decoded
+// and scrubbed — or replaced by the marker when it will not decode
+// (decode-or-redact). Depth is capped so a pathological nest degrades to
+// the marker instead of unbounded recursion.
+func scrubPIIValue(v any) any { return scrubPIIValueDepth(v, 0) }
+
+const maxScrubDepth = 100
+
+func scrubPIIValueDepth(v any, depth int) any {
+	if depth > maxScrubDepth {
+		return redactedMarker
+	}
 	switch x := v.(type) {
 	case string:
 		return scrubPII(x)
@@ -216,6 +239,24 @@ func scrubPIIValue(v any) any {
 			return redactedMarker
 		}
 		return x
+	case json.RawMessage:
+		var decoded any
+		if err := json.Unmarshal(x, &decoded); err != nil {
+			return redactedMarker
+		}
+		return scrubPIIValueDepth(decoded, depth+1)
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, val := range x {
+			out[scrubPII(k)] = scrubPIIValueDepth(val, depth+1)
+		}
+		return out
+	case []any:
+		out := make([]any, len(x))
+		for i, val := range x {
+			out[i] = scrubPIIValueDepth(val, depth+1)
+		}
+		return out
 	default:
 		return v
 	}

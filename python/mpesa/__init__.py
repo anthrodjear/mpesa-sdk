@@ -43,7 +43,12 @@ from .enums import (
     TransactionType,
 )
 from .exceptions import InvalidTokenError, MpesaError, RefreshRateLimitedError
-from .helpers import generate_password, normalize_phone, security_credential
+from .helpers import (
+    generate_password,
+    new_originator_id,
+    normalize_phone,
+    security_credential,
+)
 from .limits import DEFAULT_TRANSACTION_LIMITS, ServiceLimits, TransactionLimits
 from .requests_async import (
     AccountBalanceRequest,
@@ -127,6 +132,7 @@ __all__ = [
     "classify_result_code",
     "generate_password",
     "new_callback_token",
+    "new_originator_id",
     "normalize_phone",
     "parse_balance_segments",
     "security_credential",

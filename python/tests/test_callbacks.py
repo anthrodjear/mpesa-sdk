@@ -105,14 +105,11 @@ def test_missing_inner_scalar_names_key():
 
 
 def test_missing_result_desc_is_rejected():
-    """Python REQUIRES all four wire scalars, so a callback without
-    ResultDesc raises -- while Go TOLERATES the very same body (its
-    ResultDesc is a plain string field with no presence check) and
-    TypeScript rejects it as well.
-
-    A shared fixture cannot express "these engines legitimately differ" --
-    one body, three outcomes -- so the divergence is pinned here, engine by
-    engine, and tracked in contract/known-divergences.md.
+    """All four wire scalars are REQUIRED in every engine (plan policy
+    C1): Python's parser rejects a callback without ResultDesc, naming
+    the missing key -- as do Go (exact-case key probe before decode) and
+    TypeScript. (An earlier revision of this comment claimed Go tolerated
+    the missing field; that pre-C1 divergence is gone.)
     """
     raw = (b'{"Body":{"stkCallback":{"MerchantRequestID":"m",'
            b'"CheckoutRequestID":"ws_CO_1","ResultCode":"0"}}}')

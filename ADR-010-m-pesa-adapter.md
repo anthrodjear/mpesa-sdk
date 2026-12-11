@@ -1,5 +1,22 @@
 # ADR-010: M-Pesa Payment Adapter (Safaricom Daraja)
 
+> **Scope banner — read this first.** This document is a **consumer-application
+> blueprint**: it records how an application embedding this SDK should wire the
+> Daraja adapter into its own payment processor, persistence, and callback
+> handling. It is **not** an SDK-internal architecture record for this
+> repository. The ADRs it references — **ADR-001, ADR-003, ADR-004, ADR-005,
+> ADR-008 and ADR-009** — live **outside this repo** (in the consuming
+> application's architecture records) and are not present here; do not treat
+> their absence as a broken link. The SDK decision parts actually embodied in
+> this repository are: a thin in-process Daraja client with no third-party SDK,
+> serialized/single-flight OAuth token caching, single generation of the
+> STK `Password`/timestamp pair, unsigned-callback hardening (unguessable path
+> token + settlement only via a query bound to your stored
+> `CheckoutRequestID` + stored-amount check), and indeterminate codes never
+> auto-failed. Everything below that describes application tables, tenants,
+> outbox/sync wiring or POS state ownership is consumer guidance, not SDK
+> behaviour.
+
 ## Status
 
 **Accepted** — 2026-10-01 (Proposed — 2026-08-23)
@@ -124,6 +141,23 @@ func (h *MpesaHandler) HandleCallback(c *gin.Context) {
     //    Do NOT do business logic here — Safaricom may stop delivering
 }
 ```
+
+### Credential & callback storage (consumer obligation)
+
+- **Never persist outbound credential material.** Do not store the STK
+  `Password` field, any `SecurityCredential` value, consumer key/secret,
+  passkey, initiator password or bearer token in application tables, raw
+  request JSONB, logs or outbox payloads. They are recomputable from the
+  passkey/certificate at send time and have no reconciliation value; storing
+  them only widens the blast radius of a database or log leak.
+- **Minimise and encrypt persisted callback bodies.** A raw callback body
+  carries MSISDNs, receipts and amounts. If you persist it (step 2 above),
+  store the minimum your reconciliation actually needs, encrypt it at rest
+  with your platform's envelope encryption, restrict reads to the
+  reconciliation path, and set a retention/deletion schedule — do not keep
+  indefinite plaintext JSONB of unsigned gateway echoes. Prefer storing the
+  extracted join keys (`CheckoutRequestID`, receipt, result code) plus a
+  short-lived encrypted raw copy over a permanent raw archive.
 
 ### Poller (Fallback)
 

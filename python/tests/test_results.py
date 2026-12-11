@@ -188,9 +188,15 @@ def test_giant_transaction_amount_decodes_to_explicit_absence():
 
 
 @pytest.mark.parametrize("bad", [
-    True, float("inf"), float("nan"), "1e30", "Infinity",
+    True, "1e30", "Infinity",
 ])
 def test_amount_hostile_values_none(bad):
+    # Bare float inf/nan are no longer in this list: json.dumps renders
+    # them as the bare Infinity/NaN literals, which the result parser now
+    # REJECTS at decode (parse_constant gate) instead of admitting them
+    # as metadata values for amount() to refuse. Pinned in
+    # tests/test_verified_fixes_upy.py::test_result_parser_rejects_*
+    # (U-PY, deliberate old-behaviour update).
     res = AsyncResult.from_json(
         b'{"Result":{"ResultType":0,"ResultCode":0,"ResultDesc":"d",'
         b'"OriginatorConversationID":"o","ConversationID":"c",'
@@ -198,6 +204,22 @@ def test_amount_hostile_values_none(bad):
         b'{"Key":"TransactionAmount","Value":'
         + json.dumps(bad).encode() + b"}]}}}")
     assert res.amount() is None
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan")])
+def test_amount_dict_fed_non_finite_values_none(bad):
+    # Dict-fed (never JSON-decoded) non-finite floats bypass the parser's
+    # parse_constant gate, so amount()'s own non-finite refusal in
+    # coerce_amount is the only guard -- pin it directly now that the
+    # JSON-literal forms above are rejected at decode (fix round R2 F9-Py).
+    res = AsyncResult.from_json({"Result": {
+        "ResultType": 0, "ResultCode": 0, "ResultDesc": "d",
+        "OriginatorConversationID": "o", "ConversationID": "c",
+        "TransactionID": "t",
+        "ResultParameters": {"ResultParameter": [
+            {"Key": "TransactionAmount", "Value": bad}]}}})
+    assert res.amount() is None
+    assert res.verify_amount(100) is False
 
 
 def test_oversize_result_body_rejected():

@@ -168,4 +168,15 @@ describe("coerceAmount — money is strictly positive", () => {
     expect(coerceAmount("10.50")).toBeNull();
     expect(coerceAmount(250_000)).toBe(250_000);
   });
+
+  it("strict-accessor pins: exponent strings and 13-digit strings are refused", () => {
+    // The amount accessor is strict: "1e3" is JSON-number text, not a money
+    // string, and a 13-integer-digit string exceeds the 10^12 whole-KES cap
+    // (AMOUNT_RE admits at most 12 integer digits).
+    expect(coerceAmount("1e3")).toBeNull();
+    expect(coerceAmount("1234567890123")).toBeNull(); // 13 digits
+    expect(coerceAmount("999999999999")).toBe(999999999999); // 12 digits still pass
+    expect(parseIntSafe("1e3")).toBeNull();
+    expect(coerceInt("1e3")).toBe(0); // fallback, never a parse
+  });
 });

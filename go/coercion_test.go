@@ -26,7 +26,7 @@ func TestFlexStringBranches(t *testing.T) {
 	}{
 		{`"1032"`, "1032"},
 		{`1032`, "1032"},
-		{`1.0`, "1.0"},
+		{`1.0`, "1"}, // bare integral tokens de-junk (0.0->"0", 1e2->"100")
 		{`true`, "true"},
 		{`null`, ""},
 		{`"line\nbreak"`, "line\nbreak"},

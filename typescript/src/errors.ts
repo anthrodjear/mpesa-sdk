@@ -107,6 +107,22 @@ function isControlCodePoint(cp: number): boolean {
   return CONTROL_RE.test(String.fromCodePoint(cp));
 }
 
+/**
+ * Strip Cc/Cf/Zl/Zp code points with NO length cap — the render-boundary
+ * form of {@link sanitizeWireString}. Every `toString`/`toJSON`/`logSafe`
+ * path that interpolates caller- or gateway-supplied text routes through
+ * here so a newline, ANSI escape or zero-width format rune can never forge
+ * a log line in a rendered representation (signature fields validated
+ * elsewhere are unaffected: safe values contain none of these points).
+ */
+export function stripRenderControls(value: string): string {
+  let out = "";
+  for (const ch of value) {
+    if (!isControlCodePoint(ch.codePointAt(0)!)) out += ch;
+  }
+  return out;
+}
+
 /** Strip Cc/Cf/Zl/Zp code points, then cap at `limit` kept code points.
  *  Astral-safe: iteration walks code points (not UTF-16 units), cap counts
  *  kept ones. */
@@ -187,8 +203,10 @@ function coerceEnvelopeField(value: unknown): string {
  * separators, NBSP, the U+2000–U+200A and U+3000 space runs and the
  * U+2028/U+2029 line and paragraph separators), soft hyphen (U+00AD),
  * zero-width characters (ZWSP/ZWNJ/ZWJ), the Unicode replacement character
- * (U+FFFD — what a lossy UTF-8 decode emits for invalid bytes) and hyphen
- * variants (U+2010/U+2011 plus ASCII `-`).
+ * (U+FFFD — what a lossy UTF-8 decode emits for invalid bytes), hyphen
+ * variants (U+2010/U+2011 plus ASCII `-`), en/em dashes (U+2013/U+2014 —
+ * what word processors and log formatters substitute for `-`), the word
+ * joiner (U+2060) and the BOM/zero-width no-break space (U+FEFF).
  *
  * A separator is never PII itself — an MSISDN or receipt SPLIT by one is
  * still one identifier — but it is not part of the identifier either: the
@@ -197,7 +215,7 @@ function coerceEnvelopeField(value: unknown): string {
  * lowercase key never masks.
  */
 const PII_SEPARATOR_CLASS =
-  "[\\t\\n\\v\\f\\r \\x1c-\\x1f\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u00ad\\ufffd\\u200b\\u200c\\u200d\\u2010\\u2011-]";
+  "[\\t\\n\\v\\f\\r \\x1c-\\x1f\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\u00ad\\ufffd\\u200b\\u200c\\u200d\\u2010\\u2011\\u2013\\u2014\\u2060\\ufeff-]";
 
 /**
  * Gateway `errorMessage` text sometimes echoes caller PII — a payer MSISDN
@@ -227,9 +245,13 @@ const PII_SEPARATOR_CLASS =
  */
 const MSISDN_IN_TEXT_RE = new RegExp(
   "(^|[^0-9])(" +
-    `0[17](?:${PII_SEPARATOR_CLASS}?[0-9]){8}` +
-    `|254[17](?:${PII_SEPARATOR_CLASS}?[0-9]){8}` +
-    `|\\+254[17](?:${PII_SEPARATOR_CLASS}?[0-9]){8}` +
+    // C11: sep* (zero or more) between ANY two digits — including inside
+    // the 0 / 254 / +254 prefixes themselves ("25 47…", "+ 2547…",
+    // "0––7…"). The separator class and [0-9] are disjoint, so the sep*
+    // quantifiers stay deterministic (no nested-quantifier backtracking).
+    `0${PII_SEPARATOR_CLASS}*[17](?:${PII_SEPARATOR_CLASS}*[0-9]){8}` +
+    `|2${PII_SEPARATOR_CLASS}*5${PII_SEPARATOR_CLASS}*4${PII_SEPARATOR_CLASS}*[17](?:${PII_SEPARATOR_CLASS}*[0-9]){8}` +
+    `|\\+${PII_SEPARATOR_CLASS}*2${PII_SEPARATOR_CLASS}*5${PII_SEPARATOR_CLASS}*4${PII_SEPARATOR_CLASS}*[17](?:${PII_SEPARATOR_CLASS}*[0-9]){8}` +
   ")",
   "g",
 );
@@ -247,7 +269,7 @@ const MSISDN_IN_TEXT_RE = new RegExp(
  * lowercase opaque keys (`AG_20191219_000043f`) are all returned verbatim.
  */
 const RECEIPT_CANDIDATE_RE = new RegExp(
-  `(?<![A-Za-z0-9])[A-Z0-9](?:${PII_SEPARATOR_CLASS}?[A-Z0-9]){5,19}(?![A-Za-z0-9])`,
+  `(?<![A-Za-z0-9])[A-Z0-9](?:${PII_SEPARATOR_CLASS}*[A-Z0-9]){5,19}(?![A-Za-z0-9])`,
   "g",
 );
 
@@ -295,18 +317,34 @@ export function scrubPiiFromMessage(value: string): string {
   );
 }
 
+/**
+ * Render-boundary scrub for every `toString`/`toJSON`/`logSafe` path:
+ * strip Cc/Cf/Zl/Zp controls FIRST (so a smuggled separator cannot hide an
+ * MSISDN from the pattern — `2547\u000712345678` compacts to the canonical
+ * digits and only then masks), then apply the PII scrub. Safe values
+ * (gateway codes, timestamps, shortcodes) contain neither controls nor PII
+ * shapes and pass through byte-for-byte.
+ */
+export function scrubRenderText(value: string): string {
+  return scrubPiiFromMessage(stripRenderControls(value));
+}
+
 /** Render the shared single-line form (go/py parity): `mpesa: HTTP n <msg> [<code>] requestId=<id>`. */
 function renderMessage(
   statusCode: number, requestId: string | null,
   errorCode: string | null, errorMessage: string | null,
 ): string {
   const parts = [`HTTP ${statusCode}`];
-  // Scrub at the interpolation boundary; status/code/requestId are wire
-  // diagnostics and are deliberately NOT passed through the scrubber.
-  const safeMessage = errorMessage === null ? null : scrubPiiFromMessage(errorMessage);
+  // Scrub at the interpolation boundary, on EVERY interpolated field: the
+  // status code is numeric, but requestId/errorCode are gateway text — a
+  // hand-raised (direct-constructor) error can smuggle an MSISDN or a
+  // control character into them just as a wire envelope can, and the
+  // rendered message is what reaches log lines. Ordinary wire diagnostics
+  // (dotted codes, request ids) are untouched by the scrub.
+  const safeMessage = errorMessage === null ? null : scrubRenderText(errorMessage);
   if (safeMessage) parts.push(safeMessage);
-  if (errorCode) parts.push(`[${errorCode}]`);
-  if (requestId) parts.push(`requestId=${requestId}`);
+  if (errorCode) parts.push(`[${scrubRenderText(errorCode)}]`);
+  if (requestId) parts.push(`requestId=${scrubRenderText(requestId)}`);
   return `mpesa: ${parts.join(" ")}`;
 }
 
@@ -412,11 +450,14 @@ export class MpesaError extends Error {
     errorCode: string | null = null, errorMessage: string | null = null) {
     super(renderMessage(statusCode, requestId, errorCode, errorMessage));
     this.statusCode = statusCode;
-    this.requestId = requestId;
-    this.errorCode = errorCode;
-    // Hand-raised callers pass literals, but the same PII rule applies: a
-    // customer MSISDN or receipt must not survive in a loggable field.
-    this.errorMessage = errorMessage === null ? null : scrubPiiFromMessage(errorMessage);
+    // Hand-raised callers pass literals, but the same PII/control rule
+    // applies to every loggable field: a customer MSISDN, a receipt, or a
+    // smuggled control rune must not survive in a stored field either
+    // (fromResponse already sanitizes at parse; this keeps the direct
+    // constructor at the same bar). Empty strings stay empty (absent).
+    this.requestId = requestId === null ? null : scrubRenderText(requestId);
+    this.errorCode = errorCode === null ? null : scrubRenderText(errorCode);
+    this.errorMessage = errorMessage === null ? null : scrubRenderText(errorMessage);
     this.name = "MpesaError";
     Object.setPrototypeOf(this, MpesaError.prototype);
   }
@@ -540,8 +581,11 @@ export class MpesaDecodeError extends MpesaError {
   constructor(message: string, statusCode = 0) {
     super(statusCode);
     // Override the HTTP-style rendering: decode failures are local parse
-    // problems, not gateway envelopes.
-    this.message = message.startsWith("mpesa: ") ? message : `mpesa: ${message}`;
+    // problems, not gateway envelopes. Controls are stripped so a hostile
+    // label/body fragment can never forge a log line through the message.
+    this.message = stripRenderControls(
+      message.startsWith("mpesa: ") ? message : `mpesa: ${message}`,
+    );
     this.name = "MpesaDecodeError";
     Object.setPrototypeOf(this, MpesaDecodeError.prototype);
   }

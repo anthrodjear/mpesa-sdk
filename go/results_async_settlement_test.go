@@ -111,8 +111,8 @@ func TestAsyncResultAmountRejectsHostileShapes(t *testing.T) {
 // all — must never produce a settlement decision.
 func TestAsyncResultAmountRejectsAbsentAmount(t *testing.T) {
 	payloads := []string{
-		`{"Result":{"ResultCode":"0","ResultDesc":"ok"}}`,
-		`{"Result":{"ResultCode":"0","ResultParameters":{"ResultParameter":[` +
+		`{"Result":{"ResultType":0,"ResultCode":"0","ResultDesc":"ok","OriginatorConversationID":"o-1","ConversationID":"AG_1","TransactionID":"SG1"}}`,
+		`{"Result":{"ResultType":0,"ResultCode":"0","ResultDesc":"ok","OriginatorConversationID":"o-1","ConversationID":"AG_1","TransactionID":"SG1","ResultParameters":{"ResultParameter":[` +
 			`{"Key":"TransactionReceipt","Value":"SG1"}]}}}`,
 	}
 	for _, payload := range payloads {
@@ -166,7 +166,7 @@ func TestAsyncResultAmountRejectsDuplicateParameters(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			payload := []byte(`{"Result":{"ResultCode":"0","ResultParameters":{"ResultParameter":[` +
+			payload := []byte(`{"Result":{"ResultType":0,"ResultCode":"0","ResultDesc":"ok","OriginatorConversationID":"o-1","ConversationID":"AG_1","TransactionID":"SG1","ResultParameters":{"ResultParameter":[` +
 				tc.items + `]}}}`)
 			res, err := ParseAsyncResultBody(payload)
 			if err != nil {
@@ -228,7 +228,7 @@ func TestParseAsyncResultBodyRejectsOversizedBody(t *testing.T) {
 // A body of exactly 1 MiB is accepted: the cap is inclusive, so a legitimate
 // large result is not rejected by an off-by-one.
 func TestParseAsyncResultBodyAcceptsExactCap(t *testing.T) {
-	prefix := `{"Result":{"ResultCode":"0","ResultDesc":"`
+	prefix := `{"Result":{"ResultType":0,"ResultCode":"0","OriginatorConversationID":"o","ConversationID":"c","TransactionID":"t","ResultDesc":"`
 	suffix := `"}}`
 	body := []byte(prefix + strings.Repeat("x", maxAsyncResultBodyBytes-len(prefix)-len(suffix)) + suffix)
 	if len(body) != maxAsyncResultBodyBytes {
@@ -293,8 +293,9 @@ func TestParseAsyncResultBodyRejectsMalformedBodies(t *testing.T) {
 // boundary — a flat forged envelope, or a null / array / scalar `Result` —
 // BEFORE decoding into the typed result, so a body that merely looks like a
 // callback can no longer parse into a zero-value AsyncResult and travel on
-// into caller logic. A present-but-empty `{"Result":{}}` object stays
-// accepted: it is the wrapper shape itself.
+// into caller logic. A present-but-empty `{"Result":{}}` object is the
+// wrapper shape but carries none of the six required scalars (C2), so it
+// now rejects too.
 func TestParseAsyncResultBodyRejectsMissingResultWrapper(t *testing.T) {
 	cases := map[string]string{
 		"empty object":      `{}`,
@@ -311,9 +312,10 @@ func TestParseAsyncResultBodyRejectsMissingResultWrapper(t *testing.T) {
 			}
 		})
 	}
-	// Present-but-empty object wrapper stays accepted (it is the Result object shape).
-	if _, err := ParseAsyncResultBody([]byte(`{"Result":{}}`)); err != nil {
-		t.Fatalf(`{"Result":{}} must still parse: %v`, err)
+	// Present-but-empty object wrapper: the shape is right but all six
+	// scalars are missing (C2), so it rejects fail-closed.
+	if _, err := ParseAsyncResultBody([]byte(`{"Result":{}}`)); err == nil {
+		t.Fatal(`{"Result":{}} accepted, want six-scalar rejection`)
 	}
 }
 

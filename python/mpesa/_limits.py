@@ -16,7 +16,7 @@ Every Daraja-facing reader in this package enforces the SAME 1 MiB bound
   input is measured directly.
 * :func:`check_body_size` -- pre-parse gate used by the callback, result
   and sync-response models before ``json.loads``.
-* :func:`read_capped` (alias :func:`_read_capped`) -- bounded streaming
+* :func:`read_capped` -- bounded streaming
   reader shared by ``auth.TokenManager._refresh`` and
   ``client.MpesaClient._send`` (previously near-identical ``iter_content``
   cap loops in both places). Reads at most ``MAX_BODY_BYTES + 1`` bytes
@@ -43,7 +43,7 @@ import time
 from collections.abc import Iterator
 from typing import Protocol
 
-__all__ = ["MAX_BODY_BYTES", "check_body_size", "read_capped", "_read_capped"]
+__all__ = ["MAX_BODY_BYTES", "check_body_size", "read_capped"]
 
 #: Ingestion cap in BYTES (Go maxResponseLen / TS MAX_RESPONSE_LEN parity).
 MAX_BODY_BYTES = 1_048_576
@@ -212,7 +212,3 @@ def read_capped(response: _StreamableResponse, label: str,
             timer.cancel()
         response.close()
     return b"".join(chunks)
-
-
-#: Back-compat alias: the task-level name for the shared streaming reader.
-_read_capped = read_capped

@@ -37,6 +37,7 @@ from ._redaction import safe_repr, scrub_text
 from .classification import ResultClass, classify_result_code
 from .coercion import coerce_amount, coerce_int, coerce_str, first_wins, safe_json_int
 from .config import emit_security_event as _emit_security_event
+from .responses import _reject_json_constant
 
 __all__ = ["AsyncResult", "Parameter", "ReferenceItem", "BalanceSegment",
            "parse_balance_segments"]
@@ -239,7 +240,8 @@ class AsyncResult:
             data = data.decode("utf-8", errors="replace")
         if isinstance(data, str):
             try:
-                data = json.loads(data, parse_int=safe_json_int)
+                data = json.loads(data, parse_int=safe_json_int,
+                                  parse_constant=_reject_json_constant)
             except (ValueError, RecursionError) as exc:
                 _emit_security_event(
                     "callback_parse_rejected", service="result",
@@ -277,14 +279,17 @@ class AsyncResult:
                   for attr, key in wire}
         params = inner.get("ResultParameters") or {}
         plist = params.get("ResultParameter") if isinstance(params, dict) else None
-        items = tuple(Parameter(key=str(p.get("Key", "")),
+        # Keys join the 4096-char scalar cap their values already carried:
+        # a dict-fed hostile Key otherwise survives into a parsed object
+        # unbounded (JSON-fed keys were only ever bounded by the body cap).
+        items = tuple(Parameter(key=_scalar(str(p.get("Key", ""))),
                                 value_raw=_scalar(p.get("Value")))
                       for p in (plist or []) if isinstance(p, dict))
         ref = inner.get("ReferenceData") or {}
         rlist = ref.get("ReferenceItem") if isinstance(ref, dict) else None
         if isinstance(rlist, dict):  # single-object shape (b2c.md sample)
             rlist = [rlist]
-        refs = tuple(ReferenceItem(key=str(r.get("Key", "")),
+        refs = tuple(ReferenceItem(key=_scalar(str(r.get("Key", ""))),
                                    value=coerce_str(r.get("Value")) or "")
                      for r in (rlist or []) if isinstance(r, dict))
         return cls(_parameters=items, _reference_items=refs, **kwargs)

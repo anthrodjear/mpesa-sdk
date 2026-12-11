@@ -88,7 +88,7 @@ export type { TokenManagerOptions } from "./auth.js";
 
 // ── Client ──────────────────────────────────────────────────────────────
 export { MpesaClient, createClient, createClientFromEnv } from "./client.js";
-export type { MpesaClientOptions } from "./client.js";
+export type { MpesaClientOptions, CallOptions } from "./client.js";
 
 // ── Security observability ──────────────────────────────────────────────
 export { configureSecurityEventSink } from "./types.js";

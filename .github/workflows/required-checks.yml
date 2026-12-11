@@ -87,12 +87,15 @@ jobs:
     # No `name:` override, deliberately.
     #
     # A GitHub Actions check run is named after the job's `name:` if it has one,
-    # and after the job id if it does not. ci.yml's `go`, `python`,
-    # `typescript` and `security` jobs all omit `name:` and produce bare
-    # contexts - verified against PR #26's head SHA, where the check runs are
-    # literally `go`, `python`, `typescript`, `security`. This job id is
-    # `required` and also omits `name:`, so the context is the bare string
-    # `required` - exactly what `Protect main` requires.
+    # and after the job id if it does not — with any matrix values appended.
+    # ci.yml's `go`, `typescript` and `security` jobs omit `name:` and have no
+    # matrix, so they produce bare contexts (`go`, `typescript`, `security` —
+    # verified against PR #26's head SHA). Its `python` job is a version matrix
+    # (3.11/3.12/3.13) and likewise omits `name:`, so its contexts are the
+    # suffixed `python (3.11)`, `python (3.12)` and `python (3.13)`; there is
+    # no bare `python` context any more. EXPECTED_CHECKS below lists all six
+    # names. This job id is `required` and also omits `name:`, so the context
+    # is the bare string `required` — exactly what `Protect main` requires.
     #
     # Adding `name: required / gate` here, or renaming the job, silently breaks
     # every merge to main. Leave the id alone.
@@ -119,10 +122,10 @@ jobs:
       # repeating the names. Adding a fifth CI job means one line here, not an
       # edit to the jq filters as well - a second hand-written copy of this list
       # is exactly how a gate ends up checking something ci.yml stopped running.
-      EXPECTED_CHECKS: '["go","python","typescript","security"]'
+      EXPECTED_CHECKS: '["go","python (3.11)","python (3.12)","python (3.13)","typescript","security"]'
 
       # How long to wait for ci.yml's jobs before giving up and failing closed.
-      # ci.yml's slowest job is capped at 10 minutes (`security`), so 25 minutes
+      # ci.yml's slowest job is capped at 15 minutes (`security`), so 25 minutes
       # of budget is generous; it exists to absorb scheduling delay and runner
       # queueing, not to extend any deadline.
       WAIT_SECONDS: '1500'
@@ -210,7 +213,7 @@ jobs:
           #   failed  - a terminal run whose conclusion is not `success`
           #
           # Both the push-to-develop run and the pull_request run report check
-          # runs under these same four names on the same head SHA, and
+          # runs under these same six names on the same head SHA, and
           # check_suite.head_branch is `develop` for both, so the suite cannot
           # tell them apart. Rather than guess which is which, every run under
           # an expected name must succeed. A red `develop` therefore also holds

@@ -11,6 +11,8 @@ import { inspect } from "node:util";
 import { describe, expect, it } from "vitest";
 
 import { parseSTKCallback } from "../src/callbacks.js";
+import { Config, Environment } from "../src/config.js";
+import { MpesaEnum } from "../src/enums.js";
 import { MpesaError, scrubPiiFromMessage } from "../src/errors.js";
 import { logSafeRequest } from "../src/helpers.js";
 import { MetadataMap, ParsedAsyncResult } from "../src/types.js";
@@ -243,6 +245,7 @@ describe("whitelisted renders scrub PII from free text (unsigned callbacks)", ()
         ResultDesc: `payer ${MSISDN} receipt ${RECEIPT} failed`,
         OriginatorConversationID: `o-${MSISDN}`,
         ConversationID: "c-1",
+        TransactionID: "t-1",
         MerchantRequestID: "mr-1",
         CheckoutRequestID: "ws_CO_1",
       },
@@ -275,11 +278,76 @@ describe("whitelisted renders scrub PII from free text (unsigned callbacks)", ()
         ResultDesc: "ok",
         OriginatorConversationID: "o-1",
         ConversationID: "c-1",
+        TransactionID: "t-1",
         MerchantRequestID: "mr-1",
         CheckoutRequestID: "ws_CO_1",
       },
     });
     expect(res.toString()).not.toContain(MSISDN);
     expect(res.toString()).toContain("[REDACTED]");
+  });
+});
+
+describe("C9 render control-stripping and MetadataMap key scrubbing", () => {
+  it("MetadataMap.toJSON/logSafe scrub MSISDN-shaped and control-bearing keys", () => {
+    const map = new MetadataMap([
+      { Name: MSISDN, Value: "x" },
+      { Name: "bad\nkey\x07", Value: "y" },
+      { Name: "Amount", Value: 100 },
+    ]);
+    expect(map.toJSON().keys).toEqual(["[REDACTED]", "badkey", "Amount"]);
+    expect(map.logSafe().keys).toEqual(["[REDACTED]", "badkey", "Amount"]);
+    const blob = JSON.stringify(map);
+    expect(blob).not.toContain(MSISDN);
+    expect(blob).not.toContain("\n");
+    expect(blob).not.toContain("\x07");
+    // Typed access still reaches values by their real key.
+    expect(map.get(MSISDN)).toBe("x");
+  });
+
+  it("StkCallback renders strip control characters from whitelisted fields", () => {
+    const raw = JSON.stringify({ Body: { stkCallback: {
+      MerchantRequestID: "mr-1", CheckoutRequestID: "ws_CO_1",
+      ResultCode: "0\n1", ResultDesc: "line1\nline2\x1b[31mred\u200bzwsp",
+    } } });
+    const cb = parseSTKCallback(raw);
+    const safe = cb.toJSON();
+    expect(safe.ResultDesc).toBe("line1line2[31mredzwsp");
+    expect(safe.ResultCode).toBe("01");
+    expect(cb.toString()).not.toContain("\n");
+    expect(cb.toString()).not.toContain("\x1b");
+    // The raw field is untouched — only renders are stripped.
+    expect(cb.ResultDesc).toContain("\n");
+  });
+
+  it("ParsedAsyncResult renders strip control characters from whitelisted fields", () => {
+    const res = ParsedAsyncResult.parse({
+      Result: {
+        ResultType: 0, ResultCode: "0", ResultDesc: "ok\x07done",
+        OriginatorConversationID: "o-1", ConversationID: "c-1", TransactionID: "t-1",
+      },
+    });
+    expect(res.toJSON().ResultDesc).toBe("okdone");
+    expect(res.toString()).not.toContain("\x07");
+  });
+
+  it("Config and Environment renders strip controls from the environment name", () => {
+    const env = new Environment("pro\x07d\nlive", "https://sandbox.safaricom.co.ke");
+    const cfg = new Config({
+      consumerKey: "test-key-1234", consumerSecret: "s", shortcode: "174379", passkey: "p",
+      environment: env,
+    });
+    expect(cfg.toString()).not.toContain("\x07");
+    expect(cfg.toString()).not.toContain("\n");
+    expect(cfg.toJSON().environment).toBe("prodlive");
+    expect(env.toString()).toBe("prodlive");
+    expect(env.toJSON()).toBe("prodlive");
+  });
+
+  it("MpesaEnum renders strip controls from a hostile custom wire key", () => {
+    const hostile = new MpesaEnum("BAD\nVALUE\x1b");
+    expect(hostile.toString()).toBe("BADVALUE");
+    expect(hostile.toJSON()).toBe("BADVALUE");
+    expect(JSON.stringify(hostile)).toBe('"BADVALUE"');
   });
 });

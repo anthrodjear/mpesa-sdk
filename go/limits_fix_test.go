@@ -1193,10 +1193,11 @@ func TestGatewayAnsweredErrorsKeepTheDailyReservation(t *testing.T) {
 			handler: func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusOK)
-				// ResponseCode as a NUMBER: the real Daraja inconsistency
-				// FlexString exists for on READ paths; the ack model wants a
-				// string, so json.Unmarshal fails after the gateway answered.
-				_, _ = w.Write([]byte(`{"ResponseCode": 0}`))
+				// OriginatorConversationID as an ARRAY: a rigid string field,
+				// so json.Unmarshal fails after the gateway answered.
+				// (ResponseCode itself is FlexString since C3 and now
+				// coerces a numeric spelling instead of failing.)
+				_, _ = w.Write([]byte(`{"OriginatorConversationID": []}`))
 			},
 		},
 	}

@@ -94,12 +94,27 @@ check_line() {
   fi
 }
 
+# The 11 true version literals .bumpversion.toml maintains that still exist
+# as literals: the 6 below, the 3 after them (current_version itself and the
+# two security-event copies that previously drifted to 0.9.0 across three
+# bumps), and both package-lock.json copies checked next. The two CHANGES.md
+# entries in .bumpversion.toml are heading transforms ("# Unreleased" ->
+# "# X.Y.Z (date)"), not literals, and are deliberately not checked here.
+# The security-events test pin is also not checked: it is no longer a literal
+# (the test derives SDK_VERSION from package.json at runtime, so it cannot
+# drift from it). NOTE: .bumpversion.toml no longer carries an entry for
+# that removed literal — the entry was removed (see the NOTE at the tail of
+# .bumpversion.toml), so no stale search remains for bump-my-version to
+# trip on.
 check_line go/version.go "const Version = \"$version\"" "Go version"
 check_line python/setup.py "setup(version=\"$version\")" "setup.py version"
 check_line python/pyproject.toml "version = \"$version\"" "pyproject.toml version"
 check_line python/mpesa/__init__.py "__version__ = \"$version\"" "Python package __version__"
 check_line typescript/package.json "  \"version\": \"$version\"," "package.json version"
 check_line typescript/src/index.ts "export const VERSION = \"$version\";" "TypeScript VERSION"
+check_line .bumpversion.toml "current_version = \"$version\"" ".bumpversion.toml current_version"
+check_line typescript/src/types.ts "const SECURITY_EVENT_SDK_VERSION = \"$version\";" "TypeScript security-event SDK version"
+check_line python/mpesa/config.py "_SDK_VERSION = \"$version\"" "Python security-event _SDK_VERSION"
 
 lock=typescript/package-lock.json
 if [ -f "$lock" ]; then
@@ -114,7 +129,7 @@ if [ -f "$lock" ]; then
     add_error 4 "packages[''] version in $lock is '${pkg_line:-<missing>}', expected '      \"version\": \"$version\",'"
   fi
   if [ "$root_line" = "  \"version\": \"$version\"," ] && [ "$pkg_line" = "      \"version\": \"$version\"," ]; then
-    ok "all 8 authoritative literals equal $version"
+    ok "all 11 authoritative literals equal $version"
   fi
 else
   add_error 4 "$lock is missing. Fix: restore the file from main."

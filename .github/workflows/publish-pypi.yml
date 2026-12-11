@@ -35,8 +35,9 @@ jobs:
   #
   #   1. ANCESTRY — the tagged commit is an ancestor of (or equal to) `main`.
   #      A tag on an unmerged or dangling branch is not a release.
-  #   2. CI — the `go`, `python`, `typescript` and `security` check runs all
-  #      report `success` for the exact tagged SHA. ci.yml now also triggers on
+  #   2. CI — the `go`, `python (3.11)`, `python (3.12)`, `python (3.13)`,
+  #      `typescript` and `security` check runs all report `success` for the
+  #      exact tagged SHA. ci.yml now also triggers on
   #      `tags`, so those runs exist for the tag itself.
   #
   # The check-run poll below is the same logic as promote.yml's `reverse-sync`
@@ -106,15 +107,19 @@ jobs:
           echo "Ancestry OK: ${PUSH_SHA:0:7} is reachable from main ${MAIN_SHA:0:7}."
 
           # -----------------------------------------------------------------
-          # 2. CI gate. The four bare check contexts ci.yml produces (no
-          # `name:` override on those jobs), with the same "every run under an
+          # 2. CI gate. The six check contexts ci.yml produces: bare `go`,
+          # `typescript` and `security` (no `name:` override, no matrix) plus
+          # one suffixed context per python matrix leg — `python (3.11)`,
+          # `python (3.12)`, `python (3.13)` (no `name:` override, so the
+          # matrix values are appended; there is no bare `python` context) —
+          # with the same "every run under an
           # expected name must succeed" rule as required-checks.yml: a second,
           # red run under one of these names holds the release rather than
           # letting a green run hide it. A tag push and its CI run start
           # together, so the first polls may see NO check runs yet — wait
           # instead of failing a release on a race.
           # -----------------------------------------------------------------
-          EXPECTED='["go","python","typescript","security"]'
+          EXPECTED='["go","python (3.11)","python (3.12)","python (3.13)","typescript","security"]'
           READY=0
           DETAIL="no check runs were read"
           # 30 attempts x 30s = 15 minutes. The CI being waited on takes ~4
@@ -154,7 +159,7 @@ jobs:
           done
 
           if [ "$READY" -ne 1 ]; then
-            echo "::error::Release refused: go/python/typescript/security are not all success for tag SHA ${PUSH_SHA} after 15 minutes of polling (${DETAIL}). Nothing was built or published. Intended remediation: re-run the release-gate job once CI has completed." >&2
+            echo "::error::Release refused: go/python (3.11/3.12/3.13)/typescript/security are not all success for tag SHA ${PUSH_SHA} after 15 minutes of polling (${DETAIL}). Nothing was built or published. Intended remediation: re-run the release-gate job once CI has completed." >&2
             {
               echo "### release-gate: FAILED - CI not green in time"
               echo
@@ -165,7 +170,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo "CI gate passed: go/python/typescript/security all success for ${PUSH_SHA}."
+          echo "CI gate passed: go/python (3.11/3.12/3.13)/typescript/security all success for ${PUSH_SHA}."
 
   build:
     name: Build and verify distributions

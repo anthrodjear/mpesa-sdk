@@ -28,7 +28,7 @@
 
 import { constants, publicEncrypt, randomBytes, X509Certificate } from "node:crypto";
 // Acyclic: errors.ts imports nothing from this module.
-import { scrubPiiFromMessage } from "./errors.js";
+import { scrubRenderText } from "./errors.js";
 
 // ---------------------------------------------------------------------------
 // EAT timezone constants
@@ -162,6 +162,14 @@ const PHONE_RE = /^254[17]\d{8}$/;
  * @see docs/apis/getting-started.md — "Phone Number Format"
  */
 export function normalizePhone(raw: string): string {
+  // Untyped-JS guard: a missing/non-string phone must surface as the typed
+  // MSISDN error (length-only, never the value), not a raw TypeError.
+  if (typeof raw !== "string") {
+    throw new Error(
+      "mpesa: input is not a valid Kenyan MSISDN " +
+        `(got 0 characters, want 07XX/+2547XX/2547XX)`,
+    );
+  }
   if (raw.length > MAX_MSISDN_INPUT) {
     throw new Error("mpesa: input too long for a Kenyan MSISDN");
   }
@@ -407,6 +415,15 @@ const REDACTED_FIELDS: ReadonlySet<string> = new Set([
   "taxPayerPIN",
   "payerName",
   "payerNumber",
+  // Generic credential spellings (C9): any of these field names, in any
+  // casing or snake_case folding, carries a live secret by definition.
+  "password",
+  "consumerSecret",
+  "accessToken",
+  "token",
+  "authorization",
+  "apiKey",
+  "secret",
   // MSISDN / phone PII — wire spellings first, then caller aliases.
   "partyA",
   "partyB",
@@ -429,13 +446,26 @@ const URL_FIELDS: ReadonlySet<string> = new Set([
   "confirmationURL",
 ]);
 
-/** Lowercase keys for case-insensitive redaction of both naming styles. */
-const REDACTED_FIELDS_LC: ReadonlySet<string> = new Set(
-  Array.from(REDACTED_FIELDS, (key) => key.toLowerCase()),
+/**
+ * Key folding for redaction matching (C9): lowercase + strip underscores,
+ * so `accessToken`, `AccessToken`, `access_token` and `ACCESS_TOKEN` all
+ * fold to `accesstoken` and share one rule. Folding only ever ADDS matches
+ * for underscore spellings of listed names — `token_type` folds to
+ * `tokentype`, which is not a listed secret name and stays visible.
+ */
+function foldKey(key: string): string {
+  return key.toLowerCase().replace(/_/g, "");
+}
+
+const REDACTED_FIELDS_FOLDED: ReadonlySet<string> = new Set(
+  Array.from(REDACTED_FIELDS, foldKey),
 );
-const URL_FIELDS_LC: ReadonlySet<string> = new Set(
-  Array.from(URL_FIELDS, (key) => key.toLowerCase()),
+const URL_FIELDS_FOLDED: ReadonlySet<string> = new Set(
+  Array.from(URL_FIELDS, foldKey),
 );
+
+/** MSISDN shapes as bare numbers (C9 numeric-leaf scrub). */
+const NUMERIC_MSISDN_RE = /^(?:0[17][0-9]{8}|254[17][0-9]{8})$/;
 
 /**
  * A redacted COPY of a request object, safe to `console.log` /
@@ -457,11 +487,16 @@ const URL_FIELDS_LC: ReadonlySet<string> = new Set(
  *
  * Redaction is RECURSIVE over plain objects and arrays: a secret hidden in a
  * nested request object or an array element is just as live as a top-level
- * one. A field whose (case-insensitive) name is a secret or URL field is
- * redacted REGARDLESS of its value type — a `{ href: "https://h/cb/TOKEN" }`
- * object under `callBackURL` must not survive because it is not a string.
- * Cycles are broken with an ancestor set; non-plain objects (Date, Buffer,
- * URL, ...) are left as-is because they are not request containers.
+ * one. A field whose folded name (lowercase, underscores stripped — so
+ * snake_case spellings match too) is a secret or URL field is redacted
+ * REGARDLESS of its value type — a `{ href: "https://h/cb/TOKEN" }` object
+ * under `callBackURL` must not survive because it is not a string. Cycles
+ * are broken with an ancestor set. Non-plain containers (URL, Map, Set,
+ * Buffer/typed arrays) are redacted to the marker — their string/JSON forms
+ * can carry the very secrets this copy exists to hide — while other objects
+ * with a meaningful `String()` form (enums, dates) render as their scrubbed
+ * string form. String leaves, numeric MSISDN-shaped leaves and object KEYS
+ * are all render-scrubbed (controls stripped, PII masked).
  *
  * @param req - Any request object (a deep redacted copy is returned).
  * @returns A new object with the fields above redacted at every depth.
@@ -478,18 +513,55 @@ export function logSafeRequest<T extends Record<string, unknown>>(
   // `req` is an ancestor of every nested value; a back-reference to it is a cycle.
   const ancestors = new Set<object>([req]);
   for (const key of Object.keys(req)) {
-    out[key] = redactField(key, req[key], ancestors);
+    // Output keys are render-scrubbed too: an MSISDN-shaped or
+    // control-bearing key must not ride into a log line as a key.
+    out[scrubRenderText(key)] = redactField(key, req[key], ancestors);
   }
   return out;
 }
 
 /** Redact a named field by NAME (regardless of value type), else deep-copy its value. */
 function redactField(key: string, value: unknown, ancestors: Set<object>): unknown {
-  const lower = key.toLowerCase();
-  if (REDACTED_FIELDS_LC.has(lower) || URL_FIELDS_LC.has(lower)) {
+  const folded = foldKey(key);
+  if (REDACTED_FIELDS_FOLDED.has(folded) || URL_FIELDS_FOLDED.has(folded)) {
     return "[REDACTED]";
   }
   return redactValue(value, ancestors);
+}
+
+/**
+ * Render a non-plain container safely (C9). URL/Map/Set/ArrayBuffer views
+ * (incl. Buffer) collapse to the marker — a URL's href can carry a callback
+ * capability token under an innocuous field name, a Map's entries are
+ * invisible to the name walk, and a Buffer's JSON form is its raw bytes.
+ * Dates render as ISO text; any other object renders as its scrubbed
+ * `String()` form (this is what lets enum instances ride along as their
+ * wire key), falling back to the marker when the default object tag is all
+ * `String()` can say.
+ */
+function redactNonPlain(value: object): unknown {
+  if (
+    value instanceof URL ||
+    value instanceof Map ||
+    value instanceof Set ||
+    value instanceof ArrayBuffer ||
+    ArrayBuffer.isView(value)
+  ) {
+    return "[REDACTED]";
+  }
+  if (value instanceof Date) {
+    return scrubRenderText(
+      Number.isNaN(value.getTime()) ? "Invalid Date" : value.toISOString(),
+    );
+  }
+  let text: string;
+  try {
+    text = String(value);
+  } catch {
+    return "[REDACTED]";
+  }
+  if (text.startsWith("[object ")) return "[REDACTED]";
+  return scrubRenderText(text);
 }
 
 /**
@@ -514,21 +586,29 @@ function redactValue(value: unknown, ancestors: Set<object>): unknown {
   }
   if (value !== null && typeof value === "object") {
     const proto = Object.getPrototypeOf(value);
-    if (proto !== Object.prototype && proto !== null) return value;
+    if (proto !== Object.prototype && proto !== null) return redactNonPlain(value);
     if (ancestors.has(value)) return "[CIRCULAR]";
     ancestors.add(value);
     try {
       const out: Record<string, unknown> = {};
       for (const key of Object.keys(value)) {
-        out[key] = redactField(key, (value as Record<string, unknown>)[key], ancestors);
+        out[scrubRenderText(key)] = redactField(
+          key, (value as Record<string, unknown>)[key], ancestors,
+        );
       }
       return out;
     } finally {
       ancestors.delete(value);
     }
   }
+  if (typeof value === "number" || typeof value === "bigint") {
+    // A bare numeric MSISDN leaf (2547… as a JSON number) is PII exactly
+    // like its string spelling — the name sets cannot see it, so the leaf
+    // shape decides. Ordinary amounts/ids are untouched.
+    return NUMERIC_MSISDN_RE.test(String(value)) ? "[REDACTED]" : value;
+  }
   if (typeof value === "string") {
-    return scrubPiiFromMessage(value);
+    return scrubRenderText(value);
   }
   return value;
 }

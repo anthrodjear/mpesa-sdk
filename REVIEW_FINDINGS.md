@@ -1,5 +1,12 @@
 # M-Pesa Daraja SDK — Independent Review (findings ledger)
 
+> **⚠️ HISTORICAL — this ledger records the 2026-11-29 independent review
+> (versions initially reviewed 0.9.0, final release line 0.11.0), not the
+> current release.** The current source line is **0.12.1** (last published
+> release: 0.12.0). Findings, severities and "open" markers below describe
+> that review at that time and are preserved for the record only; do not
+> use this document as a current status report.
+
 **Status:** 🔄 **REVIEW COMPLETE — final verdict CLEAN.** All 12 review agents reported; every finding below has
 been re-verified by the coordinator against the cited `file:line` before being recorded. Review is
 strictly **read-only**: `git status --porcelain` verified clean (only the two untracked docs) at the

@@ -5,8 +5,25 @@
  * TransactionStatusRequest enforces transactionID ⊕ originalConversationID
  * via a discriminated union: both-present and both-absent must be compile
  * errors, single-identifier variants must compile cleanly.
+ *
+ * This file is also the gated compile-time pin for barrel type exports:
+ * `test/` is excluded from both tsconfigs and vitest does not typecheck
+ * tests, so type aliases in test files can never fail a gate. An exported
+ * alias here fails `npm run typecheck:examples` if the barrel drops the
+ * name.
  */
-import { CommandID, type TransactionStatusRequest } from "@mpesa-sdk/core";
+import {
+  CommandID,
+  type CallOptions,
+  type TransactionStatusRequest,
+} from "@mpesa-sdk/core";
+
+/**
+ * Barrel pin: `CallOptions` must be exported from `@mpesa-sdk/core`
+ * (src/index.ts re-exports it from client.ts). Exported (not a bare local
+ * alias) so `noUnusedLocals` cannot flag it.
+ */
+export type _CallOptionsExported = CallOptions;
 
 const base = {
   initiator: "testapi",

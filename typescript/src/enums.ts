@@ -11,6 +11,8 @@
  * @packageDocumentation
  */
 
+import { stripRenderControls } from "./errors.js";
+
 /**
  * Base class for wire-safe string enums. Each instance carries a semantic
  * `value` and a `wireKey` emitted on the wire. `toString()`, `toJSON()` and
@@ -53,12 +55,14 @@ export class MpesaEnum<T extends string> {
     Object.freeze(this);
   }
 
-  /** Returns `wireKey` for URL encoding and template-literal interpolation. */
-  toString(): string { return this.wireKey; }
+  /** Returns `wireKey` for URL encoding and template-literal interpolation.
+   *  Control/format runes are stripped at this render boundary (standard
+   *  wire keys contain none, so the gateway string is unchanged). */
+  toString(): string { return stripRenderControls(this.wireKey); }
   /** Returns `wireKey` so `JSON.stringify()` emits the exact gateway string. */
-  toJSON(): string { return this.wireKey; }
+  toJSON(): string { return stripRenderControls(this.wireKey); }
   /** Returns `wireKey` for implicit coercion in template literals and string ops. */
-  [Symbol.toPrimitive](_hint: string): string { return this.wireKey; }
+  [Symbol.toPrimitive](_hint: string): string { return stripRenderControls(this.wireKey); }
 
   /**
    * Strict exact-match lookup — never trimmed, case-folded or fuzzy.
@@ -79,7 +83,7 @@ export class MpesaEnum<T extends string> {
       if (match !== undefined) return match;
     }
     throw new TypeError(
-      `invalid enum value: expected one of ${JSON.stringify(validSet)}, got ${safeStringify(value)}`,
+      `invalid enum value: expected one of ${JSON.stringify(validSet)}, got ${stripRenderControls(safeStringify(value))}`,
     );
   }
 }
@@ -90,7 +94,7 @@ export class MpesaEnum<T extends string> {
  *
  * @example
  * ```ts
- * const body = { TransactionType: TransactionType.BillPayGoods.wireKey };
+ * const body = { TransactionType: TransactionType.PayBillOnline.wireKey };
  * ```
  * @see docs/apis/stk-push.md
  */

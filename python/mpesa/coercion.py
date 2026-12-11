@@ -38,9 +38,14 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+# _redaction is dependency-free (re/unicodedata only), so importing its
+# control-category set here cannot cycle: exceptions -> _redaction and
+# coercion -> exceptions already run in that order at package import.
+from ._redaction import _CONTROL_CATS
 from .exceptions import InvalidTokenError
 
 __all__ = ["coerce_str", "coerce_int", "safe_json_int", "coerce_amount",
@@ -315,6 +320,7 @@ def coerce_token(raw: Any) -> str | None:
     | ``None``          | ``None`` | JSON null = explicit absence     |
     | ``""``/``"   "``  | ``""``   | empty -> auth raises "missing"   |
     | bool/int/float/dict/list | raises | never stringified into a cache |
+    | control runes anywhere (Cc/Cf/Zl/Zp) | raises | header-injection gate |
 
     Why a dedicated helper instead of ``coerce_str``: the generic coercion
     turns unknown shapes into compact JSON, so ``{"access_token": null}``
@@ -323,7 +329,10 @@ def coerce_token(raw: Any) -> str | None:
     cache (FIX 1). A bearer is a CREDENTIAL, so it is the one field where
     "lenient re-serialization" is the wrong default: a non-string value
     raises instead of being cached, and only ``None`` is reported as
-    absence.
+    absence. A string carrying control/format/line-separator runes
+    (``Cc``/``Cf``/``Zl``/``Zp`` anywhere after the edge trim) likewise
+    raises -- it would otherwise be interpolated into an ``Authorization``
+    header verbatim -- and the error never echoes the token.
 
     Example::
 
@@ -334,7 +343,16 @@ def coerce_token(raw: Any) -> str | None:
     if raw is None:
         return None
     if isinstance(raw, str):
-        return raw.strip()
+        token = raw.strip()
+        if any(unicodedata.category(ch) in _CONTROL_CATS for ch in token):
+            # Value-free (length-only is the most that may travel): the
+            # token itself is a credential and must never reach a log via
+            # this message, however hostile its shape.
+            raise InvalidTokenError(
+                "mpesa: access_token contains control characters "
+                f"({len(token)} characters) -- refusing to cache a "
+                "non-cacheable bearer")
+        return token
     raise InvalidTokenError(
         "mpesa: access_token must be a JSON string, got "
         f"{type(raw).__name__} -- refusing to cache a non-string bearer")

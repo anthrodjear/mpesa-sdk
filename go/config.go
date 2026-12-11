@@ -300,7 +300,9 @@ func (c Config) Validate() error {
 	}
 	if c.Shortcode != "" {
 		if ok, _ := regexp.MatchString(`^\d{5,10}$`, c.Shortcode); !ok {
-			return fmt.Errorf("mpesa: invalid shortcode %q: must be 5–10 digits", c.Shortcode)
+			// Length only (C9): a mistakenly supplied MSISDN must not
+			// travel into logs through this validation error.
+			return fmt.Errorf("mpesa: invalid shortcode (got %d bytes): must be 5–10 digits", len(c.Shortcode))
 		}
 	}
 	if strings.Contains(c.ConsumerKey, ":") {

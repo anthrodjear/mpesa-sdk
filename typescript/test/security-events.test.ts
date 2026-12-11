@@ -14,7 +14,9 @@ import {
   Config,
   Environment,
 } from "../src/config.js";
+import { readFileSync } from "node:fs";
 import { NotDispatchedError, TokenManager } from "../src/auth.js";
+import { callbackTokenEqual } from "../src/callback-token.js";
 import { TransactionType } from "../src/enums.js";
 import {
   configureSecurityEventSink,
@@ -49,7 +51,9 @@ export type ClosedSecurityEventShape = Assert<
   Equal<keyof SecurityEvent, (typeof EXPECTED_KEYS)[number]>
 >;
 
-const SDK_VERSION = "0.12.1";
+const SDK_VERSION = (
+  JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }
+).version;
 // Obviously fake fixture values (never real credentials): the assertions
 // below verify none of them can reach an emitted event.
 const FIXTURE_KEY = "fixture-key-0000";
@@ -415,20 +419,37 @@ describe("sink semantics", () => {
 // ---------------------------------------------------------------------------
 
 describe("not wired in TypeScript", () => {
-  it("callback_token_mismatch has no in-scope detection site", async () => {
+  it("callback_token_mismatch — a real wrong-token comparison emits nothing", async () => {
     configureSecurityEventSink(sink);
-    // callbackTokenEqual lives in src/callback-token.ts (out of scope for
-    // this task's file set) and no allowed file invokes it.
+    // Exercise the actual detection candidate: callbackTokenEqual with a
+    // wrong (same-length) token returns false, but src/callback-token.ts
+    // emits no security event — the comparison is a pure predicate the
+    // CALLER's endpoint gate observes, not an SDK detection site.
+    expect(callbackTokenEqual("expected-token-0001", "wrong-token-0000001")).toBe(false);
+    expect(callbackTokenEqual("expected-token-0001", "expected-token-0001")).toBe(true);
     await flush();
-    expect(events.map((e) => e.event)).not.toContain("callback_token_mismatch");
+    expect(events).toEqual([]);
   });
 
-  it("tls_pin_failed is Go-only (no SPKI pin verification in TypeScript)", async () => {
+  it("tls_pin_failed is Go-only — the TLS-downgrade guard fires but emits no pin event", async () => {
     configureSecurityEventSink(sink);
-    // The NODE_TLS_REJECT_UNAUTHORIZED guard in client.ts fails construction,
-    // but it is a configuration refusal, not a pin-verification failure;
-    // mislabelling it would mislead operators.
+    // Exercise the real guard site: NODE_TLS_REJECT_UNAUTHORIZED=0 makes
+    // TokenManager construction fail closed. That refusal is a configuration
+    // gate, not an SPKI pin-verification failure, so no tls_pin_failed (or
+    // any other) event is emitted for it.
+    const had = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    try {
+      expect(() => new TokenManager({
+        baseUrl: "https://sandbox.safaricom.co.ke",
+        consumerKey: "k", consumerSecret: "s",
+      })).toThrow(/NODE_TLS_REJECT_UNAUTHORIZED/);
+    } finally {
+      if (had === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = had;
+    }
     await flush();
     expect(events.map((e) => e.event)).not.toContain("tls_pin_failed");
+    expect(events).toEqual([]);
   });
 });

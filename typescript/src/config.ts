@@ -54,6 +54,7 @@ import {
   type PartialTransactionLimits,
   type TransactionLimits,
 } from "./limits.js";
+import { stripRenderControls } from "./errors.js";
 
 /**
  * Daraja platform environment — sandbox or production.
@@ -84,8 +85,8 @@ export class Environment {
     Environment.SANDBOX, Environment.PRODUCTION,
   ]);
 
-  toString(): string { return this.name; }
-  toJSON(): string { return this.name; }
+  toString(): string { return stripRenderControls(this.name); }
+  toJSON(): string { return stripRenderControls(this.name); }
 }
 
 /**
@@ -156,7 +157,7 @@ function isAscii(s: string): boolean {
  */
 function maskCredential(value: string): string {
   if (value.length <= 8) return "****";
-  return `${value.slice(0, 4)}...${value.slice(-4)}`;
+  return stripRenderControls(`${value.slice(0, 4)}...${value.slice(-4)}`);
 }
 
 /**
@@ -467,7 +468,9 @@ export class Config {
    * ```
    */
   toString(): string {
-    return `Config(${this.environment.name}, shortcode=${this.shortcode}, key=${this.maskedConsumerKey})`;
+    return stripRenderControls(
+      `Config(${this.environment.name}, shortcode=${this.shortcode}, key=${this.maskedConsumerKey})`,
+    );
   }
 
   /**
@@ -482,9 +485,9 @@ export class Config {
    */
   toJSON(): { shortcode: string; environment: string; key: string } {
     return {
-      shortcode: this.shortcode,
-      environment: this.environment.name,
-      key: this.maskedConsumerKey,
+      shortcode: stripRenderControls(this.shortcode),
+      environment: stripRenderControls(this.environment.name),
+      key: stripRenderControls(this.maskedConsumerKey),
     };
   }
 

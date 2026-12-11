@@ -57,13 +57,19 @@ def callback_token_equal(expected: str, provided: str) -> bool:
 
     Non-string inputs (``None``, bytes, ints, ...) return False instead
     of raising ``AttributeError`` on ``.encode()``: a forged or
-    mis-wired callback must fail closed, never crash the endpoint.
+    mis-wired callback must fail closed, never crash the endpoint. The
+    same applies to lone SURROGATES (``"\\ud800"`` from a lossy decode):
+    they pass ``isinstance(str)`` but ``.encode()`` raises
+    ``UnicodeEncodeError``, which is caught here and fails closed.
     """
-    verdict = (
-        isinstance(expected, str) and isinstance(provided, str)
-        and bool(expected) and bool(provided)
-        and hmac.compare_digest(expected.encode(), provided.encode())
-    )
+    try:
+        verdict = (
+            isinstance(expected, str) and isinstance(provided, str)
+            and bool(expected) and bool(provided)
+            and hmac.compare_digest(expected.encode(), provided.encode())
+        )
+    except UnicodeEncodeError:
+        verdict = False
     if not verdict:
         # The comparison RESULT is telemetry-worthy; the operands are not.
         # Neither token is ever copied into the event (they ride in URLs).

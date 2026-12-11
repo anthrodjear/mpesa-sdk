@@ -168,10 +168,12 @@ from this document should treat the table below as the authoritative scope — a
 | Client-side transaction limits (per-transaction ceiling; per-day ceiling opt-in) | ✅ `go/limits.go`, enforced through `ValidateWithLimits` | ✅ `python/mpesa/limits.py`, enforced through each model's `validate()` | ✅ `typescript/src/limits.ts`, enforced through `MpesaClient._enforceLimits` |
 | 1 MiB body cap enforced before parsing — STK callback | ✅ `ParseSTKCallback` | ✅ `StkCallbackResult.from_json` | ✅ `parseSTKCallback` |
 | 1 MiB body cap enforced before parsing — async `Result` envelope | ✅ `ParseAsyncResultBody` (package-level and `Client`-scoped) | ✅ `AsyncResult.from_json` | ✅ `parseAsyncResultJson` / `parseAsyncResultBody` |
-| TLS-downgrade guard before credential-bearing dispatch | ✅ injected transports with `InsecureSkipVerify` are refused | ✅ effective `verify` re-checked immediately before the OAuth GET | ✅ re-checked at construction, before each Bearer POST and before the Basic-auth GET, including hand-built `TokenManager`s |
-| Injected transport/session isolation | ✅ deep-cloned `*http.Transport`, opaque opt-in only | ✅ clone drops caller `hooks`/`params` alongside `auth`/`trust_env` | ✅ any injected `fetch`/`now`/`timeoutMs` keeps a private `TokenManager` |
+| TLS-downgrade guard before credential-bearing dispatch | ✅ injected transports with `InsecureSkipVerify` are refused | ✅ effective `verify` re-checked immediately before the OAuth GET and before each Bearer POST | ✅ re-checked at construction, before each Bearer POST and before the Basic-auth GET, including hand-built `TokenManager`s |
+| Injected transport/session isolation | ✅ deep-cloned `*http.Transport`, opaque opt-in only | ⚠️ clone drops caller `hooks`/`params` alongside `auth`/`trust_env` and (standard `HTTPAdapter` only) forces `Retry(total=0, redirect=0)` on the clone; **non-standard adapters pass by reference — a documented trust transfer** (see below) | ⚠️ any injected `fetch`/`now`/`timeoutMs` keeps a private `TokenManager`; an injected `fetch` itself is a trust transfer — it sees every credential-bearing request |
 
 **On injected Go transports:** the OAuth leg sends the Consumer Key and Secret as HTTP Basic credentials and every business call sends a bearer token, so an injected `Config.HTTPClient` is part of the trust boundary. By default `NewClient` fails closed: it deep-clones an injected `*http.Transport` (including a separate clone of its `TLSClientConfig`), refuses any reachable transport with `InsecureSkipVerify` set — including one reached through `Unwrap()` or a struct field, and failing closed on a panicking or over-deep chain — and refuses a custom `RoundTripper` whose TLS settings cannot be inspected (for example a wrapper hiding an inner transport behind a func/closure field). The supported approach for proxies, tracing and tests is to configure the underlying `*http.Transport` (`Proxy`, `DialContext`, `RootCAs`, etc.) directly, or expose it through `Unwrap()`/a field so the check can see it; a default refusal names the concrete transport type. For genuinely opaque custom `RoundTripper`s — tracing or service-mesh wrappers and test doubles that cannot expose their inner transport — `Config.AllowOpaqueHTTPTransport` (default `false`) is an explicit power-user escape hatch: setting it lets `NewClient` accept an uninspectable transport, and the caller then guarantees that the wrapper performs proper TLS verification. That guarantee matters because an unverified TLS peer can take the Basic credential or a live bearer and act as the merchant. The flag relaxes **nothing else**: an inspectable transport with `InsecureSkipVerify` is still refused, an insecure process-wide `http.DefaultTransport` is still refused (a nil injected `Transport` uses the SDK's checked transport), the trusted base-URL allowlist still applies, and `Config.TLSPinningEnabled` still refuses custom/wrapped `RoundTripper`s (install `VerifyPeerCertificate` via `mpesa.SPKIVerifier` yourself if you pin your own transport). Prefer an inspectable transport whenever you can — the flag is a last resort, not a configuration shortcut. Mutating the caller's original transport after `NewClient` also cannot weaken TLS on the live client, which uses the SDK's clones.
+
+**On injected Python/TypeScript transports (trust transfers, not isolation):** Python's clone of a *standard* `HTTPAdapter` is pool-isolated, drops the caller's `hooks`/`params`/`auth`/`trust_env`, and now forces `Retry(total=0, redirect=0)` so a cloned adapter cannot silently retry or redirect credential-bearing traffic — but a **non-standard adapter (subclass or exotic) is passed through by reference**, because rebuilding it as a plain `HTTPAdapter` would silently drop the behaviour the caller mounted it for (tracing middleware included). That adapter therefore remains inside the trust boundary and can observe or alter requests; refusing exotic adapters outright was rejected for exactly that tracing use-case. TypeScript is analogous: an injected `fetch` is caller code in the request path and sees the same headers and bodies. Inject transports only from code you trust, in every engine.
 
 **On `close()` semantics (not at parity):** Python's `MpesaClient.close()` clears the cached bearer
 via `TokenManager.clear()` and then closes its session; Go's `Client.Close()` clears the cached
@@ -182,10 +184,16 @@ and clears the cached bearer **only when the client owns its `TokenManager` priv
 also does not cancel an OAuth refresh already in flight; the closed client will not use its result.
 
 **On the callback-URL guard:** the blocked set (loopback, private, link-local, multicast,
-unique-local, unspecified, IPv6 and `::ffff:`-embedded IPv4 tails, bare `localhost`, embedded
+unique-local, unspecified, IPv6 and `::ffff:`-embedded IPv4 tails, bare and `*.localhost`
+hosts, embedded
 `user:pass@` credentials, and every `inet_aton` alias — `0x7f000001`, `017700000001`,
 `2130706433`, `127.1`, including one appended with a trailing DNS root label) is identical
-across engines, and all three enforce it — verified identical by a ~22,500-case programmatic
+across engines for the shared CIDR/name policy, and all three enforce it — with three
+waived residual spellings that "identical" does **not** cover: 6to4 `2002::/16` and
+IPv4-compatible `::/96` literals embedding a private IPv4 are accepted in all three, and
+Python additionally keeps a `%`-suffixed public host (`8.8.8.8%09`) accepted as a legacy
+name after judging the pre-`%` part. See `contract/known-divergences.md` ("SSRF residual
+spellings") for the ledger rows. The shared policy was verified identical by a ~22,500-case programmatic
 comparison in the 0.6.0 re-review (0.4.0's TypeScript divergences, including the trailing-dot
 bypass and the over-broad refusal of public IPv4-mapped hosts, are closed). Go and Python reject
 Unicode Cf-decorated URLs and malformed DNS names; TypeScript now has the same two guards
@@ -241,7 +249,7 @@ query strings, MSISDNs, receipts or exact amounts into it.
 | `statusCode` | HTTP status when one is known, otherwise absent/0 |
 | `gatewayErrorCode` | Daraja `errorCode` only (no `errorMessage`) when available |
 | `generation` | OAuth token generation, when the event relates to a token |
-| `amountBucket` | Coarse magnitude bucket, never an exact amount |
+| `amountBucket` | Coarse magnitude bucket, never an exact amount (rendering is per-engine — Go `"1e5"`/`"0"`, Python `"10^5"`/`None`, TypeScript `5`/`null`; see `contract/known-divergences.md`) |
 
 Events: `callback_parse_rejected`, `callback_token_mismatch`, `refresh_forced`,
 `refresh_rate_limited`, `unauthorized_retry`, `daily_limit_rejected`,
@@ -258,7 +266,14 @@ never writes to disk, logs, or the network itself. Your application owns
 sink registration, delivery, retention, alert thresholds and correlation with
 its own callback-outbox ledger. A sink exception is swallowed so it cannot
 turn a rejected request into an outage; alert on missing events as well as
-spikes, because a silent sink is indistinguishable from no attack.
+spikes, because a silent sink is indistinguishable from no attack. **Sink
+tenancy is process-wide in Python and TypeScript:** registration is a single
+process-wide slot, so the last explicit registration wins for every client in
+the process (Go's sink is per-`Client` via `Config`). Constructing a client
+*without* a sink never clears another client's registration — unregister
+explicitly (`configure_security_event_sink(None)` / `configureSecurityEventSink(null)`)
+when a process genuinely retires its observer, and do not co-host tenants
+with different sinks in one Python/TypeScript process.
 
 ## User-Facing Hardening Notes
 
@@ -271,9 +286,9 @@ Brief guidance when integrating this SDK:
   4. **Defense-in-depth — IP allowlisting.** Restrict ingress to Safaricom's published gateway ranges (maintained by you; they can change without notice). Never the primary control.
 
   Sign callback bodies yourself **only if you run your own signing relay** between Daraja and your service — Daraja signs nothing. Include a timestamp or nonce in signed payloads and reject stale signatures.
-- **Never log credentials.** Consumer Key, Consumer Secret, Passkey, and Security Credential must never appear in application logs, log aggregation systems, APM traces, or debug output. The SDK's redaction helpers (`repr()`/`log_safe()` in Python, `GoString`/`Format` in Go — including the STK Query dispatch payload, whose `Password` would otherwise expose the passkey — `toString()`/`toJSON()`/`logSafe()` in TypeScript) mask these values automatically — always use them when serializing `Config` or request objects for logging. TypeScript request objects are plain interfaces with no render hook, so pass them through `logSafeRequest(req)`: it redacts the WHOLE URL value (a callback token may sit in the path, not only the query), matches secret/URL field names case-insensitively in camelCase and PascalCase, and recurses through nested objects and arrays, matching Go's `LogSafe()` and Python's redacting `repr()`. Logging raw credentials — even at debug level — creates a persistent record that outlives the process and may be shipped to centralized log stores.
+- **Never log credentials.** Consumer Key, Consumer Secret, Passkey, and Security Credential must never appear in application logs, log aggregation systems, APM traces, or debug output. The SDK's redaction helpers (`repr()`/`log_safe()` in Python, `GoString`/`Format` in Go — including the STK Query dispatch payload, whose `Password` would otherwise expose the passkey — `toString()`/`toJSON()`/`logSafe()` in TypeScript) mask these values automatically — always use them when serializing `Config` or request objects for logging. TypeScript request objects are plain interfaces with no render hook, so pass them through `logSafeRequest(req)`: it redacts the WHOLE URL value (a callback token may sit in the path, not only the query), matches secret/URL field names case-insensitively in camelCase and PascalCase, and recurses through nested objects and arrays, matching Go's `LogSafe()` and Python's redacting `repr()`. Logging raw credentials — even at debug level — creates a persistent record that outlives the process and may be shipped to centralized log stores. **Object boundary:** that redaction applies only at the SDK's render/log boundaries (`repr`/`log_safe`/`LogSafe`/`GoString`/`Format`/`toString`/`logSafeRequest` and their kin). Bypassing them exposes the raw fields by design: in Python, `dataclasses.asdict()`, `vars()`/`__dict__`, pickling, or raw `json.dumps` of a model/`Config` carry secrets verbatim (the redacting `repr` is not consulted); in Go, `json.Marshal` of a request/`Config` likewise emits the wire secrets — use `LogSafe()`/`%+v`-safe renders instead. Never persist or log an object through a raw serializer.
 - **Consumer Keys are secrets, not identifiers.** Treat `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET` with the same care as database passwords. They authenticate every OAuth token request and grant full access to your Daraja app. Never embed them in client-side code, commit them to source control, or expose them in error messages. Rotate them immediately if you suspect leakage.
-- **Gateway-echoed error text is sanitized, not secret-redacted.** A non-2xx body's `errorMessage`/`requestId` fields are Cc/Cf-sanitized and length-capped in all three engines, so a hostile gateway cannot inject newlines or ANSI escapes into your logs — but if the gateway *reflects* a credential or a caller's PII into those fields, the SDK forwards that text (it cannot recognize arbitrary secrets without over-broad redaction). Treat error messages as untrusted input at your log boundary; the SDK never interpolates the raw response body itself.
+- **Gateway-echoed error text is sanitized and PII-shape-scrubbed, not recognised-secret-redacted.** A non-2xx body's `errorMessage`/`requestId` fields are Cc/Cf-sanitized and length-capped in all three engines, so a hostile gateway cannot inject newlines or ANSI escapes into your logs, and MSISDN/receipt-shaped values echoed into those fields (and, in Go, into `errorCode` at parse) are scrubbed by the same PII patterns as safe renders — a reflected phone number does not ride through in cleartext. What the SDK cannot do is recognise an *arbitrary* reflected secret (a token or password string that matches no PII shape): such text is forwarded as-is. Treat error messages as untrusted input at your log boundary; the SDK never interpolates the raw response body itself.
 - **Indeterminate results must not auto-fail.** Timeouts or ambiguous Daraja responses should be recorded as *pending* and reconciled via the transaction status query — auto-marking them as failed risks double-charging customers.
 
 ## Security Audit

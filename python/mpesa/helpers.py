@@ -56,6 +56,8 @@ def generate_password(shortcode: str, passkey: str, at: datetime) -> tuple[str, 
         # -> ("MTc0Mzc5...MTIyNDA4", "20210628122408")
 
     Raises:
+        TypeError: if *shortcode* or *passkey* is not a ``str``, or *at*
+            is not a ``datetime`` -- named by field, value never echoed.
         ValueError: if *at* is naive, at or below the calendar minimum
             (year 1), or if *passkey* is empty/whitespace.
             An empty passkey would silently produce a credential derived
@@ -64,6 +66,15 @@ def generate_password(shortcode: str, passkey: str, at: datetime) -> tuple[str, 
             config) would be invisible. Go/TS parity: both reject empty
             passkey before derivation.
     """
+    if not isinstance(shortcode, str):
+        raise TypeError(
+            f"mpesa: shortcode must be str, got {type(shortcode).__name__}")
+    if not isinstance(passkey, str):
+        raise TypeError(
+            f"mpesa: passkey must be str, got {type(passkey).__name__}")
+    if not isinstance(at, datetime):
+        raise TypeError(
+            f"mpesa: at must be a datetime, got {type(at).__name__}")
     if at.tzinfo is None:
         raise ValueError("mpesa: timestamp must be timezone-aware")
     # Go parity: it refuses a zero time.Time (go/helpers.go) so the calendar
@@ -108,9 +119,11 @@ def normalize_phone(raw: str) -> str:
             PII and whatever raises here will be logged verbatim (same rule
             as ``requests_sync._phone``).
     """
-    # Count UTF-8 BYTES, matching Go's len(s) and TypeScript's
-    # Buffer.byteLength; len(str) counts code points and let 32 CJK
-    # characters (96 bytes) through the fail-fast gate in Python only.
+    # Count UTF-8 BYTES, matching Go's len(s); len(str) counts code points
+    # and let 32 CJK characters (96 bytes) through the fail-fast gate in
+    # Python only. TypeScript instead measures UTF-16 code units (.length)
+    # — a documented unit divergence with the same outcome for non-ASCII
+    # input, since the final shape regex rejects it in all three engines.
     if len(raw.encode("utf-8")) > _MAX_MSISDN_INPUT:
         raise ValueError("mpesa: input too long for a Kenyan MSISDN")
     stripped = raw.strip()
@@ -152,13 +165,18 @@ def security_credential(cert_pem_or_der: bytes, initiator_password: str) -> str:
         payload["SecurityCredential"] = security_credential(cert_bytes, pw)
 
     Raises:
-        TypeError: cert_pem_or_der not bytes/bytearray.
+        TypeError: cert_pem_or_der not bytes/bytearray, or
+            initiator_password not a ``str``.
         ValueError: empty password (checked before parsing), unparseable
             cert, non-RSA key, an RSA key below 2048 bits, or a
             >245-byte password (PKCS#1 block limit).
     """
     if not isinstance(cert_pem_or_der, (bytes, bytearray)):
         raise TypeError("mpesa: cert_pem_or_der must be bytes (PEM or DER)")
+    if not isinstance(initiator_password, str):
+        raise TypeError(
+            "mpesa: initiator_password must be str, got "
+            f"{type(initiator_password).__name__}")
     if not initiator_password.strip():
         raise ValueError("mpesa: initiator_password is required")
     try:

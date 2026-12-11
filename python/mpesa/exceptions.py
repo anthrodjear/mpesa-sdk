@@ -87,21 +87,6 @@ def _scrub_optional(value: str | None) -> str | None:
     return scrub_text(value) if value is not None else None
 
 
-def _ascii_snippet(text: str, limit: int = _MAX_SNIPPET_CHARS) -> str:
-    """Return up to *limit* printable-ASCII characters of *text*, for diagnostics.
-
-    Lives here for OPT-IN error loggers only: an ``error_logger`` handed a
-    raw upstream body may render it through this helper before persisting
-    anything. The SDK itself never interpolates the result into an
-    exception, because exception text travels off-box by default.
-    """
-    out: list[str] = []
-    for ch in text:
-        if len(out) < limit and " " <= ch <= "~":
-            out.append(ch)
-    return "".join(out)
-
-
 def _diagnostic_body(body: bytes) -> bytes:
     """Sanitize an upstream body for the OPT-IN ``error_logger`` sink.
 

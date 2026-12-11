@@ -1185,6 +1185,15 @@ func (c *Client) Close() {
 	c.closed = true
 }
 
+// waitCancelled wraps a single-flight waiter's context cancellation so it
+// joins ErrNotDispatched (while preserving errors.Is(err, ctx.Err())): the
+// waiter never dispatched anything, so the daily ledger must refund its
+// reservation exactly as it does for a leader-side transport failure — a
+// bare ctx.Err() kept the quota spent on a request that never left.
+func waitCancelled(err error) error {
+	return &notDispatchedError{msg: fmt.Sprintf("mpesa: token refresh wait cancelled: %v", err), err: err}
+}
+
 // tokenWithGen pairs the cached bearer with its generation so callers can
 // detect a concurrent refresh later.
 func (c *Client) tokenWithGen(ctx context.Context) (string, uint64, error) {
@@ -1246,7 +1255,7 @@ func (c *Client) leadRefresh(ctx context.Context) (string, uint64, error) {
 			select {
 			case <-done: // leader finished; loop back into the double check
 			case <-ctx.Done():
-				return "", 0, ctx.Err()
+				return "", 0, waitCancelled(ctx.Err())
 			}
 			continue
 		}
@@ -1313,7 +1322,7 @@ func (c *Client) leadForcedRefreshWithGen(ctx context.Context, myGen uint64, gua
 			select {
 			case <-done:
 			case <-ctx.Done():
-				return "", ctx.Err()
+				return "", waitCancelled(ctx.Err())
 			}
 			// A peer completed a forced refresh: adopt its token rather
 			// than issuing a second one (generation guard).
@@ -1530,6 +1539,15 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 		c.recordRefreshFailure()
 		return fail(fmt.Errorf("mpesa: oauth response missing access_token"))
 	}
+	// A bearer carrying control or format characters (CR/LF header
+	// injection, NUL, BEL, ZWSP/BOM Cf, Zl/Zp separators) is a corrupted or
+	// hostile token response: refuse to cache or send it. Comparing
+	// against the sanitizeWireString strip covers Cc+Cf+Zl/Zp in one rule;
+	// the error is value-free — it never echoes token bytes.
+	if sanitizeWireString(tok.AccessToken, len(tok.AccessToken)) != tok.AccessToken {
+		c.recordRefreshFailure()
+		return fail(fmt.Errorf("mpesa: oauth response access_token contains control characters"))
+	}
 
 	// Commit: zero the previous value first to minimise the window where the
 	// credential sits in memory, then set the new token and expiry, and bump
@@ -1551,7 +1569,7 @@ func (c *Client) refresh(ctx context.Context, force bool) (string, error) {
 	}
 	now := c.cfg.Now() // wall clock: token expiry, NOT the rate-limit gate
 	c.setTokenLocked(tok.AccessToken)
-	c.tokenExpiry = now.Add(refreshCadence(tok.ExpiresIn))
+	c.tokenExpiry = now.Add(refreshCadence(FlexInt64(tok.ExpiresIn)))
 	c.gen++
 	c.refreshFailures = 0
 	return string(c.tokenBytes), nil
@@ -1713,16 +1731,19 @@ func (c *Client) STKPush(ctx context.Context, r STKPushRequest) (*STKPushRespons
 	if err := c.enforceProductionHTTPS([2]string{"CallBackURL", r.CallBackURL}); err != nil {
 		return nil, err
 	}
+	// Password binds to the shortcode actually sent — divergent values cause
+	// 500.001.1001 credential mismatches. It is derived BEFORE the daily
+	// accrual below: GeneratePassword can still fail (e.g. a zero injected
+	// clock), and a failure after checkDaily would strand the reservation
+	// with no dispatch and no refund path.
+	password, timestamp, err := GeneratePassword(r.BusinessShortCode, c.cfg.Passkey, c.cfg.Now())
+	if err != nil {
+		return nil, err
+	}
 	// Daily ceiling is checked LAST, immediately before dispatch: it must run
 	// after every other validation (and after the defaults injection above)
 	// so a rejected request never consumes accumulator budget.
 	accrualDay, err := c.checkDaily(ServiceSTK, r.Amount)
-	if err != nil {
-		return nil, err
-	}
-	// Password binds to the shortcode actually sent — divergent values cause
-	// 500.001.1001 credential mismatches.
-	password, timestamp, err := GeneratePassword(r.BusinessShortCode, c.cfg.Passkey, c.cfg.Now())
 	if err != nil {
 		return nil, err
 	}
