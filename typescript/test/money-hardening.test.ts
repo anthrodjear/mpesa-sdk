@@ -207,8 +207,12 @@ describe("ParsedAsyncResult.amountMatches mirrors the callback helper", () => {
   const asyncBody = (valueText: string) =>
     JSON.stringify({
       Result: {
+        ResultType: 0,
         ResultCode: "0",
         ResultDesc: "ok",
+        OriginatorConversationID: "o-1",
+        ConversationID: "c-1",
+        TransactionID: "t-1",
         ResultParameters: {
           ResultParameter: [{ Key: "TransactionAmount", Value: valueText }],
         },
@@ -223,8 +227,12 @@ describe("ParsedAsyncResult.amountMatches mirrors the callback helper", () => {
   it("returns false on duplicated TransactionAmount metadata", () => {
     const body = JSON.stringify({
       Result: {
+        ResultType: 0,
         ResultCode: "0",
         ResultDesc: "ok",
+        OriginatorConversationID: "o-1",
+        ConversationID: "c-1",
+        TransactionID: "t-1",
         ResultParameters: {
           ResultParameter: [
             { Key: "TransactionAmount", Value: 250000 },

@@ -237,6 +237,11 @@ describe("normalizePhone", () => {
     expect(normalizePhone("0112345678")).toBe("254112345678");
   });
 
+  it("bare 254112345678 passes through unchanged; +254110123456 normalizes", () => {
+    expect(normalizePhone("254112345678")).toBe("254112345678");
+    expect(normalizePhone("+254110123456")).toBe("254110123456");
+  });
+
   it("rejects >32 char input", () => {
     const long = "0".repeat(33);
     expect(() => normalizePhone(long)).toThrow("mpesa: input too long");
@@ -722,6 +727,8 @@ describe("logSafeRequest", () => {
     const out = logSafeRequest(req);
     expect(out.billRefNumber).toBe("INV-001");
     expect(out.shortCode).toBe("600000");
+    // Explicit pin (R2 F10): the join key survives into the rendered output.
+    expect(JSON.stringify(out)).toContain("INV-001");
   });
 
   it("never mutates the caller's B2B/Tax/Bill request object", () => {
@@ -899,6 +906,101 @@ describe("logSafeRequest", () => {
     expect(blob).not.toContain("A001234567X");
     expect(blob).not.toContain("Jane Doe");
     expect(blob).not.toContain("TOKEN");
+  });
+
+  it("redacts the extended secret field set (password/consumerSecret/accessToken/token/authorization/apiKey/secret)", () => {
+    const out = logSafeRequest({
+      password: "live-password",
+      consumerSecret: "live-secret",
+      accessToken: "live-access-token",
+      token: "live-token",
+      authorization: "Bearer live-bearer",
+      apiKey: "live-api-key",
+      secret: "live-generic-secret",
+      amount: 5,
+    });
+    for (const key of ["password", "consumerSecret", "accessToken", "token", "authorization", "apiKey", "secret"]) {
+      expect(out[key], key).toBe("[REDACTED]");
+    }
+    expect(out["amount"]).toBe(5);
+    const blob = JSON.stringify(out);
+    for (const leaked of ["live-password", "live-secret", "live-access-token", "live-token", "live-bearer", "live-api-key", "live-generic-secret"]) {
+      expect(blob).not.toContain(leaked);
+    }
+  });
+
+  it("folds snake_case spellings onto the same redaction rules", () => {
+    const out = logSafeRequest({
+      access_token: "live-access-token",
+      consumer_secret: "live-secret",
+      api_key: "live-api-key",
+      security_credential: "LIVE-CRED",
+      tax_payer_pin: "A001234567X",
+      call_back_url: "https://h/cb/TOKEN",
+      result_url: "https://h/r/TOKEN",
+      phone_number: "254712345678",
+      token_type: "Bearer", // not a secret name — survives the fold
+    });
+    for (const key of ["access_token", "consumer_secret", "api_key", "security_credential", "tax_payer_pin", "call_back_url", "result_url", "phone_number"]) {
+      expect(out[key], key).toBe("[REDACTED]");
+    }
+    expect(out["token_type"]).toBe("Bearer");
+    const blob = JSON.stringify(out);
+    expect(blob).not.toContain("live-access-token");
+    expect(blob).not.toContain("TOKEN");
+    expect(blob).not.toContain("254712345678");
+  });
+
+  it("redacts numeric MSISDN-shaped leaves and MSISDN-shaped keys", () => {
+    const out = logSafeRequest({
+      note: 254712345678,
+      other: 254112345678,
+      amount: 250000,
+      "254712345678": "value-under-msisdn-key",
+      nested: { ref: 712345678 },
+    });
+    expect(out["note"]).toBe("[REDACTED]");
+    expect(out["other"]).toBe("[REDACTED]");
+    expect(out["amount"]).toBe(250000);
+    expect(Object.keys(out)).not.toContain("254712345678");
+    const blob = JSON.stringify(out);
+    expect(blob).not.toContain("254712345678");
+    expect(blob).not.toContain("254112345678");
+    // A bare 9-digit subscriber chunk is not a full MSISDN shape — untouched.
+    expect((out["nested"] as Record<string, unknown>)["ref"]).toBe(712345678);
+  });
+
+  it("strips control characters from string leaves and from object keys", () => {
+    const out = logSafeRequest({
+      remarks: "line1\nline2\x1b[31mred\u200bzwsp",
+      "bad\nkey\x07": "v",
+    });
+    expect(out["remarks"]).toBe("line1line2[31mredzwsp");
+    expect(Object.keys(out)).toContain("badkey");
+    const blob = JSON.stringify(out);
+    expect(blob).not.toContain("\n");
+    expect(blob).not.toContain("\x1b");
+    expect(blob).not.toContain("\u200b");
+  });
+
+  it("redacts non-plain containers (URL/Map/Buffer) instead of passing them through", () => {
+    const out = logSafeRequest({
+      homepage: new URL("https://example.com/cb/SECRET-TOKEN"),
+      index: new Map([["password", "live-secret"]]),
+      blob: Buffer.from("254712345678"),
+      bytes: new Uint8Array([49, 50, 51]),
+      when: new Date("2021-06-28T09:24:08Z"),
+    });
+    expect(out["homepage"]).toBe("[REDACTED]");
+    expect(out["index"]).toBe("[REDACTED]");
+    expect(out["blob"]).toBe("[REDACTED]");
+    expect(out["bytes"]).toBe("[REDACTED]");
+    // A Date renders as its (scrubbed) string form, never the live object.
+    expect(typeof out["when"]).toBe("string");
+    const blob = JSON.stringify(out);
+    expect(blob).not.toContain("SECRET-TOKEN");
+    expect(blob).not.toContain("live-secret");
+    expect(blob).not.toContain("254712345678");
   });
 
   it("breaks cycles without throwing and never mutates the caller's nested data", () => {

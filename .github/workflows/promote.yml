@@ -666,8 +666,9 @@ jobs:
   # above stays report-only).
   #
   # SAFETY ORDER (all of these must hold before any write):
-  #   1. go/python/typescript/security are ALL `success` for the exact pushed
-  #      main SHA, read with the read-only GITHUB_TOKEN.
+  #   1. go, python (3.11/3.12/3.13), typescript and security are ALL
+  #      `success` for the exact pushed main SHA, read with the read-only
+  #      GITHUB_TOKEN.
   #   2. main still points at that SHA (no stale push winning a race).
   #   3. develop is an ANCESTOR of main (compare main...develop is `behind`
   #      with 0 ahead) -> a strict fast-forward is possible.
@@ -721,14 +722,17 @@ jobs:
           echo "Reverse sync: main push ${PUSH_SHA}"
 
           # -----------------------------------------------------------------
-          # 1. CI gate. The four job names are the bare check contexts ci.yml
-          # produces (no `name:` override on those jobs). Using the same
-          # "every run under an expected name must succeed" rule as
+          # 1. CI gate. The six check contexts ci.yml produces: bare `go`,
+          # `typescript` and `security` (no `name:` override, no matrix) plus
+          # one suffixed context per python matrix leg — `python (3.11)`,
+          # `python (3.12)`, `python (3.13)` (no `name:` override, so the
+          # matrix values are appended; there is no bare `python` context).
+          # Using the same "every run under an expected name must succeed" rule as
           # required-checks.yml is deliberately conservative: a second, red
           # run under one of these names holds the sync rather than letting a
           # green run hide it.
           # -----------------------------------------------------------------
-          EXPECTED='["go","python","typescript","security"]'
+          EXPECTED='["go","python (3.11)","python (3.12)","python (3.13)","typescript","security"]'
           READY=0
           DETAIL="no check runs were read"
           # A push to main and its CI run start together: on the first poll
@@ -768,7 +772,7 @@ jobs:
           done
 
           if [ "$READY" -ne 1 ]; then
-            echo "::warning::Reverse sync skipped: go/python/typescript/security are not all success for main SHA ${PUSH_SHA} (${DETAIL}). develop was not moved and no pull request was opened."
+            echo "::warning::Reverse sync skipped: go/python (3.11/3.12/3.13)/typescript/security are not all success for main SHA ${PUSH_SHA} (${DETAIL}). develop was not moved and no pull request was opened."
             {
               echo "### Reverse sync (main -> develop): SKIPPED - CI not green for pushed SHA"
               echo
@@ -779,7 +783,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          echo "CI gate passed: go/python/typescript/security all success for ${PUSH_SHA}."
+          echo "CI gate passed: go/python (3.11/3.12/3.13)/typescript/security all success for ${PUSH_SHA}."
 
           # -----------------------------------------------------------------
           # 2. Read the current graph and trees. `compare/main...develop` uses
@@ -867,7 +871,7 @@ jobs:
               echo "- develop \`${DEVELOP_SHA:0:7}\` -> \`${MAIN_SHA:0:7}\` (force=false)."
               echo "- main tree \`${MAIN_TREE}\`, develop tree \`${DEVELOP_TREE}\`."
               echo "- before: \`${BEFORE}\`; after: \`${AFTER}\`."
-              echo "- CI gate: go/python/typescript/security all success for \`${PUSH_SHA}\`."
+              echo "- CI gate: go/python (3.11/3.12/3.13)/typescript/security all success for \`${PUSH_SHA}\`."
               echo
             } >> "$GITHUB_STEP_SUMMARY"
             echo "Reverse sync complete: develop is at ${MAIN_SHA}."
@@ -911,7 +915,7 @@ jobs:
             "- main SHA: ${MAIN_SHA} (tree ${MAIN_TREE})" \
             "- develop SHA: ${DEVELOP_SHA} (tree ${DEVELOP_TREE})" \
             "- compare main...develop: ${BEFORE} (ahead_by=${AHEAD}, behind_by=${BEHIND})" \
-            "- CI gate: go/python/typescript/security all success for ${PUSH_SHA}" \
+            "- CI gate: go/python (3.11/3.12/3.13)/typescript/security all success for ${PUSH_SHA}" \
             "" \
             "Inspect the full tree diff: https://github.com/${GH_REPO}/compare/develop...main" \
             "" \

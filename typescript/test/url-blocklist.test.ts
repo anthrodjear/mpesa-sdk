@@ -174,8 +174,12 @@ describe("URL gates — whitespace, invalid IP, scalar caps", () => {
     const huge = "X".repeat(10_000);
     const parsed = parseAsyncResult({
       Result: {
+        ResultType: 0,
         ResultCode: 0,
         ResultDesc: huge,
+        OriginatorConversationID: "o-1",
+        ConversationID: "c-1",
+        TransactionID: "t-1",
         MerchantRequestID: huge,
         CheckoutRequestID: huge,
       },
@@ -252,6 +256,38 @@ describe("malformed DNS names and Unicode Cf decorations (fail closed, before fe
     const client = new MpesaClient({ config: config() });
     await expect(client.stkPush(stkReq(`https://${"a".repeat(63)}.example/cb`)))
       .resolves.toBeDefined();
+  });
+
+  it.each([
+    "http://foo.localhost/cb",        // *.localhost — resolves to loopback on many resolvers
+    "http://a.b.localhost/cb",        // nested *.localhost
+    "http://foo.localhost./cb",       // root-label spelling of *.localhost
+  ])("rejects *.localhost host %s before fetch", async (url) => {
+    expect(await expectRejectedBeforeFetch(url)).toMatch(/localhost/);
+  });
+
+  it("still allows a public host that merely contains 'localhost' as a label", async () => {
+    const client = new MpesaClient({ config: config() });
+    await expect(client.stkPush(stkReq("https://localhost.example.com/cb"))).resolves.toBeDefined();
+    await expect(client.stkPush(stkReq("https://mylocalhost.example.com/cb"))).resolves.toBeDefined();
+  });
+
+  it.each([
+    "https://example.com%2e/cb",      // %2e-suffixed host — zone-slice / dot-decode reduces it to example.com.
+    "https://example.com%2E/cb",      // uppercase spelling
+    "https://example%2ecom/cb",       // %2e inside the host
+    "https://foo%2elocalhost/cb",     // decodes to foo.localhost
+    "https://127.0.0.1%2e/cb",        // decodes to a blocked literal with a root dot
+  ])("rejects percent-encoded-dot host %s before fetch", async (url) => {
+    // The validator's real message for this class is the valid-host refusal
+    // (raw-authority %2e check in requireURLInner) — pinned explicitly, and
+    // expectRejectedBeforeFetch still asserts zero fetch calls.
+    expect(await expectRejectedBeforeFetch(url)).toMatch(/must have a valid host/);
+  });
+
+  it("still allows a percent sign in the path/query (not the host)", async () => {
+    const client = new MpesaClient({ config: config() });
+    await expect(client.stkPush(stkReq("https://example.com/cb%2e?next=%2e"))).resolves.toBeDefined();
   });
 
   it("accepts a 253-char DNS host but rejects a 254-char one before fetch", async () => {

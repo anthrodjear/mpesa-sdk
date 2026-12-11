@@ -56,7 +56,7 @@ func ConfigFromEnv() (Config, error) {
 		cfg.Environment = Production
 	default:
 		return Config{}, fmt.Errorf(
-			"mpesa: MPESA_ENVIRONMENT must be sandbox, production or prod, got %q", raw)
+			"mpesa: MPESA_ENVIRONMENT must be sandbox, production or prod (got %d bytes)", len(raw))
 	}
 	return cfg, nil
 }

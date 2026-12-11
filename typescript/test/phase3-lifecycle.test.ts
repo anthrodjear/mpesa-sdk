@@ -129,6 +129,33 @@ describe("TokenManager.clear()", () => {
     await expect(tm.getToken()).rejects.toThrow(/rate limited/);
     expect(calls).toBe(3); // no 4th network attempt
   });
+
+  it("in-flight refresh from before clear() must not commit (generation guard); manager remains usable", async () => {
+    let resolveFirst: ((r: Response) => void) | undefined;
+    fetchMock.mockImplementationOnce(
+      () => new Promise<Response>((resolve) => { resolveFirst = resolve; }),
+    );
+    const tm = new TokenManager({
+      baseUrl: "https://sandbox.safaricom.co.ke",
+      consumerKey: "k",
+      consumerSecret: "s",
+      fetch: fetchMock as unknown as typeof globalThis.fetch,
+    });
+    const pending = tm.getToken();
+    tm.clear(); // lands while the OAuth GET is still in flight
+    resolveFirst!(jsonResponse({ access_token: "tok-stale", expires_in: "3599" }));
+    // The pre-clear awaiter still receives the snapshot it asked for...
+    await expect(pending).resolves.toBe("tok-stale");
+    // ...but the stale mint must NOT have committed to the cache.
+    expect(tm.toJSON().cached).toBe(false);
+    expect(tm.generation).toBe(0);
+
+    // The manager remains usable: the next caller mints (and caches) afresh.
+    fetchMock.mockImplementation(async () => jsonResponse(VALID_TOKEN_RESPONSE));
+    await expect(tm.getToken()).resolves.toBe("tok-abc123");
+    expect(tm.toJSON().cached).toBe(true);
+    expect(tm.generation).toBe(1);
+  });
 });
 
 // ─── close(): private vs shared token clearing ───────────────────────────────

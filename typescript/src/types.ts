@@ -32,7 +32,7 @@ import {
   coerceWireString,
 } from "./coercion.js";
 import { ResultClass, classifyResultCode } from "./classification.js";
-import { MpesaDecodeError, decodeJsonObject, scrubPiiFromMessage } from "./errors.js";
+import { MpesaDecodeError, decodeJsonObject, scrubRenderText } from "./errors.js";
 import { bodyTooLargeError } from "./_bounded-read.js";
 
 // ─── Section 1b: opt-in security event sink ──────────────────────────────────
@@ -577,6 +577,89 @@ export function decodeQRCodeResponse(
 }
 
 /**
+ * Shared ACK decoder (C3): Darwin sends `ResponseCode` as the STRING `"0"`
+ * on some endpoints and the bare NUMBER `0` on others, so a cast-through
+ * decode left `ack.ResponseCode === 0` (number) and {@link isAccepted}
+ * false for an accepted request. Every present field is coerced through
+ * {@link coerceWireString} (QR-decoder pattern); a MISSING key stays
+ * missing (no key is invented — missing-key semantics unchanged), and a
+ * present-but-null/hostile scalar coerces to `""`.
+ */
+function decodeAckFields<T>(
+  body: string,
+  label: string,
+  fields: readonly string[],
+): T {
+  const raw = decodeJsonObject<Record<string, unknown>>(body, label);
+  const out: Record<string, string> = {};
+  for (const field of fields) {
+    if (!Object.prototype.hasOwnProperty.call(raw, field)) continue;
+    out[field] = coerceWireString(raw[field]) ?? "";
+  }
+  return out as T;
+}
+
+/** Decode an STK Push synchronous ACK (`ResponseCode` coerced to string). */
+export function decodeSTKPushResponse(
+  body: string,
+  label = "STK Push response",
+): STKPushResponse {
+  return decodeAckFields<STKPushResponse>(body, label, [
+    "MerchantRequestID", "CheckoutRequestID", "ResponseCode",
+    "ResponseDescription", "CustomerMessage",
+  ]);
+}
+
+/**
+ * Decode an STK Query ACK. `ResultCode` arrives as `"1032"` or `1032`
+ * depending on gateway version; coerced to string here so callers always
+ * observe `ResultCode: string`.
+ */
+export function decodeSTKQueryResponse(
+  body: string,
+  label = "STK Query response",
+): STKQueryResponse {
+  return decodeAckFields<STKQueryResponse>(body, label, [
+    "ResponseCode", "ResponseDescription", "MerchantRequestID",
+    "CheckoutRequestID", "ResultCode", "ResultDesc",
+  ]);
+}
+
+/** Decode a conversation ACK (B2C / B2B / Tax / TxStatus / Reversal / AccountBalance). */
+export function decodeConversationResponse(
+  body: string,
+  label = "conversation response",
+): ConversationResponse {
+  return decodeAckFields<ConversationResponse>(body, label, [
+    "OriginatorConversationID", "ConversationID", "ResponseCode", "ResponseDescription",
+  ]);
+}
+
+/** Decode a C2B ACK (register / simulate); the misspelled wire key is preserved. */
+export function decodeC2BAckResponse(
+  body: string,
+  label = "C2B acknowledgement",
+): C2BAckResponse {
+  return decodeAckFields<C2BAckResponse>(body, label, [
+    "OriginatorCoversationID", "ResponseCode", "ResponseDescription",
+  ]);
+}
+
+/**
+ * Decode a Bill Manager ACK. `BillRefNumber` stays absent (not `""`) when
+ * the gateway omits it — query/update/delete captures do not echo it.
+ */
+export function decodeBillAckResponse(
+  body: string,
+  label = "Bill Manager acknowledgement",
+): BillAckResponse {
+  return decodeAckFields<BillAckResponse>(body, label, [
+    "ResponseCode", "ResponseDescription", "ConversationID",
+    "OriginatorConversationID", "BillRefNumber",
+  ]);
+}
+
+/**
  * OAuth access token from Daraja.
  *
  * @warning `expiresIn` arrives as a **string** (`"3599"`) from the wire,
@@ -735,10 +818,14 @@ export class MetadataMap {
   // would print all of them, so every renderer is a KEY-ONLY whitelist.
   // Typed `get()`/`entries()` remain the deliberate route to values.
 
-  /** Log-safe, value-free object: names, item count, duplicate count. */
+  /** Log-safe, value-free object: names, item count, duplicate count.
+   *  Keys themselves are render-scrubbed (controls stripped, MSISDN-shaped
+   *  keys masked) — a hostile metadata Name must not smuggle PII or a forged
+   *  log line into a rendering merely by being a key. Typed `get()` access
+   *  by the real key is unchanged. */
   toJSON(): { keys: string[]; count: number; duplicates: number } {
     return {
-      keys: [...this.index.keys()],
+      keys: [...this.index.keys()].map((key) => scrubRenderText(key)),
       count: this.index.size,
       duplicates: this.duplicates,
     };
@@ -966,7 +1053,9 @@ export function parseBalanceSegments(text: string): BalanceSegment[] {
  * (`ResponseCode === "0"`).
  */
 export function isAccepted(res: { ResponseCode: string }): boolean {
-  return res.ResponseCode === "0";
+  // String() so a numeric wire ResponseCode (0) is accepted too — the ACK
+  // decoders already coerce to string, this keeps direct/raw objects honest.
+  return String(res.ResponseCode) === "0";
 }
 
 /**
@@ -975,11 +1064,27 @@ export function isAccepted(res: { ResponseCode: string }): boolean {
  * captured here — use {@link AsyncResult} for the full B2C-specific payload.
  */
 export interface AsyncResultEnvelope {
+  /** ResultType as a number (0 when absent/non-numeric on the wire). */
+  readonly ResultType: number;
   readonly ResultCode: string;
   readonly ResultDesc: string;
+  readonly OriginatorConversationID: string;
+  readonly ConversationID: string;
+  readonly TransactionID: string;
   readonly MerchantRequestID?: string;
   readonly CheckoutRequestID?: string;
 }
+
+/**
+ * The six scalars every async-result envelope must carry (C2, Python
+ * `AsyncResult.from_json` parity): presence is required, values are then
+ * coerced leniently. Real Daraja bodies carry all six; a body missing any
+ * one is forged or truncated and fails closed.
+ */
+const ASYNC_RESULT_REQUIRED_KEYS = [
+  "ResultType", "ResultCode", "ResultDesc",
+  "OriginatorConversationID", "ConversationID", "TransactionID",
+] as const;
 
 /**
  * Parse and validate the raw async result callback body.
@@ -1020,6 +1125,14 @@ export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
     );
   }
   const inner: Record<string, unknown> = innerRaw;
+  // C2: all six scalars must be PRESENT (fail-closed). Presence is checked
+  // before any coercion so a two-field forged body can never pass.
+  const missingScalars = ASYNC_RESULT_REQUIRED_KEYS.filter(
+    (k) => !Object.prototype.hasOwnProperty.call(inner, k),
+  );
+  if (missingScalars.length > 0) {
+    throw new MpesaDecodeError("mpesa: invalid async result envelope");
+  }
   const rawCode = inner.ResultCode;
   const rawDesc = inner.ResultDesc;
   if (
@@ -1045,8 +1158,12 @@ export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
     ? coerceWireString(inner.CheckoutRequestID)
     : null;
   return {
+    ResultType: coerceWireInt(inner["ResultType"]) ?? 0,
     ResultCode: coerceWireString(rawCode) ?? "",
     ResultDesc: coerceWireString(rawDesc) ?? "",
+    OriginatorConversationID: coerceWireString(inner["OriginatorConversationID"]) ?? "",
+    ConversationID: coerceWireString(inner["ConversationID"]) ?? "",
+    TransactionID: coerceWireString(inner["TransactionID"]) ?? "",
     ...(merchantRequestID !== null && { MerchantRequestID: merchantRequestID }),
     ...(checkoutRequestID !== null && { CheckoutRequestID: checkoutRequestID }),
   };
@@ -1059,6 +1176,48 @@ export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
  * not UTF-16 code units, so multi-byte characters count honestly.
  */
 export const MAX_ASYNC_RESULT_BYTES = 1 << 20;
+
+/**
+ * Shared bounded raw-body decode for both async-result entries
+ * ({@link parseAsyncResultJson} and {@link parseAsyncResultBody}): the
+ * 1 MiB byte cap fires BEFORE any parse (oversize → typed HTTP 413 +
+ * `oversize_rejected` event), then the decoded object is handed to the
+ * caller's envelope parser (decode failure → `callback_parse_rejected`
+ * event, typed error rethrown unchanged). Behaviour-identical for both
+ * entries — one implementation, no duplicated cap/decode blocks.
+ */
+function decodeAsyncResultBody<T>(
+  raw: string | Uint8Array,
+  parse: (body: unknown) => T,
+): T {
+  const byteLen =
+    typeof raw === "string"
+      ? Buffer.byteLength(raw, "utf-8")
+      : raw.byteLength;
+  if (byteLen > MAX_ASYNC_RESULT_BYTES) {
+    // Typed (MpesaError, HTTP 413) via the shared oversize helper so
+    // `catch (e instanceof MpesaError)` sees the cap like any other
+    // failure mode — the same taxonomy as the auth/client transport caps.
+    // Label "async result body" preserves the historic message text; the
+    // measured byteLen rides along as the `actual` size.
+    emitSecurityEvent("oversize_rejected", {
+      service: "callback", outcome: "rejected", statusCode: 413,
+    });
+    throw bodyTooLargeError("async result body", MAX_ASYNC_RESULT_BYTES, byteLen);
+  }
+  const text =
+    typeof raw === "string"
+      ? raw
+      : new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw);
+  try {
+    return parse(decodeJsonObject<Record<string, unknown>>(text, "async result"));
+  } catch (err) {
+    emitSecurityEvent("callback_parse_rejected", {
+      service: "callback", outcome: "rejected",
+    });
+    throw err;
+  }
+}
 
 /**
  * Parse a RAW async-result callback body (string or UTF-8 bytes) into an
@@ -1098,33 +1257,7 @@ export const MAX_ASYNC_RESULT_BYTES = 1 << 20;
  * ```
  */
 export function parseAsyncResultJson(raw: string | Uint8Array): AsyncResultEnvelope {
-  const byteLen =
-    typeof raw === "string"
-      ? Buffer.byteLength(raw, "utf-8")
-      : raw.byteLength;
-  if (byteLen > MAX_ASYNC_RESULT_BYTES) {
-    // Typed (MpesaError, HTTP 413) via the shared oversize helper so
-    // `catch (e instanceof MpesaError)` sees the cap like any other
-    // failure mode — the same taxonomy as the auth/client transport caps.
-    // Label "async result body" preserves the historic message text; the
-    // measured byteLen rides along as the `actual` size.
-    emitSecurityEvent("oversize_rejected", {
-      service: "callback", outcome: "rejected", statusCode: 413,
-    });
-    throw bodyTooLargeError("async result body", MAX_ASYNC_RESULT_BYTES, byteLen);
-  }
-  const text =
-    typeof raw === "string"
-      ? raw
-      : new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw);
-  try {
-    return parseAsyncResult(decodeJsonObject<Record<string, unknown>>(text, "async result"));
-  } catch (err) {
-    emitSecurityEvent("callback_parse_rejected", {
-      service: "callback", outcome: "rejected",
-    });
-    throw err;
-  }
+  return decodeAsyncResultBody(raw, parseAsyncResult);
 }
 
 // ─── Section 6b: full async-result envelope (ParsedAsyncResult) ──────────────
@@ -1141,10 +1274,6 @@ export function parseAsyncResultJson(raw: string | Uint8Array): AsyncResultEnvel
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-
-/** Wire scalars the async-result envelope requires (Python parity:
- *  `ResultCode` + `ResultDesc`; the rest are coerced leniently). */
-const ASYNC_RESULT_REQUIRED_KEYS = ["ResultCode", "ResultDesc"] as const;
 
 /**
  * The full async-result envelope POSTed to `ResultURL` — Go
@@ -1228,13 +1357,15 @@ export class ParsedAsyncResult {
   /**
    * Parse an already-decoded async-result JSON body. Requires the wire
    * shape `{"Result": {...}}` — a bare inner object is REJECTED; the
-   * `Result` wrapper and the `ResultCode`/`ResultDesc` scalars are
-   * mandatory, every other field is coerced leniently.
+   * `Result` wrapper and all SIX wire scalars (`ResultType`, `ResultCode`,
+   * `ResultDesc`, `OriginatorConversationID`, `ConversationID`,
+   * `TransactionID`) are mandatory (C2 fail-closed), every other field is
+   * coerced leniently.
    *
    * @param body - Decoded JSON value (object expected).
    * @returns The parsed envelope.
    * @throws {MpesaDecodeError} When `Result` is missing or not an object,
-   *   or `ResultCode`/`ResultDesc` are absent.
+   *   or any of the six required scalars is absent (named in the message).
    */
   static parse(body: unknown): ParsedAsyncResult {
     const shapeError = (): MpesaDecodeError =>
@@ -1406,7 +1537,7 @@ export class ParsedAsyncResult {
   /**
    * Log-safe, PII-free object for structured logging. An UNSIGNED result can
    * echo payer data in free text (or in an ID field), so every whitelisted
-   * string goes through {@link scrubPiiFromMessage} — the field whitelist
+   * string goes through {@link scrubRenderText} — the field whitelist
    * alone cannot stop value-level leakage. Ordinary conversation IDs survive
    * unchanged, keeping them usable as join keys.
    */
@@ -1418,14 +1549,14 @@ export class ParsedAsyncResult {
   } {
     return {
       ResultType: this.ResultType,
-      ResultCode: scrubPiiFromMessage(this.ResultCode),
-      ResultDesc: scrubPiiFromMessage(this.ResultDesc),
-      OriginatorConversationID: scrubPiiFromMessage(this.OriginatorConversationID),
-      ConversationID: scrubPiiFromMessage(this.ConversationID),
+      ResultCode: scrubRenderText(this.ResultCode),
+      ResultDesc: scrubRenderText(this.ResultDesc),
+      OriginatorConversationID: scrubRenderText(this.OriginatorConversationID),
+      ConversationID: scrubRenderText(this.ConversationID),
       MerchantRequestID: this.MerchantRequestID === undefined
-        ? undefined : scrubPiiFromMessage(this.MerchantRequestID),
+        ? undefined : scrubRenderText(this.MerchantRequestID),
       CheckoutRequestID: this.CheckoutRequestID === undefined
-        ? undefined : scrubPiiFromMessage(this.CheckoutRequestID),
+        ? undefined : scrubRenderText(this.CheckoutRequestID),
       duplicateKeys: this.duplicateKeys(),
     };
   }
@@ -1437,7 +1568,7 @@ export class ParsedAsyncResult {
 
   /** PII-free single-line rendering. */
   toString(): string {
-    return `ParsedAsyncResult(code=${scrubPiiFromMessage(this.ResultCode)}, duplicates=${this.duplicateKeys()})`;
+    return `ParsedAsyncResult(code=${scrubRenderText(this.ResultCode)}, duplicates=${this.duplicateKeys()})`;
   }
 }
 
@@ -1489,31 +1620,5 @@ Object.defineProperty(ParsedAsyncResult.prototype, Symbol.for("nodejs.util.inspe
  * ```
  */
 export function parseAsyncResultBody(raw: string | Uint8Array): ParsedAsyncResult {
-  const byteLen =
-    typeof raw === "string"
-      ? Buffer.byteLength(raw, "utf-8")
-      : raw.byteLength;
-  if (byteLen > MAX_ASYNC_RESULT_BYTES) {
-    // Typed (MpesaError, HTTP 413) via the shared oversize helper so
-    // `catch (e instanceof MpesaError)` sees the cap like any other
-    // failure mode — the same taxonomy as the auth/client transport caps.
-    // Label "async result body" preserves the historic message text; the
-    // measured byteLen rides along as the `actual` size.
-    emitSecurityEvent("oversize_rejected", {
-      service: "callback", outcome: "rejected", statusCode: 413,
-    });
-    throw bodyTooLargeError("async result body", MAX_ASYNC_RESULT_BYTES, byteLen);
-  }
-  const text =
-    typeof raw === "string"
-      ? raw
-      : new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw);
-  try {
-    return ParsedAsyncResult.parse(decodeJsonObject<Record<string, unknown>>(text, "async result"));
-  } catch (err) {
-    emitSecurityEvent("callback_parse_rejected", {
-      service: "callback", outcome: "rejected",
-    });
-    throw err;
-  }
+  return decodeAsyncResultBody(raw, (body) => ParsedAsyncResult.parse(body));
 }

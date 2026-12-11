@@ -15,7 +15,8 @@ ADR-010-m-pesa-adapter.md (INDETERMINATE outcomes may still settle
 minutes later).
 
 Go-divergence footnote: stdlib ``json.loads`` ACCEPTS NaN/Infinity
-literals Go's encoder rejects; typed helpers refuse them by gate.
+literals Go's encoder rejects; the parser refuses them via
+``parse_constant`` (the shared response-body gate).
 
 Usage::
 
@@ -50,6 +51,7 @@ from ._limits import check_body_size as _check_body_size
 from ._redaction import safe_repr, scrub_text
 from .classification import ResultClass, classify_result_code
 from .coercion import coerce_amount, coerce_int, coerce_str, first_wins, safe_json_int
+from .responses import _reject_json_constant
 
 __all__ = ["StkCallbackResult", "MetadataItem"]
 # NOTE (limits centralisation): _MAX_BODY_BYTES / _check_body_size are
@@ -73,12 +75,18 @@ def _scalar(value: Any) -> Any:
 
 
 def _item_name(entry: dict[str, Any]) -> str:
-    """Name extraction surviving hostile values (unnameable -> "")."""
+    """Name extraction surviving hostile values (unnameable -> "").
+
+    The result joins the 4096-char scalar cap its sibling VALUE already
+    carried (:func:`_scalar`): a dict-fed hostile name otherwise survived
+    into a parsed object unbounded (JSON-fed names were only ever bounded
+    by the 1 MiB whole-body cap).
+    """
     value = entry.get("Name", "")
     if value is None or isinstance(value, str):
-        return value if isinstance(value, str) else ""
+        return _scalar(value) if isinstance(value, str) else ""
     try:
-        return str(value)
+        return _scalar(str(value))
     except (ValueError, TypeError):
         return ""
 
@@ -129,7 +137,8 @@ class StkCallbackResult:
             data = data.decode("utf-8", errors="replace")
         if isinstance(data, str):
             try:
-                data = json.loads(data, parse_int=safe_json_int)
+                data = json.loads(data, parse_int=safe_json_int,
+                                  parse_constant=_reject_json_constant)
             except (ValueError, RecursionError) as exc:
                 raise ValueError(
                     f"mpesa: unparseable callback body "
@@ -299,6 +308,16 @@ class StkCallbackResult:
         value = self._metadata_map.get("PhoneNumber")
         if isinstance(value, bool):
             return None
-        text = value.strip() if isinstance(value, str) else (
-            str(value) if isinstance(value, int) else "")
+        if isinstance(value, str):
+            text = value.strip()
+        elif isinstance(value, int):
+            # Digit-guard BEFORE str(): a dict-fed huge int (10**5000)
+            # bypasses safe_json_int and str() on it trips CPython's
+            # 4300-digit conversion guard -- degrade to None instead.
+            try:
+                text = str(value)
+            except ValueError:
+                return None
+        else:
+            text = ""
         return text if text.isascii() and text.isdigit() else None

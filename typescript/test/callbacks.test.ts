@@ -162,13 +162,11 @@ describe("StkCallback hostile shapes", () => {
 
   it("rejects a body missing ResultDesc (Python test_missing_result_desc_is_rejected)", () => {
     // TypeScript REQUIRES all four wire scalars (REQUIRED_SCALAR_KEYS), so
-    // a callback without ResultDesc throws -- while Go TOLERATES the very
-    // same body (its ResultDesc is a plain string field with no presence
-    // check) and Python rejects it as well.
-    //
-    // A shared fixture cannot express "these engines legitimately differ" --
-    // one body, three outcomes -- so the divergence is pinned here, engine
-    // by engine, and tracked in contract/known-divergences.md.
+    // a callback without ResultDesc throws. Go rejects the very same body
+    // since C1 (all four scalars required there too, exact-case keys
+    // probed before decode) and Python rejects it as well — the engines
+    // now agree, so this pins the shared fail-closed outcome (the stale
+    // pre-C1 "Go tolerates a missing ResultDesc" divergence is gone).
     const raw =
       '{"Body":{"stkCallback":{"MerchantRequestID":"m","CheckoutRequestID":"ws_CO_1","ResultCode":"0"}}}';
     let caught: unknown;

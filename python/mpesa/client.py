@@ -41,6 +41,7 @@ from typing import Any, TypeVar
 
 import requests
 from requests.adapters import DEFAULT_POOLSIZE, HTTPAdapter
+from urllib3.util.retry import Retry
 
 # Back-compat re-export from mpesa._limits (the single source of truth),
 # pinned by tests/test_hardening_regressions.py::
@@ -49,7 +50,12 @@ from requests.adapters import DEFAULT_POOLSIZE, HTTPAdapter
 # F401 suppression on the next line is scoped to it deliberately.
 from ._limits import MAX_BODY_BYTES as _MAX_RESPONSE_BYTES  # noqa: F401
 from ._limits import read_capped
-from .auth import TokenManager, _mark_not_dispatched, _not_dispatched
+from .auth import (
+    TokenManager,
+    _mark_not_dispatched,
+    _not_dispatched,
+    _strip_request_response,
+)
 from .coercion import safe_json_int
 from .config import (
     Config,
@@ -174,7 +180,15 @@ def _clone_adapter(adapter: Any) -> Any:
     caller mounted it deliberately, and silently downgrading it to a plain
     ``HTTPAdapter`` would drop its behaviour (telemetry, custom retry,
     auth) -- a far worse surprise than sharing its pool, which is exactly
-    what mounting it on a session means anyway.
+    what mounting it on a session means anyway. That pass-through is a
+    documented trust transfer: an exotic adapter's own retry policy rides
+    along untouched (refusing it would break tracing middleware).
+
+    RETRIES ARE ZEROED on the standard clone (C10): a caller-mounted
+    ``Retry(total=3)`` would silently re-POST a money-moving request
+    after a transport blip -- a duplicate payment the SDK's own
+    retry-once-on-401.003.01 policy never opted into. The clone therefore
+    forces ``Retry(total=0, redirect=0)``; pool tuning is still copied.
     """
     if type(adapter) is not HTTPAdapter:
         return adapter
@@ -182,15 +196,12 @@ def _clone_adapter(adapter: Any) -> Any:
     # (``_pool_connections``/``_pool_maxsize``/``_pool_block``), so read
     # them defensively and fall back to the library defaults for any
     # adapter that does not expose them.
-    retries = getattr(adapter, "max_retries", None)
-    if retries is not None and hasattr(retries, "copy"):
-        retries = retries.copy()  # own copy: caller edits cannot reach us
     return HTTPAdapter(
         pool_connections=getattr(adapter, "_pool_connections",
                                  DEFAULT_POOLSIZE),
         pool_maxsize=getattr(adapter, "_pool_maxsize", DEFAULT_POOLSIZE),
         pool_block=getattr(adapter, "_pool_block", False),
-        max_retries=retries)
+        max_retries=Retry(total=0, redirect=0))
 
 
 def _clone_adapters(source: Any) -> "dict[str, Any]":
@@ -201,8 +212,9 @@ def _clone_adapters(source: Any) -> "dict[str, Any]":
     the ``HTTPAdapter`` objects were shared too -- so ``Session.close()``
     tore down the caller's connection pools while they were still in use.
     Both break the isolation the docstring promises: the clone gets its own
-    mapping AND its own pool-backed adapters that copy the caller's tuning
-    (pool sizes, retries, blocking), and nothing the caller does afterwards
+    mapping AND its own pool-backed adapters that copy the caller's pool
+    tuning (sizes, blocking) with retries forced to zero (see
+    :func:`_clone_adapter`), and nothing the caller does afterwards
     can reach our traffic (or vice versa).
     """
     return {
@@ -543,10 +555,14 @@ class MpesaClient:
         :meth:`_post_model`). A failed send AFTER accrue does NOT roll
         back -- gateway rejections, 401-retry failures and body-read errors
         after a response arrived all keep their reservation: the gateway
-        answered, so only a transport failure BEFORE any answer (the
-        initial OAuth GET or the business POST, tagged by
-        :func:`mpesa.auth._mark_not_dispatched`) rolls back via
-        :meth:`_rollback_daily`. A truncated 2xx stream is therefore NOT a
+        answered, so only a failure BEFORE any answer -- a transport
+        failure on the initial OAuth GET or the business POST, or a
+        marked ``verify`` assertion on either leg, all tagged by
+        :func:`mpesa.auth._mark_not_dispatched` -- rolls back via
+        :meth:`_rollback_daily` (the endpoint branches catch
+        ``(RequestException, ValueError)`` and refund only when the
+        marker is present; an unmarked ``ValueError`` propagates with
+        its reservation kept). A truncated 2xx stream is therefore NOT a
         refund -- "sent" is proved by the response object, not by a clean
         body. Only a pre-dispatch rejection (validation or daily-ceiling
         ``ValueError``) costs nothing, because it never accrues.
@@ -582,19 +598,27 @@ class MpesaClient:
             if used + amount > ceiling:
                 # Build the error under the lock (the read/compare is
                 # atomic) but EMIT and raise after releasing it, so a slow
-                # sink cannot park another caller's accrual.
+                # sink cannot park another caller's accrual. The day named
+                # is the LEDGER's day (``self._daily_day``): on a backward
+                # clock jump the bucket still belongs to that day, not to
+                # the rewound wall-clock day.
                 rejected = ValueError(
                     f"mpesa: {service} amount {amount} would take the running "
                     f"total to {used + amount} KES, over the {ceiling} KES "
                     f"per-day ceiling configured for this service "
-                    f"({used} KES already moved on {day} Nairobi time); "
+                    f"({used} KES already moved on {self._daily_day} Nairobi time); "
                     f"override it with Config(limits=TransactionLimits("
                     f"{service}=ServiceLimits(max_per_day=<KES>))) -- leave "
                     f"the field unset (None) to keep the Safaricom default, "
                     f"or set it to 0 to disable the daily ceiling")
             else:
                 self._daily_used[service] = used + amount
-                return day
+                # Return the LEDGER's day, not the wall-clock ``day`` (Go
+                # consume() parity): on a backward clock jump the amount
+                # was charged against ``self._daily_day``'s bucket above,
+                # so the refund must be handed that same day or
+                # _rollback_daily would refuse a legitimate reservation.
+                return self._daily_day
         # Outside _daily_lock: exact amounts stay in the exception text only;
         # the event carries just the coarse band.
         _emit_security_event(
@@ -630,10 +654,16 @@ class MpesaClient:
         After a rollover that bucket belongs to the NEW day, so refunding
         an OLD day's reservation into it would hand back quota never
         consumed -- even if an NTP correction has since moved the wall
-        clock back to the old date. Both the ledger key and the current
-        day must still equal *accrual_day*; both checks run under
-        ``_daily_lock`` alongside the clamped decrement, so a concurrent
-        accrual cannot slip a rollover between them.
+        clock back to the old date. Both checks run under ``_daily_lock``
+        alongside the clamped decrement, so a concurrent accrual cannot
+        slip a rollover between them:
+
+        * the ledger key must still equal *accrual_day* (Go parity), and
+        * the wall day must not have crossed FORWARD past *accrual_day*
+          (the D9 rule: a failure landing after Nairobi midnight keeps
+          its reservation). A BACKWARD wall day does not refuse the
+          refund -- the bucket still belongs to the ledger day, which is
+          the day :meth:`_accrue_daily` now returns on a rewound clock.
         """
         if not self._cfg.track_daily:
             return
@@ -642,7 +672,7 @@ class MpesaClient:
         with self._daily_lock:
             if self._daily_day != accrual_day:
                 return
-            if _daily_boundary(self._now()) != accrual_day:
+            if _daily_boundary(self._now()) > accrual_day:
                 return
             if amount <= 0:
                 # Guard: a non-positive refund would *increase* the bucket.
@@ -697,6 +727,23 @@ class MpesaClient:
         rather than hanging; that typed error is deliberately NOT wrapped
         into the 413 oversize ``MpesaError`` below.
         """
+        # C10: assert the LIVE verify state immediately before dispatch,
+        # mirroring the OAuth leg's fail-closed re-check in
+        # TokenManager._refresh. Construction forces verify=True on the
+        # clone, but the session could be flipped afterwards; a falsy OR
+        # ABSENT verify fails closed here too, so no bearer rides an
+        # unverified business leg.
+        if not getattr(self._session, "verify", False):
+            # Marked not-dispatched (fix round R1 F3): nothing was sent,
+            # so the endpoint refund branch must give the reservation
+            # back -- an unmarked ValueError would strand it, since the
+            # branches refund only marked pre-response failures.
+            verify_error = ValueError(
+                "mpesa: MpesaClient requires a verifying session for "
+                "business traffic (session.verify is falsy or absent at "
+                "request time)")
+            _mark_not_dispatched(verify_error)
+            raise verify_error
         # Total read budget, captured BEFORE the request so time spent in
         # connect/headers counts against it too (slowloris defence). The
         # socket timeout above bounds one chunk; this bounds the whole body.
@@ -711,7 +758,9 @@ class MpesaClient:
             # No response: the request provably never reached a gateway
             # answer. Tag it so the endpoint's daily refund can tell this
             # apart from a body-read failure (Go ErrNotDispatched parity).
+            # Strip the Bearer-bearing request/response before re-raise.
             _mark_not_dispatched(exc)
+            _strip_request_response(exc)
             raise
         try:
             body = read_capped(response, f"{path} response",
@@ -752,8 +801,9 @@ class MpesaClient:
         ACCOUNTING: callers accrue the daily quota BEFORE this dispatch
         (see :meth:`_accrue_daily`); failures raised here -- gateway
         non-2xx, body-read errors -- do NOT roll the reservation back
-        (consumed-on-attempt). Only the pre-response transport failures
-        tagged by :func:`mpesa.auth._mark_not_dispatched` are refunded, by
+        (consumed-on-attempt). Only the pre-response failures tagged by
+        :func:`mpesa.auth._mark_not_dispatched` (transport failures and
+        the marked ``verify`` assertions on either leg) are refunded, by
         the endpoint-level ``except`` branch calling
         :meth:`_rollback_daily`.
 
@@ -807,7 +857,7 @@ class MpesaClient:
                    "Timestamp": timestamp}
         try:
             return self._post_model(STK_PUSH_PATH, payload, STKPushResponse)
-        except requests.exceptions.RequestException as exc:
+        except (requests.exceptions.RequestException, ValueError) as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("stk", req.amount, accrual_day)
             raise
@@ -863,7 +913,7 @@ class MpesaClient:
         try:
             return self._post_model(B2C_PATH, req.to_payload(), B2CResponse,
                                     originator=req.originator_conversation_id)
-        except requests.exceptions.RequestException as exc:
+        except (requests.exceptions.RequestException, ValueError) as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("b2c", req.amount, accrual_day)
             raise
@@ -909,7 +959,7 @@ class MpesaClient:
         try:
             return self._post_model(REVERSAL_PATH, req.to_payload(),
                                     ConversationResponse)
-        except requests.exceptions.RequestException as exc:
+        except (requests.exceptions.RequestException, ValueError) as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("reversal", req.amount, accrual_day)
             raise
@@ -966,7 +1016,7 @@ class MpesaClient:
         try:
             return self._post_model(C2B_SIMULATE_PATH, req.to_payload(),
                                     C2BAckResponse)
-        except requests.exceptions.RequestException as exc:
+        except (requests.exceptions.RequestException, ValueError) as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("c2b", req.amount, accrual_day)
             raise
@@ -995,7 +1045,7 @@ class MpesaClient:
         try:
             return self._post_model(QR_CODE_PATH, req.to_payload(),
                                     QRCodeResponse)
-        except requests.exceptions.RequestException as exc:
+        except (requests.exceptions.RequestException, ValueError) as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("qr", req.amount, accrual_day)
             raise
@@ -1028,7 +1078,7 @@ class MpesaClient:
             return self._post_model(B2B_PAYMENT_PATH, req.to_payload(),
                                     ConversationResponse,
                                     originator=req.originator_conversation_id)
-        except requests.exceptions.RequestException as exc:
+        except (requests.exceptions.RequestException, ValueError) as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("b2b", req.amount, accrual_day)
             raise
@@ -1067,7 +1117,7 @@ class MpesaClient:
             return self._post_model(TAX_REMITTANCE_PATH, req.to_payload(),
                                     ConversationResponse,
                                     originator=req.originator_conversation_id)
-        except requests.exceptions.RequestException as exc:
+        except (requests.exceptions.RequestException, ValueError) as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("tax", req.amount, accrual_day)
             raise
@@ -1093,7 +1143,7 @@ class MpesaClient:
         try:
             return self._post_model(BILL_REGISTER_PATH, req.to_payload(),
                                     BillAckResponse)
-        except requests.exceptions.RequestException as exc:
+        except (requests.exceptions.RequestException, ValueError) as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("bill", req.amount, accrual_day)
             raise
@@ -1134,7 +1184,7 @@ class MpesaClient:
         try:
             return self._post_model(BILL_UPDATE_PATH, req.to_payload(),
                                     BillAckResponse)
-        except requests.exceptions.RequestException as exc:
+        except (requests.exceptions.RequestException, ValueError) as exc:
             if amount and _not_dispatched(exc):
                 self._rollback_daily("bill", amount, accrual_day)
             raise

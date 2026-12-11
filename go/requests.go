@@ -410,9 +410,25 @@ func requireIdentifierType(field, v string, allowed map[string]bool, validSet st
 		return nil
 	}
 	if !allowed[v] {
-		return fmt.Errorf("mpesa: %s %q not in {%s}", field, v, validSet)
+		// Length only, never the value (C9): a validation echo must not
+		// hand caller-supplied text back into logs.
+		return fmt.Errorf("mpesa: %s not in {%s} (got %d bytes)", field, validSet, len(v))
 	}
 	return nil
+}
+
+// requireOrgIdentifierType validates ONE supplied B2B/Tax identifier-type
+// field with the three gates both validators used inline, in the same
+// order: allowlist ("4"), printable, 12-byte cap. Extracted
+// behaviour-preserving — B2B and Tax shared the blocks verbatim.
+func requireOrgIdentifierType(field, v string) error {
+	if err := requireIdentifierType(field, v, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
+		return err
+	}
+	if err := requirePrintableIfSet(field, v); err != nil {
+		return err
+	}
+	return requireMaxLenIfSet(field, v, 12)
 }
 
 // inetATonPartRe matches one inet_aton component: decimal ("127"),
@@ -560,8 +576,29 @@ var (
 // internal host by a NAT64 resolver. Still intentionally allowed (documented
 // cross-language decision): 2001:db8::/32 (documentation) and 198.18.0.0/15
 // (benchmarking).
+// isIPv4Translated reports the ::ffff:0:a.b.c.d form (IPv4-translated
+// ::ffff:0:0/96): bytes 0-7 zero, 0xffff, 0x0000, then the embedded IPv4.
+// Go's To4() does NOT unwrap it (only the mapped ::ffff:a.b.c.d form), so
+// without this check the embedded address — loopback or private — sails
+// past every IPv4 guard. TypeScript blocks the whole shape; so do we,
+// unconditionally.
+func isIPv4Translated(ip net.IP) bool {
+	ip16 := ip.To16()
+	if ip16 == nil {
+		return false
+	}
+	for _, b := range ip16[:8] {
+		if b != 0 {
+			return false
+		}
+	}
+	return ip16[8] == 0xff && ip16[9] == 0xff && ip16[10] == 0 && ip16[11] == 0
+}
+
 func nonRoutableIPReason(ip net.IP) string {
 	switch {
+	case isIPv4Translated(ip):
+		return "ipv4-translated"
 	case ip.IsLoopback():
 		return "loopback"
 	case ip.IsPrivate():
@@ -690,8 +727,9 @@ func requireURLPolicy(field, v string, production bool) error {
 			return fmt.Errorf("mpesa: %s has an invalid port %q (want 1-65535)", field, p)
 		}
 	}
-	// Reject localhost by name (SSRF protection)
-	if strings.EqualFold(host, "localhost") {
+	// Reject localhost by name (SSRF protection), including every
+	// *.localhost subdomain (C12): resolvers may map them to loopback.
+	if lower := strings.ToLower(host); lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
 		return fmt.Errorf("mpesa: %s must not point to localhost", field)
 	}
 	// Reject internal/private IP addresses (SSRF protection).
@@ -844,7 +882,7 @@ func (r *STKPushRequest) ValidateWithLimits(limits TransactionLimits) error {
 	switch r.TransactionType {
 	case TransactionTypePayBillOnline, TransactionTypeBuyGoodsOnline:
 	default:
-		return fmt.Errorf("mpesa: TransactionType %q not in {CustomerPayBillOnline, CustomerBuyGoodsOnline}", r.TransactionType)
+		return fmt.Errorf("mpesa: TransactionType not in {CustomerPayBillOnline, CustomerBuyGoodsOnline} (got %d bytes)", len(r.TransactionType))
 	}
 	if r.Amount <= 0 {
 		return fmt.Errorf("mpesa: Amount must be a positive whole number, got %d", r.Amount)
@@ -939,7 +977,7 @@ func (r *B2CPayoutRequest) ValidateWithLimits(limits TransactionLimits) error {
 		return err
 	}
 	if !b2cCommands[r.CommandID] {
-		return fmt.Errorf("mpesa: B2C CommandID %q not in {SalaryPayment, BusinessPayment, PromotionPayment}", r.CommandID)
+		return fmt.Errorf("mpesa: B2C CommandID not in {SalaryPayment, BusinessPayment, PromotionPayment} (got %d bytes)", len(r.CommandID))
 	}
 	if r.Amount < 10 {
 		return fmt.Errorf("mpesa: B2C Amount %d outside [10,...] KES (below the documented minimum)", r.Amount)
@@ -958,7 +996,10 @@ func (r *B2CPayoutRequest) ValidateWithLimits(limits TransactionLimits) error {
 	if err := requirePrintable("Remarks", r.Remarks); err != nil {
 		return err
 	}
-	if n := len(strings.TrimSpace(r.Remarks)); n < 2 || n > 100 {
+	// C7: assign the trimmed value that is measured, so the wire carries
+	// exactly what was validated (Py parity).
+	r.Remarks = strings.TrimSpace(r.Remarks)
+	if n := len(r.Remarks); n < 2 || n > 100 {
 		return fmt.Errorf("mpesa: B2C Remarks must be 2-100 characters, got %d", n)
 	}
 	if err := requireURL("QueueTimeOutURL", r.QueueTimeOutURL); err != nil {
@@ -1004,7 +1045,8 @@ func (r *TransactionStatusRequest) ValidateWithLimits(limits TransactionLimits) 
 	if err := requirePrintable("Remarks", r.Remarks); err != nil {
 		return err
 	}
-	if n := len(strings.TrimSpace(r.Remarks)); n < 1 || n > 100 {
+	r.Remarks = strings.TrimSpace(r.Remarks) // C7: assign what is measured
+	if n := len(r.Remarks); n < 1 || n > 100 {
 		return fmt.Errorf("mpesa: Remarks must be 1-100 characters, got %d", n)
 	}
 	// TransactionStatusRequest carries NO Amount, so there is nothing to
@@ -1054,7 +1096,8 @@ func (r *ReversalRequest) ValidateWithLimits(limits TransactionLimits) error {
 	if err := requirePrintable("Remarks", r.Remarks); err != nil {
 		return err
 	}
-	if n := len(strings.TrimSpace(r.Remarks)); n < 2 || n > 100 {
+	r.Remarks = strings.TrimSpace(r.Remarks) // C7: assign what is measured
+	if n := len(r.Remarks); n < 2 || n > 100 {
 		return fmt.Errorf("mpesa: Reversal Remarks must be 2-100 characters, got %d", n)
 	}
 	if err := requireURL("ResultURL", r.ResultURL); err != nil {
@@ -1084,7 +1127,8 @@ func (r *AccountBalanceRequest) Validate() error {
 	if err := requirePrintable("Remarks", r.Remarks); err != nil {
 		return err
 	}
-	if n := len(strings.TrimSpace(r.Remarks)); n < 1 || n > 100 {
+	r.Remarks = strings.TrimSpace(r.Remarks) // C7: assign what is measured
+	if n := len(r.Remarks); n < 1 || n > 100 {
 		return fmt.Errorf("mpesa: Remarks must be 1-100 characters, got %d", n)
 	}
 	if err := requireURL("QueueTimeOutURL", r.QueueTimeOutURL); err != nil {
@@ -1099,7 +1143,7 @@ var c2bResponseTypes = map[ResponseType]bool{ResponseTypeCompleted: true, Respon
 // before hand-marshalling.
 func (r *C2BRegisterRequest) Validate() error {
 	if !c2bResponseTypes[r.ResponseType] {
-		return fmt.Errorf("mpesa: ResponseType %q must be Completed or Cancelled", r.ResponseType)
+		return fmt.Errorf("mpesa: ResponseType must be Completed or Cancelled (got %d bytes)", len(r.ResponseType))
 	}
 	if err := requireURL("ConfirmationURL", r.ConfirmationURL); err != nil {
 		return err
@@ -1121,7 +1165,7 @@ func (r *C2BSimulateRequest) ValidateWithLimits(limits TransactionLimits) error 
 	switch r.CommandID {
 	case TransactionTypePayBillOnline, TransactionTypeBuyGoodsOnline:
 	default:
-		return fmt.Errorf("mpesa: simulate CommandID %q not in {CustomerPayBillOnline, CustomerBuyGoodsOnline}", r.CommandID)
+		return fmt.Errorf("mpesa: simulate CommandID not in {CustomerPayBillOnline, CustomerBuyGoodsOnline} (got %d bytes)", len(r.CommandID))
 	}
 	if r.Amount <= 0 {
 		return fmt.Errorf("mpesa: simulate Amount must be positive, got %d", r.Amount)
@@ -1166,29 +1210,29 @@ func (r *QRCodeRequest) ValidateWithLimits(limits TransactionLimits) error {
 		return err
 	}
 	if !qrTrxCodes[r.TrxCode] {
-		return fmt.Errorf("mpesa: TrxCode %q not in {BG, WA, PB, SM, SB}", r.TrxCode)
+		return fmt.Errorf("mpesa: TrxCode not in {BG, WA, PB, SM, SB} (got %d bytes)", len(r.TrxCode))
 	}
 	cpi := strings.TrimSpace(r.CPI)
 	if len(cpi) < 5 || len(cpi) > 12 {
-		return fmt.Errorf("mpesa: CPI %q must be 5-12 digits", cpi)
+		return fmt.Errorf("mpesa: CPI must be 5-12 digits (got %d bytes)", len(cpi))
 	}
 	for _, ch := range cpi {
 		if ch < '0' || ch > '9' {
-			return fmt.Errorf("mpesa: CPI %q must be digits only", cpi)
+			return fmt.Errorf("mpesa: CPI must be digits only (got %d bytes)", len(cpi))
 		}
 	}
 	size := strings.TrimSpace(r.Size)
 	if len(size) == 0 || len(size) > 12 {
-		return fmt.Errorf("mpesa: Size %q must be 1-12 ASCII digits", r.Size)
+		return fmt.Errorf("mpesa: Size must be 1-12 ASCII digits (got %d bytes)", len(r.Size))
 	}
 	for _, ch := range size {
 		if ch < '0' || ch > '9' {
-			return fmt.Errorf("mpesa: Size %q must be ASCII digits only", r.Size)
+			return fmt.Errorf("mpesa: Size must be ASCII digits only (got %d bytes)", len(r.Size))
 		}
 	}
 	n, err := strconv.Atoi(size)
 	if err != nil || n <= 0 {
-		return fmt.Errorf("mpesa: Size %q must be a positive integer", r.Size)
+		return fmt.Errorf("mpesa: Size must be a positive integer (got %d bytes)", len(r.Size))
 	}
 	r.CPI = cpi
 	r.Size = size
@@ -1277,7 +1321,7 @@ func (r *B2BRequest) ValidateWithLimits(limits TransactionLimits) error {
 		return err
 	}
 	if !b2bCommands[r.CommandID] {
-		return fmt.Errorf("mpesa: B2B CommandID %q not in {BusinessPayBill, BusinessBuyGoods}", r.CommandID)
+		return fmt.Errorf("mpesa: B2B CommandID not in {BusinessPayBill, BusinessBuyGoods} (got %d bytes)", len(r.CommandID))
 	}
 	if r.Amount <= 0 {
 		return fmt.Errorf("mpesa: B2B Amount must be a positive whole number, got %d", r.Amount)
@@ -1314,22 +1358,10 @@ func (r *B2BRequest) ValidateWithLimits(limits TransactionLimits) error {
 	// allowlisted (an empty one is not an error here): the client injects
 	// "4" before this runs, and an undocumented supplied value must fail
 	// locally rather than reach the gateway for a 500.001.1001-style answer.
-	if err := requireIdentifierType("SenderIdentifierType", r.SenderIdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
+	if err := requireOrgIdentifierType("SenderIdentifierType", r.SenderIdentifierType); err != nil {
 		return err
 	}
-	if err := requirePrintableIfSet("SenderIdentifierType", r.SenderIdentifierType); err != nil {
-		return err
-	}
-	if err := requireMaxLenIfSet("SenderIdentifierType", r.SenderIdentifierType, 12); err != nil {
-		return err
-	}
-	if err := requireIdentifierType("ReceiverIdentifierType", r.ReceiverIdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
-		return err
-	}
-	if err := requirePrintableIfSet("ReceiverIdentifierType", r.ReceiverIdentifierType); err != nil {
-		return err
-	}
-	if err := requireMaxLenIfSet("ReceiverIdentifierType", r.ReceiverIdentifierType, 12); err != nil {
+	if err := requireOrgIdentifierType("ReceiverIdentifierType", r.ReceiverIdentifierType); err != nil {
 		return err
 	}
 	if err := requireURL("QueueTimeOutURL", r.QueueTimeOutURL); err != nil {
@@ -1423,7 +1455,7 @@ func (r *TaxRemittanceRequest) ValidateWithLimits(limits TransactionLimits) erro
 		return err
 	}
 	if r.CommandID != CommandTaxRemittance {
-		return fmt.Errorf("mpesa: TaxRemittance CommandID must be TaxRemittance, got %q", r.CommandID)
+		return fmt.Errorf("mpesa: TaxRemittance CommandID must be TaxRemittance (got %d bytes)", len(r.CommandID))
 	}
 	if r.Amount <= 0 {
 		return fmt.Errorf("mpesa: TaxRemittance Amount must be a positive whole number, got %d", r.Amount)
@@ -1488,22 +1520,10 @@ func (r *TaxRemittanceRequest) ValidateWithLimits(limits TransactionLimits) erro
 	// allowlisted (an empty one is not an error here): the client injects
 	// "4" before this runs, and an undocumented supplied value must fail
 	// locally rather than reach the gateway for a 500.001.1001-style answer.
-	if err := requireIdentifierType("SenderIdentifierType", r.SenderIdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
+	if err := requireOrgIdentifierType("SenderIdentifierType", r.SenderIdentifierType); err != nil {
 		return err
 	}
-	if err := requirePrintableIfSet("SenderIdentifierType", r.SenderIdentifierType); err != nil {
-		return err
-	}
-	if err := requireMaxLenIfSet("SenderIdentifierType", r.SenderIdentifierType, 12); err != nil {
-		return err
-	}
-	if err := requireIdentifierType("ReceiverIdentifierType", r.ReceiverIdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
-		return err
-	}
-	if err := requirePrintableIfSet("ReceiverIdentifierType", r.ReceiverIdentifierType); err != nil {
-		return err
-	}
-	if err := requireMaxLenIfSet("ReceiverIdentifierType", r.ReceiverIdentifierType, 12); err != nil {
+	if err := requireOrgIdentifierType("ReceiverIdentifierType", r.ReceiverIdentifierType); err != nil {
 		return err
 	}
 	if err := requireURL("QueueTimeOutURL", r.QueueTimeOutURL); err != nil {

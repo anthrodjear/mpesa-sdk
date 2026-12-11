@@ -219,10 +219,11 @@ reintroduce; a defect fixed WITH a fixture cannot be.
 
 - `stk_callback` bodies must carry all four wire scalars —
   `MerchantRequestID`, `CheckoutRequestID`, `ResultCode`, `ResultDesc` —
-  because the Python and TypeScript parsers reject a callback that is
-  missing any of them (Go tolerates an absent `ResultDesc`, so a body
-  without one would make the corpus engine-dependent — see
-  [`known-divergences.md`](known-divergences.md)).
+  because **all three** parsers now reject a callback that is missing any
+  of them (post-C1: Go requires all four scalars, rejects case-variant
+  keys and empty envelopes, matching Python and TypeScript — see the
+  RESOLVED entry in [`known-divergences.md`](known-divergences.md),
+  "STK callback without `ResultDesc` — RESOLVED (C1)").
 - `balance_segment` bodies are `{"text": "<blob>"}`; the blob is the
   `|`-separated row text the Account Balance result carries, with rows
   joined by `&`.

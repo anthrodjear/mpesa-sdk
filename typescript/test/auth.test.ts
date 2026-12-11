@@ -795,6 +795,22 @@ describe("TokenManager HTTP errors", () => {
     );
   });
 
+  it("rejects a bearer token carrying control/format characters (never echoed)", async () => {
+    for (const hostile of ["tok\nforged", "tok\x1b[31mred", "tok\u200bzwsp", "tok\u2028sep"]) {
+      fetchMock.mockResolvedValue(
+        jsonResponse({ access_token: hostile, expires_in: "3599" }),
+      );
+      const tm = makeManager();
+      let caught: unknown;
+      try { await tm.getToken(); } catch (err) { caught = err; }
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).message).toMatch(/access_token.*control/);
+      expect((caught as Error).message).not.toContain("forged");
+      expect((caught as Error).message).not.toContain("\x1b");
+      expect(tm.toJSON().cached).toBe(false); // hostile bearer never cached
+    }
+  });
+
   it("throws on unparseable JSON response", async () => {
     fetchMock.mockImplementation(() =>
       new Response("<html>Server Error</html>", {
@@ -1080,6 +1096,13 @@ describe("TokenManager NaN/garbage expires_in", () => {
     ["number beyond 2^53 (9007199254740993)", '{"access_token":"tok-abc123","expires_in":9007199254740993,"token_type":"Bearer"}'],
     ["missing field", '{"access_token":"tok-abc123","token_type":"Bearer"}'],
     ["zero", '{"access_token":"tok-abc123","expires_in":0,"token_type":"Bearer"}'],
+    // C4 grammar pins (R2 F4): fractional/exponent STRINGS are not strict-int
+    // strings — they take the same 50-minute fallback, never a parseFloat TTL.
+    ["string '120.0' (fractional string)", '{"access_token":"tok-abc123","expires_in":"120.0","token_type":"Bearer"}'],
+    ["string '1e3' (exponent string)", '{"access_token":"tok-abc123","expires_in":"1e3","token_type":"Bearer"}'],
+    // Bare fractional NUMBERS likewise fall back (Go/Py parity) — a 1.5s TTL
+    // would mint a ~1s-cadence token and storm Daraja's invalidation.
+    ["bare number 1.5 (fractional)", '{"access_token":"tok-abc123","expires_in":1.5,"token_type":"Bearer"}'],
   ];
 
   for (const [name, body] of cases) {
@@ -1102,6 +1125,27 @@ describe("TokenManager NaN/garbage expires_in", () => {
       expect(fetchMock).toHaveBeenCalledTimes(2);
     });
   }
+
+  it("bare numeric 120 uses the ~60s cadence (integral bare numbers accepted)", async () => {
+    fetchMock.mockImplementation(() =>
+      rawTextResponse('{"access_token":"tok-abc123","expires_in":120,"token_type":"Bearer"}'),
+    );
+    const tm = makeManager();
+
+    await tm.getToken();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 120s TTL minus the 60s safety margin = 60s cadence: still cached at +30s…
+    nowMs += 30_000;
+    await tm.getToken();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // …and re-minted once past the cadence (distinguishes acceptance from
+    // the 50-minute fallback above).
+    nowMs += 31_000;
+    await tm.getToken();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
 
   it("garbage expires_in never triggers a re-mint storm", async () => {
     fetchMock.mockImplementation(() =>

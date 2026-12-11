@@ -61,7 +61,7 @@ jobs:
           # scanned toolchain must be the same release: govulncheck matches
           # standard-library CVEs against the Go version that built the code, so
           # a mismatch hides every stdlib advisory in the line we actually ship.
-          go-version: '1.26.11'
+          go-version: '1.26.12'
       - name: Vet
         run: go vet ./...
         working-directory: go
@@ -83,11 +83,33 @@ jobs:
 
   python:
     runs-on: ubuntu-latest
+    # Matrix over every supported CPython line: requires-python is >=3.11 and
+    # the classifiers promise 3.11/3.12, so 3.12 and 3.13 run the same suite
+    # here rather than being discovered broken by a consumer. fail-fast: false
+    # so one version's failure does not cancel the other legs' evidence.
+    #
+    # CHECK-NAME CONSEQUENCE: with no `name:` override, a matrix job's check
+    # contexts are `python (3.11)`, `python (3.12)` and `python (3.13)` —
+    # there is no bare `python` context any more. Every in-repo consumer of
+    # the old bare name lists the three suffixed names instead:
+    # required-checks.yml's EXPECTED_CHECKS, promote.yml's reverse-sync gate,
+    # and both publish workflows' release gates. If a ruleset outside this
+    # repo also required the bare `python` context it must be updated to the
+    # suffixed names (required-checks.yml documents the Protect main ruleset
+    # as requiring only its own `required` context).
+    #
+    # Version-independent steps (ruff, pyright, both parity steps) run only
+    # on the 3.11 leg: they check the same tree on every leg, and triplicating
+    # them would only triple the pip installs and registry calls.
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.11', '3.12', '3.13']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python-version }}
       - name: Install
         run: pip install -e ".[dev]"
         working-directory: python
@@ -99,6 +121,7 @@ jobs:
         run: python -m pytest tests -v --cov=mpesa --cov-report=term-missing
         working-directory: python
       - name: Lint (ruff)
+        if: matrix.python-version == '3.11'
         run: |
           # Pinned, not bare `pip install ruff`, which resolved whatever ruff
           # was newest on PyPI at run time. A ruff minor bump can add rules and
@@ -106,39 +129,73 @@ jobs:
           pip install ruff==0.16.9
           ruff check .
         working-directory: python
+      - name: Typecheck (pyright)
+        if: matrix.python-version == '3.11'
+        # Pinned, not bare `pip install pyright`, mirroring the ruff step
+        # above: a new pyright release must arrive through a commit here, not
+        # float into the gate. The config lives in [tool.pyright] in
+        # python/pyproject.toml (basic mode, with two documented rule waivers
+        # for the SDK's deliberate dynamic typing); the dev extra's pyright
+        # range in the Install step is only a local convenience floor.
+        run: |
+          pip install pyright==1.1.414
+          pyright
+        working-directory: python
 
-      - name: Version parity (the five literals + lockfile agree)
-        # The version string lives in files with no build-time link between
-        # them (go/version.go, python/setup.py, python/mpesa/__init__.py,
-        # typescript/package.json, typescript/src/index.ts) plus the npm
-        # lockfile's own copy, so one can ship stale — a hand edit of
-        # package.json once left package-lock.json on the previous release.
+      - name: Version parity (all 11 version literals agree)
+        if: matrix.python-version == '3.11'
+        # All true version literals that still exist as literals — the
+        # version string lives in files with no build-time link between them,
+        # so one can ship stale: a hand edit of package.json once left
+        # package-lock.json on the previous release, and the security-event
+        # copies (typescript/src/types.ts SECURITY_EVENT_SDK_VERSION,
+        # python/mpesa/config.py _SDK_VERSION) previously drifted to 0.9.0
+        # across three bumps. The list, in bumpversion order:
+        # go/version.go, python/setup.py, python/pyproject.toml,
+        # python/mpesa/__init__.py, python/mpesa/config.py,
+        # typescript/package.json, BOTH package-lock.json copies (the root one
+        # bound by its 2-space indent, packages[''] bound to the preceding
+        # `"name": "@mpesa-sdk/core"` line — a bare 6-space `"version":` grep
+        # would match every dependency in the lockfile),
+        # typescript/src/index.ts, typescript/src/types.ts, and
+        # .bumpversion.toml's own current_version. Deliberately not checked:
+        # the two CHANGES.md bumpversion entries (heading transforms, not
+        # literals), and the security-events test pin (no longer a literal —
+        # the test derives its expected version from package.json at runtime,
+        # so it cannot drift from it; .bumpversion.toml no longer carries an
+        # entry for it — that entry was removed, see the NOTE at the tail of
+        # .bumpversion.toml).
         # This is the mechanical check: one bumped, the rest forgotten now
         # fails the job that can see all of them. Folded into the `python`
-        # job rather than adding a fifth job so the `required` gate's
-        # EXPECTED_CHECKS list keeps its four entries.
+        # job's 3.11 leg rather than a separate job.
         run: |
           set -euo pipefail
           versions=(
-            "$(grep -oP 'Version = "\K[^"]+' ../go/version.go)"
-            "$(grep -oP 'version="\K[^"]+' setup.py)"
+            "$(grep -oP 'const Version = "\K[^"]+' ../go/version.go)"
+            "$(grep -oP 'setup\(version="\K[^"]+' setup.py)"
+            "$(grep -oP '^version = "\K[^"]+' pyproject.toml)"
             "$(grep -oP '__version__ = "\K[^"]+' mpesa/__init__.py)"
-            "$(grep -oP '"version": "\K[^"]+' ../typescript/package.json)"
-            "$(grep -oP 'VERSION = "\K[^"]+' ../typescript/src/index.ts)"
+            "$(grep -oP '^_SDK_VERSION = "\K[^"]+' mpesa/config.py)"
+            "$(grep -oP '^  "version": "\K[^"]+' ../typescript/package.json)"
             "$(grep -oP '^  "version": "\K[^"]+' ../typescript/package-lock.json)"
+            "$(sed -n '/^      "name": "@mpesa-sdk\/core",$/{n;p;}' ../typescript/package-lock.json | grep -oP '"version": "\K[^"]+')"
+            "$(grep -oP 'export const VERSION = "\K[^"]+' ../typescript/src/index.ts)"
+            "$(grep -oP 'const SECURITY_EVENT_SDK_VERSION = "\K[^"]+' ../typescript/src/types.ts)"
+            "$(grep -oP '^current_version = "\K[^"]+' ../.bumpversion.toml)"
           )
           first="${versions[0]}"
           for v in "${versions[@]}"; do
             if [ "$v" != "$first" ]; then
-              echo "::error::version literal drift: expected all to be $first, got $v"
+              echo "::error::version literal drift: expected all ${#versions[@]} literals to be $first, got '$v'"
               exit 1
             fi
           done
-          echo "All version literals (incl. package-lock.json) agree: $first"
+          echo "All ${#versions[@]} version literals (incl. both package-lock.json copies) agree: $first"
         working-directory: python
 
       - name: Published registry parity (informational)
-        # The repository's five literals agree, but publication is a separate,
+        if: matrix.python-version == '3.11'
+        # The repository's eleven literals agree, but publication is a separate,
         # explicitly authorised act. Report the three live registry versions so
         # a lag (e.g. code at 0.12.0 while a registry still reports 0.9.0) is visible on
         # every run instead of silently drifting. Informational only: registry
@@ -198,15 +255,16 @@ jobs:
         # threshold gate yet — measure first, floor as a follow-up.
         run: npx vitest run --coverage
         working-directory: typescript
-      - name: Lint (eslint if configured, else tsc)
-        run: |
-          if [ -f .eslintrc.json ] || [ -f .eslintrc.js ] || [ -f .eslintrc.cjs ] || [ -f .eslintrc.yml ] || [ -f .eslintrc.yaml ] || [ -f eslint.config.js ] || [ -f eslint.config.mjs ] || [ -f eslint.config.cjs ] || [ -f eslint.config.ts ] || grep -q '"eslint"' package.json; then
-            npx eslint .
-          else
-            echo "No ESLint config found, running tsc --noEmit as lint equivalent"
-            npx tsc --noEmit -p tsconfig.json
-          fi
-        working-directory: typescript
+      # No lint step, deliberately: no ESLint/Biome config or dependency
+      # exists in this repository, and the former "Lint" step only re-ran
+      # `tsc --noEmit` — this job's Typecheck step above — under a linter's
+      # name (worse, its eslint branch would have `npx`-fetched an unpinned
+      # linter). That duplicate is gone. The dead-code gate is real now: the
+      # Typecheck steps run the tsconfig strictness flags
+      # (noUnusedLocals/noUnusedParameters/noFallthroughCasesInSwitch) over
+      # both tsconfig.json (src) and tsconfig.examples.json (examples, via
+      # `extends`). If a real linter is adopted later, add its pinned install
+      # and step together in the same commit.
 
   security:
     runs-on: ubuntu-latest
@@ -365,11 +423,11 @@ jobs:
       # different release than the build.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          # Must match the `go` directive in go/go.mod (1.26.11). This job
+          # Must match the `go` directive in go/go.mod (1.26.12). This job
           # runs GOTOOLCHAIN=local, so a pin older than the directive makes
           # the build fail outright — that drift is precisely why the two
           # pins move together on every toolchain bump.
-          go-version: '1.26.11'
+          go-version: '1.26.12'
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -407,7 +465,7 @@ jobs:
         # Pinned, not `@latest`. `@latest` resolved mutable upstream content at
         # run time, so the scanner's behaviour could change without a commit
         # here. v1.1.4 declares `go 1.22.0`, so it builds under the pinned
-        # 1.26.10 toolchain without any download.
+        # 1.26.12 toolchain without any download.
         #
         # GOTOOLCHAIN=local, not `auto`: `auto` lets the go command silently
         # fetch a newer toolchain when a module needs one, which is precisely
@@ -459,7 +517,7 @@ jobs:
           # The runner's preinstalled setuptools can carry advisories that
           # have nothing to do with this SDK. Pin a patched build backend
           # before auditing so the gate reports OUR dependency set only.
-          pip install "setuptools==84.1.0"
+          pip install "setuptools==84.2.1"
           pip install pip-audit==2.10.1
           pip install -e ".[dev]"
           pip-audit

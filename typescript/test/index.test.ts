@@ -4,6 +4,7 @@
  */
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
+import * as barrel from "../src/index.js";
 
 // ── Runtime imports ─────────────────────────────────────────────────────
 import {
@@ -18,14 +19,17 @@ import {
   resolveTransactionLimits,
   // Auth
   TokenManager,
+  NotDispatchedError,
   getAccessToken,
   // Client
   MpesaClient,
   createClient,
   createClientFromEnv,
+  configureSecurityEventSink,
   // Errors
   MpesaError,
   MpesaDecodeError,
+  scrubPiiFromMessage,
   // Callbacks
   StkCallback,
   parseSTKCallback,
@@ -40,6 +44,9 @@ import {
   normalizePhone,
   securityCredential,
   newOriginatorID,
+  logSafeRequest,
+  callbackTokenEqual,
+  newCallbackToken,
   // Classification
   ResultClass,
   classifyResultCode,
@@ -51,6 +58,8 @@ import {
   // Types (runtime — class + function)
   MetadataMap,
   parseBalanceSegments,
+  isAccepted,
+  parseAsyncResult,
   parseAsyncResultJson,
   ParsedAsyncResult,
   parseAsyncResultBody,
@@ -97,54 +106,41 @@ import type {
   TransactionLimits,
   MpesaClientOptions,
   TokenManagerOptions,
+  CallOptions,
 } from "../src/index.js";
 
 // ── Value-level assertions ──────────────────────────────────────────────
+// Read the REAL module namespace (`import * as barrel`) rather than a
+// hand-built record of the named imports above: a hand-built record is
+// tautological (it cannot fail when the barrel drops a name, because the
+// record is keyed by the test's own variables, not the module's exports).
 
-describe("barrel exports — non-null", () => {
-  const valueExports: Record<string, unknown> = {
-    Environment,
-    ConfigError,
-    Config,
-    DEFAULT_TRANSACTION_LIMITS,
-    LIMIT_SERVICE_KEYS,
-    effectiveCeiling,
-    resolveTransactionLimits,
-    TokenManager,
-    getAccessToken,
-    MpesaClient,
-    createClient,
-    createClientFromEnv,
-    MpesaError,
-    MpesaDecodeError,
-    StkCallback,
-    parseSTKCallback,
-    MpesaEnum,
-    TransactionType,
-    CommandID,
-    ResponseType,
-    QRTrxCode,
-    generatePassword,
-    normalizePhone,
-    securityCredential,
-    newOriginatorID,
-    ResultClass,
-    classifyResultCode,
-    safeJsonInt,
-    isNumericString,
-    coerceInt,
-    parseIntSafe,
-    parseBalanceSegments,
-    parseAsyncResultJson,
-    ParsedAsyncResult,
-    parseAsyncResultBody,
-    MAX_ASYNC_RESULT_BYTES,
-    MetadataMap,
-    VERSION,
-  };
+const RUNTIME_EXPORT_NAMES = [
+  "Environment", "ConfigError", "Config",
+  "DEFAULT_TRANSACTION_LIMITS", "LIMIT_SERVICE_KEYS",
+  "effectiveCeiling", "resolveTransactionLimits",
+  "TokenManager", "NotDispatchedError", "getAccessToken",
+  "MpesaClient", "createClient", "createClientFromEnv",
+  "configureSecurityEventSink",
+  "MpesaError", "MpesaDecodeError", "scrubPiiFromMessage",
+  "StkCallback", "parseSTKCallback",
+  "MpesaEnum", "TransactionType", "CommandID", "ResponseType", "QRTrxCode",
+  "generatePassword", "normalizePhone", "securityCredential", "newOriginatorID",
+  "logSafeRequest",
+  "callbackTokenEqual", "newCallbackToken",
+  "ResultClass", "classifyResultCode",
+  "safeJsonInt", "isNumericString", "coerceInt", "parseIntSafe",
+  "MetadataMap", "parseBalanceSegments", "isAccepted",
+  "parseAsyncResult", "parseAsyncResultJson", "ParsedAsyncResult",
+  "parseAsyncResultBody", "MAX_ASYNC_RESULT_BYTES",
+  "VERSION",
+] as const;
 
-  for (const [name, value] of Object.entries(valueExports)) {
-    it(`${name} is importable and non-null`, () => {
+describe("barrel exports — non-null (real module namespace)", () => {
+  for (const name of RUNTIME_EXPORT_NAMES) {
+    it(`${name} exists on the barrel namespace and is non-null`, () => {
+      expect(barrel).toHaveProperty(name);
+      const value = (barrel as unknown as Record<string, unknown>)[name];
       expect(value).not.toBeNull();
       expect(value).not.toBeUndefined();
     });
@@ -183,6 +179,7 @@ type _ServiceLimits            = ServiceLimits;
 type _TransactionLimits        = TransactionLimits;
 type _MpesaClientOptions       = MpesaClientOptions;
 type _TokenManagerOptions      = TokenManagerOptions;
+type _CallOptions              = CallOptions;
 
 describe("barrel exports — VERSION", () => {
   it("VERSION matches package.json (coordinated bump parity)", () => {
@@ -220,58 +217,79 @@ describe("barrel exports — quick-start example compiles", () => {
 // ── Export count ────────────────────────────────────────────────────────
 
 describe("barrel exports — count", () => {
-  it("exports at least 45 names (value + type)", () => {
-    // All exported names (runtime + type-only)
-    const allExports = [
-      // Runtime (26)
-      "Environment", "ConfigError", "Config",
-      "DEFAULT_TRANSACTION_LIMITS", "LIMIT_SERVICE_KEYS",
-      "effectiveCeiling", "resolveTransactionLimits",
-      "TokenManager", "getAccessToken",
-      "MpesaClient", "createClient", "createClientFromEnv",
-      "MpesaError", "MpesaDecodeError", "StkCallback", "parseSTKCallback",
-      "MpesaEnum", "TransactionType", "CommandID", "ResponseType", "QRTrxCode",
-      "generatePassword", "normalizePhone", "securityCredential", "newOriginatorID",
-      "ResultClass", "classifyResultCode",
-      "safeJsonInt", "isNumericString", "coerceInt", "parseIntSafe",
-      "MetadataMap", "parseBalanceSegments",
-      "parseAsyncResultJson", "ParsedAsyncResult", "parseAsyncResultBody",
-      "MAX_ASYNC_RESULT_BYTES",
-      "VERSION",
-      // Type-only (23)
+  it("every expected runtime name exists on the real barrel namespace", () => {
+    // Type-only names (compile-time only) — the aliases above are
+    // editor-only smokes (tests are not typechecked by any gate); the one
+    // gated pin is `_CallOptionsExported` in
+    // examples/request_type_contracts.ts. Type-only names must NOT be
+    // required on the runtime namespace.
+    const typeOnlyNames = [
       "STKPushRequest", "STKQueryRequest", "B2CRequest", "B2CPayoutRequest",
       "TransactionStatusRequest", "AccountBalanceRequest", "ReversalRequest",
       "C2BRegisterRequest", "C2BSimulateRequest", "DynamicQRRequest", "QRCodeRequest",
       "STKPushResponse", "STKQueryResponse", "ConversationResponse",
+      "BillRegisterRequest", "BillQueryRequest", "BillUpdateRequest", "BillDeleteRequest",
+      "B2BPaymentRequest", "TaxRemittanceRequest", "BillAckResponse",
       "C2BAckResponse", "QRCodeResponse", "OAuthToken",
-      "StkCallbackResult", "MetadataItem", "AsyncResult", "AsyncResultParameter",
-      "ReferenceItem", "BalanceSegment",
-      "LimitService", "ServiceLimits", "TransactionLimits",
-      "MpesaClientOptions", "TokenManagerOptions",
+      "StkCallbackResult", "MetadataItem", "AsyncResult", "AsyncResultEnvelope",
+      "AsyncResultParameter", "ReferenceItem", "BalanceSegment",
+      "LimitService", "ServiceLimits", "TransactionLimits", "PartialTransactionLimits",
+      "MpesaClientOptions", "TokenManagerOptions", "CallOptions",
+      "SecurityEvent", "SecurityEventName", "SecurityEventSink", "ErrorLogger",
     ];
 
-    expect(allExports.length).toBeGreaterThanOrEqual(45);
+    expect(RUNTIME_EXPORT_NAMES.length + typeOnlyNames.length).toBeGreaterThanOrEqual(45);
 
-    // Verify each runtime export is actually defined in the module namespace
-    const runtimeMod: Record<string, unknown> = {
+    // The REAL namespace — not a record built from this file's own imports.
+    const namespace = barrel as unknown as Record<string, unknown>;
+    for (const name of RUNTIME_EXPORT_NAMES) {
+      expect(namespace[name], name).toBeDefined();
+    }
+    // No expected runtime name is accidentally only a type.
+    for (const name of typeOnlyNames) {
+      expect(RUNTIME_EXPORT_NAMES).not.toContain(name);
+    }
+    // Spot-check identity: the namespace entry IS the named import.
+    expect(namespace["MpesaClient"]).toBe(MpesaClient);
+    expect(namespace["VERSION"]).toBe(VERSION);
+    expect(namespace["TokenManager"]).toBe(TokenManager);
+
+    // Every named import at the top of this file resolves to the very same
+    // value the namespace carries (keeps those imports live and honest).
+    const namedImports: Record<string, unknown> = {
       Environment, ConfigError, Config,
       DEFAULT_TRANSACTION_LIMITS, LIMIT_SERVICE_KEYS,
       effectiveCeiling, resolveTransactionLimits,
-      TokenManager, getAccessToken,
+      TokenManager, NotDispatchedError, getAccessToken,
       MpesaClient, createClient, createClientFromEnv,
-      MpesaError, MpesaDecodeError, StkCallback, parseSTKCallback,
+      configureSecurityEventSink,
+      MpesaError, MpesaDecodeError, scrubPiiFromMessage,
+      StkCallback, parseSTKCallback,
       MpesaEnum, TransactionType, CommandID, ResponseType, QRTrxCode,
       generatePassword, normalizePhone, securityCredential, newOriginatorID,
+      logSafeRequest, callbackTokenEqual, newCallbackToken,
       ResultClass, classifyResultCode,
       safeJsonInt, isNumericString, coerceInt, parseIntSafe,
-      parseBalanceSegments, parseAsyncResultJson, ParsedAsyncResult,
-      parseAsyncResultBody, MAX_ASYNC_RESULT_BYTES,
-      MetadataMap, VERSION,
+      MetadataMap, parseBalanceSegments, isAccepted,
+      parseAsyncResult, parseAsyncResultJson, ParsedAsyncResult,
+      parseAsyncResultBody, MAX_ASYNC_RESULT_BYTES, VERSION,
     };
-
-    const runtimeNames = allExports.filter(n => n in runtimeMod);
-    for (const name of runtimeNames) {
-      expect(runtimeMod[name]).toBeDefined();
+    expect([...Object.keys(namedImports)].sort()).toEqual([...RUNTIME_EXPORT_NAMES].sort());
+    for (const name of RUNTIME_EXPORT_NAMES) {
+      expect(namespace[name], name).toBe(namedImports[name]);
     }
+  });
+
+  it("CallOptions type is importable here (runtime smoke only — NOT a compile gate)", () => {
+    // Honest relabel (R2 F6): test/ is excluded from both tsconfigs and
+    // vitest does not typecheck tests, so the `_CallOptions` alias above
+    // CANNOT fail any gate — it is an editor smoke only and compiles
+    // regardless. The real gated compile-time pin lives in
+    // examples/request_type_contracts.ts (`_CallOptionsExported`), checked
+    // by `npm run typecheck:examples`. This assertion only documents that
+    // the type import resolves at transpile time and an empty options
+    // object is well-formed.
+    const opts: CallOptions = {};
+    expect(typeof opts).toBe("object");
   });
 });

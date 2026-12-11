@@ -85,6 +85,24 @@ def _not_dispatched(exc: BaseException) -> bool:
     return bool(getattr(exc, _NOT_DISPATCHED_ATTR, False))
 
 
+def _strip_request_response(exc: BaseException) -> None:
+    """Detach the bearing request/response a transport error carries.
+
+    ``requests`` exceptions retain the ``PreparedRequest`` (Authorization
+    header included -- the OAuth Basic credential / business Bearer) and
+    the ``Response``. Re-raising them to SDK callers hands that material
+    to every ``logger.exception`` on the path, so both transport sites
+    strip the pair before re-raise, and :func:`_fresh_error` strips its
+    waiter copies too (its ``__dict__`` copy would otherwise resurrect
+    them). The type, message and not-dispatched marker are untouched.
+    """
+    for attr in ("request", "response"):
+        try:
+            setattr(exc, attr, None)
+        except Exception:  # exotic exception type: best-effort only
+            pass
+
+
 def _fresh_error(exc: BaseException) -> BaseException:
     """A FRESH exception instance carrying the same type and message.
 
@@ -107,6 +125,10 @@ def _fresh_error(exc: BaseException) -> BaseException:
     except Exception:  # an exotic exception type: keep the original
         return exc
     fresh.__dict__.update(exc.__dict__)
+    # The __dict__ copy would resurrect the bearing .request/.response the
+    # transport sites stripped; waiter copies must stay stripped (the
+    # not-dispatched marker rides along untouched in the same dict).
+    _strip_request_response(fresh)
     return fresh
 
 
@@ -587,10 +609,17 @@ class TokenManager:
             # with no `verify` attribute at all; fail closed on both, so no
             # Basic-auth credential is ever sent over an unverified leg.
             if not getattr(self._session, "verify", False):
-                raise ValueError(
+                # Marked not-dispatched (fix round R1 F3): the OAuth GET
+                # never happened, so a business caller waiting on this
+                # token refunds its daily reservation exactly as for a
+                # transport failure -- an unmarked ValueError would strand
+                # it (the endpoint refund branches key on the marker).
+                verify_error = ValueError(
                     "mpesa: TokenManager requires a verifying session for "
                     "OAuth Basic-auth traffic (session.verify is falsy or "
                     "absent at request time)")
+                _mark_not_dispatched(verify_error)
+                raise verify_error
             # The OAuth leg runs with NO lock held: a hung endpoint must
             # not freeze the token cache for every other thread. Capture
             # the TOTAL read budget before the GET so header/connect time
@@ -606,7 +635,10 @@ class TokenManager:
                 # waiting on this token refunds its daily reservation (Go
                 # notDispatchedError parity). A body-read error below is
                 # deliberately NOT marked -- there the gateway answered.
+                # Strip the Basic-bearing request/response before it can
+                # reach a caller's log via this exception.
                 _mark_not_dispatched(exc)
+                _strip_request_response(exc)
                 raise
             # Bounded streaming read via the shared mpesa._limits.read_capped
             # (Go LimitReader parity): caps the DECOMPRESSED byte count during

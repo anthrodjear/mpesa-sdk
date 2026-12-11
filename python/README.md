@@ -41,11 +41,11 @@ One hardened core is implemented in Go, Python and TypeScript against one execut
 
 `token_on_file`, `repo`, `events`, `enqueue`, `limiter`, `db`, `log`, `client` and `mark_pending_reconcile` are application code; credentials come from `MpesaClient.from_env()` — no key/secret/passkey literal anywhere.
 
-Daraja callbacks are unsigned; the query round-trip and stored-amount check are the settlement controls. Indeterminate results are never auto-failed — reconcile them. Keep the established four-layer hierarchy intact — settle only via an `stk_query` bound to your stored `checkout_request_id`; gate the endpoint with `new_callback_token()`/`callback_token_equal()`; bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route (`429` + `Retry-After`) and log **structured identifiers only** (`checkout_request_id`, result code, event key) — never full bodies, tokens or secrets.
+Daraja callbacks are unsigned; the query round-trip and stored-amount check are the settlement controls. Indeterminate results are never auto-failed — reconcile them. Keep the established four-layer hierarchy intact — settle only via an `stk_query` bound to your stored `checkout_request_id`; gate the endpoint with `new_callback_token()`/`callback_token_equal()`; bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route per-IP **before** the token gate (`429` + `Retry-After`) and log **structured identifiers only** (`checkout_request_id`, result code, event key) — never full bodies, tokens or secrets.
 
 A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. This example returns 200 for a token mismatch — a deliberate per-engine difference, not a weaker control. Malformed bodies are ACKed 200 rather than returning 5xx. Framework-level body limits (Flask MAX_CONTENT_LENGTH, express.raw() default) can still return 413 before the handler — configure them to match your policy.
 
-**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `StkCallbackResult.from_json` only parses and validates.
+**The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler rate-limits per-IP **before** the token gate (cheap rejection first, so token probing is throttled too), token-gates, reads at most 1 MiB, parses, persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `StkCallbackResult.from_json` only parses and validates. **Storage:** never persist outbound `Password`/`SecurityCredential` values, and minimise + encrypt-at-rest any persisted raw callback body (it carries MSISDNs and receipts) — see ADR-010, "Credential & callback storage".
 
 ```python
 import json
@@ -59,10 +59,10 @@ app.config["MAX_CONTENT_LENGTH"] = 1 << 20  # 1 MiB cap at the framework too
 
 @app.post("/mpesa/callback/<token>")
 def stk_callback(token: str):
-    if not callback_token_equal(token_on_file, token):        # token gate FIRST
-        return "", 200
-    if not limiter.allow(client_ip(request)):                 # 5th control: route rate limit
+    if not limiter.allow(client_ip(request)):                 # 5th control FIRST: per-IP rate limit
         return "", 429, {"Retry-After": "1"}                  # over budget: no ACK, retry later
+    if not callback_token_equal(token_on_file, token):        # token gate SECOND
+        return "", 200
     raw = request.get_data()                                  # already capped at 1 MiB
     try:
         result = StkCallbackResult.from_json(raw)

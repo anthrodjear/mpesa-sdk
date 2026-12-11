@@ -17,6 +17,7 @@ import {
   ResponseType,
   QRTrxCode,
 } from "../src/enums.js";
+import { isAccepted } from "../src/types.js";
 
 // ---------------------------------------------------------------------------
 // Test fixtures
@@ -3627,5 +3628,225 @@ describe("In-flight cancellation of a mutating POST (T-2)", () => {
     const used = (client as unknown as { _dailyUsed: Map<string, number> })
       ._dailyUsed.get("stk");
     expect(used).toBe(100);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// U-TS verified fixes — C3 ACK coercion, C6 validators, C7 trimmed remarks,
+// C8 billUpdate amount 0, and cheap untyped-JS field guards.
+// ---------------------------------------------------------------------------
+
+describe("U-TS verified fixes (C3/C6/C7/C8 + guards)", () => {
+  function captureTransport(ack: Record<string, unknown>) {
+    const seen: { path: string; body: Record<string, unknown> }[] = [];
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/oauth/v1/generate") return jsonResponse(VALID_TOKEN_RESPONSE);
+      const body = init?.body ? (JSON.parse(init.body as string) as Record<string, unknown>) : {};
+      seen.push({ path, body });
+      return jsonResponse(ack);
+    });
+    return seen;
+  }
+
+  const CONV_ACK = {
+    OriginatorConversationID: "o-1",
+    ConversationID: "AG_1",
+    ResponseCode: "0",
+    ResponseDescription: "ok",
+  };
+  const BILL_ACK = {
+    ResponseCode: "0",
+    ResponseDescription: "ok",
+    ConversationID: "AG_2",
+    OriginatorConversationID: "o-bill",
+  };
+
+  function b2cBase() {
+    return {
+      initiatorName: "testapi",
+      securityCredential: "cred",
+      commandID: CommandID.BusinessPayment,
+      amount: 100,
+      partyA: "600992",
+      partyB: "254705912645",
+      remarks: "refund order 42",
+      queueTimeOutURL: "https://mydomain.com/timeout",
+      resultURL: "https://mydomain.com/result",
+    };
+  }
+
+  it("C3: numeric ResponseCode on an ACK coerces to \"0\" and isAccepted is true", async () => {
+    captureTransport({ ...CONV_ACK, ResponseCode: 0 });
+    const ack = await makeClient("").b2cPayout(b2cBase());
+    expect(ack.ResponseCode).toBe("0");
+    expect(typeof ack.ResponseCode).toBe("string");
+    expect(isAccepted(ack)).toBe(true);
+  });
+
+  it("C3: numeric ResponseCode on an STK Push ACK coerces to \"0\"", async () => {
+    captureTransport({
+      MerchantRequestID: "mr-1",
+      CheckoutRequestID: "ws_CO_1",
+      ResponseCode: 0,
+      ResponseDescription: "ok",
+      CustomerMessage: "ok",
+    });
+    const ack = await makeClient("").stkPush(validSTKPushRequest());
+    expect(ack.ResponseCode).toBe("0");
+    expect(isAccepted(ack)).toBe(true);
+  });
+
+  it("C6: B2C PartyA goes through the shortcode gate (MSISDN-shaped PartyA rejected before fetch)", async () => {
+    captureTransport(CONV_ACK);
+    await expect(
+      makeClient("").b2cPayout({ ...b2cBase(), partyA: "254712345678" }),
+    ).rejects.toThrow(/PartyA must be 5-10 ASCII digits/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("C6: TransactionStatus and AccountBalance PartyA go through the shortcode gate", async () => {
+    captureTransport(CONV_ACK);
+    const client = makeClient("");
+    await expect(client.transactionStatus({
+      initiator: "testapi", securityCredential: "cred", transactionID: "NLJ7RT61SV",
+      partyA: "abc", remarks: "reconcile",
+      resultURL: "https://mydomain.com/result", queueTimeOutURL: "https://mydomain.com/timeout",
+    })).rejects.toThrow(/PartyA must be 5-10 ASCII digits/);
+    await expect(client.accountBalance({
+      initiator: "testapi", securityCredential: "cred", partyA: "254712345678",
+      remarks: "eod balance",
+      queueTimeOutURL: "https://mydomain.com/timeout", resultURL: "https://mydomain.com/result",
+    })).rejects.toThrow(/PartyA must be 5-10 ASCII digits/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("C6: a padded shortcode PartyA is trimmed onto the wire (B2C)", async () => {
+    const seen = captureTransport(CONV_ACK);
+    await makeClient("").b2cPayout({ ...b2cBase(), partyA: "  600992  " });
+    expect(seen[0]!.body["PartyA"]).toBe("600992");
+  });
+
+  it("C6: Remarks printable gate fires at B2C / TxStatus / Reversal / AccountBalance", async () => {
+    captureTransport(CONV_ACK);
+    const client = makeClient("");
+    const bad = "bad\nremarks";
+    await expect(client.b2cPayout({ ...b2cBase(), remarks: bad }))
+      .rejects.toThrow(/Remarks.*non-printable/);
+    await expect(client.transactionStatus({
+      initiator: "testapi", securityCredential: "cred", transactionID: "NLJ7RT61SV",
+      partyA: "600992", remarks: bad,
+      resultURL: "https://mydomain.com/result", queueTimeOutURL: "https://mydomain.com/timeout",
+    })).rejects.toThrow(/Remarks.*non-printable/);
+    await expect(client.reversal({
+      initiator: "testapi", securityCredential: "cred", transactionID: "NLJ7RT61SV",
+      amount: 100, receiverParty: "600992", remarks: bad,
+      resultURL: "https://mydomain.com/result", queueTimeOutURL: "https://mydomain.com/timeout",
+    })).rejects.toThrow(/Remarks.*non-printable/);
+    await expect(client.accountBalance({
+      initiator: "testapi", securityCredential: "cred", partyA: "600992", remarks: bad,
+      queueTimeOutURL: "https://mydomain.com/timeout", resultURL: "https://mydomain.com/result",
+    })).rejects.toThrow(/Remarks.*non-printable/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("C7: trimmed Remarks are what goes on the wire (B2C, Reversal, TxStatus, AccountBalance)", async () => {
+    const seen = captureTransport(CONV_ACK);
+    const client = makeClient("");
+    await client.b2cPayout({ ...b2cBase(), remarks: "  refund order 42  " });
+    expect(seen[0]!.body["Remarks"]).toBe("refund order 42");
+    await client.reversal({
+      initiator: "testapi", securityCredential: "cred", transactionID: "NLJ7RT61SV",
+      amount: 100, receiverParty: "600992", remarks: "  wrong deposit  ",
+      resultURL: "https://mydomain.com/result", queueTimeOutURL: "https://mydomain.com/timeout",
+    });
+    expect(seen[1]!.body["Remarks"]).toBe("wrong deposit");
+    await client.transactionStatus({
+      initiator: "testapi", securityCredential: "cred", transactionID: "NLJ7RT61SV",
+      partyA: "600992", remarks: "  reconcile this  ",
+      resultURL: "https://mydomain.com/result", queueTimeOutURL: "https://mydomain.com/timeout",
+    });
+    expect(seen[2]!.body["Remarks"]).toBe("reconcile this");
+    await client.accountBalance({
+      initiator: "testapi", securityCredential: "cred", partyA: "600992",
+      remarks: "  eod balance  ",
+      queueTimeOutURL: "https://mydomain.com/timeout", resultURL: "https://mydomain.com/result",
+    });
+    expect(seen[3]!.body["Remarks"]).toBe("eod balance");
+  });
+
+  it("C8: billUpdate amount 0 means unset — omitted from the wire, no validation error", async () => {
+    const seen = captureTransport(BILL_ACK);
+    const ack = await makeClient("").billUpdate({
+      shortCode: "600000", billRefNumber: "INV-001", amount: 0,
+    });
+    expect(ack.ResponseCode).toBe("0");
+    expect(seen).toHaveLength(1);
+    expect(Object.prototype.hasOwnProperty.call(seen[0]!.body, "Amount")).toBe(false);
+  });
+
+  it("C6: QR Size is capped at 12 digits (13 digits rejected before fetch, 12 accepted)", async () => {
+    captureTransport({ ResponseCode: "0", RequestID: "r-1", ResponseDescription: "ok", QRCode: "payload" });
+    const client = makeClient("");
+    await expect(client.generateQRCode({
+      merchantName: "m", refNo: "ref", amount: 1,
+      trxCode: QRTrxCode.BuyGoods, cpi: "174379", size: "1234567890123",
+    })).rejects.toThrow(/Size/);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(client.generateQRCode({
+      merchantName: "m", refNo: "ref", amount: 1,
+      trxCode: QRTrxCode.BuyGoods, cpi: "174379", size: "123456789012",
+    })).resolves.toBeDefined();
+  });
+
+  it("guards: stkPush missing phone fields raise field-named errors, not TypeError", async () => {
+    captureTransport(CONV_ACK);
+    const client = makeClient("");
+    const noPhone = validSTKPushRequest() as Record<string, unknown>;
+    delete noPhone["phoneNumber"];
+    let caught: unknown;
+    try { await client.stkPush(noPhone as never); } catch (err) { caught = err; }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).not.toBeInstanceOf(TypeError);
+    expect((caught as Error).message).toMatch(/PhoneNumber/);
+
+    const noParty = validSTKPushRequest() as Record<string, unknown>;
+    delete noParty["partyA"];
+    caught = undefined;
+    try { await client.stkPush(noParty as never); } catch (err) { caught = err; }
+    expect(caught).not.toBeInstanceOf(TypeError);
+    expect((caught as Error).message).toMatch(/PartyA/);
+  });
+
+  it("guards: missing enum fields raise field-named errors, not TypeError", async () => {
+    captureTransport(CONV_ACK);
+    const client = makeClient("");
+
+    const b2cNoCmd = b2cBase() as Record<string, unknown>;
+    delete b2cNoCmd["commandID"];
+    let caught: unknown;
+    try { await client.b2cPayout(b2cNoCmd as never); } catch (err) { caught = err; }
+    expect(caught).not.toBeInstanceOf(TypeError);
+    expect((caught as Error).message).toMatch(/CommandID/);
+
+    caught = undefined;
+    try {
+      await client.generateQRCode({
+        merchantName: "m", refNo: "ref", amount: 1,
+        cpi: "174379", size: "300",
+      } as never);
+    } catch (err) { caught = err; }
+    expect(caught).not.toBeInstanceOf(TypeError);
+    expect((caught as Error).message).toMatch(/TrxCode/);
+
+    caught = undefined;
+    try {
+      await client.c2bRegisterURL({
+        confirmationURL: "https://mydomain.com/confirm",
+        validationURL: "https://mydomain.com/validate",
+      } as never);
+    } catch (err) { caught = err; }
+    expect(caught).not.toBeInstanceOf(TypeError);
+    expect((caught as Error).message).toMatch(/ResponseType/);
   });
 });

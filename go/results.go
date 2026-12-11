@@ -102,10 +102,12 @@ func (r AsyncResultBody) LogSafe() map[string]any {
 // replaced by [REDACTED]. Use it for logs/errors; Parameters() stays raw for
 // authorised settlement code.
 func (r AsyncResultBody) SafeParameters() map[string]string {
-	out := r.Parameters()
-	for k, v := range out {
+	out := make(map[string]string)
+	for k, v := range r.Parameters() {
 		if s, ok := scrubPIIValue(v).(string); ok {
-			out[k] = s
+			// Keys scrubbed too: a parameter KEY is gateway text and
+			// can carry an MSISDN just like a value can.
+			out[scrubPII(k)] = s
 		}
 	}
 	return out
@@ -248,10 +250,49 @@ type ResultParameters struct {
 	ResultParameter []ResultParameter `json:"ResultParameter"`
 }
 
+func (p ResultParameters) redactedParameters() string {
+	parts := make([]string, 0, len(p.ResultParameter))
+	for _, item := range p.ResultParameter {
+		parts = append(parts, item.redactedParameter())
+	}
+	return fmt.Sprintf("ResultParameters{ResultParameter:[%s]}", strings.Join(parts, ", "))
+}
+
+func (p ResultParameters) String() string   { return p.redactedParameters() }
+func (p ResultParameters) GoString() string { return p.redactedParameters() }
+func (p ResultParameters) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, p.redactedParameters())
+}
+
+func (p ResultParameters) LogSafe() map[string]any {
+	items := make([]any, 0, len(p.ResultParameter))
+	for _, item := range p.ResultParameter {
+		items = append(items, item.LogSafe())
+	}
+	return map[string]any{"ResultParameter": items}
+}
+
 // ResultParameter is one async-result key/value pair with a raw value.
 type ResultParameter struct {
 	Key   string          `json:"Key"`
 	Value json.RawMessage `json:"Value,omitempty"`
+}
+
+// redactedParameter scrubs both halves: the raw Value is the fmt-path twin
+// of Parameters() values (MSISDN/receipt carriers), so it must never print
+// verbatim.
+func (p ResultParameter) redactedParameter() string {
+	return fmt.Sprintf("ResultParameter{Key:%q Value:%q}", scrubPII(p.Key), scrubPII(string(p.Value)))
+}
+
+func (p ResultParameter) String() string   { return p.redactedParameter() }
+func (p ResultParameter) GoString() string { return p.redactedParameter() }
+func (p ResultParameter) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, p.redactedParameter())
+}
+
+func (p ResultParameter) LogSafe() map[string]any {
+	return map[string]any{"Key": scrubPII(p.Key), "Value": scrubPII(string(p.Value))}
 }
 
 // ReferenceData wraps the optional ReferenceItem echo some async results
@@ -285,10 +326,46 @@ func (rd *ReferenceData) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+func (rd ReferenceData) redactedReferenceData() string {
+	parts := make([]string, 0, len(rd.ReferenceItem))
+	for _, item := range rd.ReferenceItem {
+		parts = append(parts, item.redactedReferenceItem())
+	}
+	return fmt.Sprintf("ReferenceData{ReferenceItem:[%s]}", strings.Join(parts, ", "))
+}
+
+func (rd ReferenceData) String() string   { return rd.redactedReferenceData() }
+func (rd ReferenceData) GoString() string { return rd.redactedReferenceData() }
+func (rd ReferenceData) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, rd.redactedReferenceData())
+}
+
+func (rd ReferenceData) LogSafe() map[string]any {
+	items := make([]any, 0, len(rd.ReferenceItem))
+	for _, item := range rd.ReferenceItem {
+		items = append(items, item.LogSafe())
+	}
+	return map[string]any{"ReferenceItem": items}
+}
+
 // ReferenceItem is one key/value echo entry of async-result ReferenceData.
 type ReferenceItem struct {
 	Key   string `json:"Key"`
 	Value string `json:"Value"`
+}
+
+func (ri ReferenceItem) redactedReferenceItem() string {
+	return fmt.Sprintf("ReferenceItem{Key:%q Value:%q}", scrubPII(ri.Key), scrubPII(ri.Value))
+}
+
+func (ri ReferenceItem) String() string   { return ri.redactedReferenceItem() }
+func (ri ReferenceItem) GoString() string { return ri.redactedReferenceItem() }
+func (ri ReferenceItem) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, ri.redactedReferenceItem())
+}
+
+func (ri ReferenceItem) LogSafe() map[string]any {
+	return map[string]any{"Key": scrubPII(ri.Key), "Value": scrubPII(ri.Value)}
 }
 
 // UnmarshalJSON coerces a numeric/boolean echoed Value to its wire text,
@@ -323,6 +400,10 @@ func (ri *ReferenceItem) UnmarshalJSON(b []byte) error {
 // 1 MiB async-result gates.
 const maxAsyncResultBodyBytes = 1 << 20
 
+// asyncScalarKeys are the six wire scalars every real async Result carries
+// (Python AsyncResult.from_json parity).
+var asyncScalarKeys = []string{"ResultType", "ResultCode", "ResultDesc", "OriginatorConversationID", "ConversationID", "TransactionID"}
+
 // ParseAsyncResultBody decodes a raw ResultURL POST body into the full async
 // Result envelope. It enforces the 1 MiB cap BEFORE json.Unmarshal (an
 // unbounded parse would materialise attacker-controlled memory first) and
@@ -348,8 +429,9 @@ const maxAsyncResultBodyBytes = 1 << 20
 // (parseAsyncResultBody, typescript/src/types.ts:1491, built on
 // `ParsedAsyncResult.parse`; simplified `parseAsyncResult`,
 // typescript/src/types.ts:1005) already enforce, making the
-// "required in all three engines" claim exact. A present-but-empty
-// `{"Result":{}}` object is still accepted: it IS the wrapper shape.
+// "required in all three engines" claim exact. The inner Result object must
+// also carry all six scalars (C2, Python parity), so a present-but-empty
+// `{"Result":{}}` rejects: the wrapper alone is not a result.
 func ParseAsyncResultBody(body []byte) (*AsyncResult, error) {
 	if len(body) > maxAsyncResultBodyBytes {
 		return nil, fmt.Errorf("mpesa: async result body too large (%d bytes, max %d)",
@@ -360,21 +442,37 @@ func ParseAsyncResultBody(body []byte) (*AsyncResult, error) {
 	// error, which is exactly what a forged flat body needs. Requiring the
 	// Result object first makes the boundary fail closed. The probe's decode
 	// error is the same wrapped error the typed decode would have produced.
-	var probe struct {
-		Result json.RawMessage `json:"Result"`
-	}
-	if err := json.Unmarshal(body, &probe); err != nil {
+	// Exact-case top-level probe: a struct decode would match "result"
+	// case-insensitively and let a variant wrapper (alone, or placed after
+	// the exact key) smuggle the outcome past this boundary.
+	var topObj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &topObj); err != nil {
 		return nil, fmt.Errorf("mpesa: parse async result body: %w", err)
+	}
+	if len(caseVariantScalars(topObj, []string{"Result"})) > 0 {
+		return nil, fmt.Errorf("mpesa: async result body: case-variant key for Result")
 	}
 	// An absent key and a literal null Result both mean "no Result object
 	// present"; null into a map field decodes without error, so it is named
 	// explicitly here.
-	if len(probe.Result) == 0 || string(probe.Result) == "null" {
+	rawResult, hasResult := topObj["Result"]
+	if !hasResult || string(rawResult) == "null" {
 		return nil, fmt.Errorf("mpesa: async result body missing Result wrapper")
 	}
 	var resultObj map[string]json.RawMessage
-	if err := json.Unmarshal(probe.Result, &resultObj); err != nil {
+	if err := json.Unmarshal(rawResult, &resultObj); err != nil {
 		return nil, fmt.Errorf("mpesa: async result body: Result must be an object")
+	}
+	if variants := caseVariantScalars(resultObj, asyncScalarKeys); len(variants) > 0 {
+		return nil, fmt.Errorf("mpesa: unexpected AsyncResult shape: "+
+			"case-variant key for %s", strings.Join(variants, ", "))
+	}
+	// C2: require all six scalars under exact-case keys (Python parity).
+	// Presence is key presence only — a null/empty value still counts, as
+	// in Python's `key not in inner` rule.
+	if missing := missingExactKeys(resultObj, asyncScalarKeys); len(missing) > 0 {
+		return nil, fmt.Errorf("mpesa: unexpected AsyncResult shape: "+
+			"missing %s", strings.Join(missing, ", "))
 	}
 	var res AsyncResult
 	if err := json.Unmarshal(body, &res); err != nil {
@@ -420,6 +518,33 @@ type BalanceSegment struct {
 	Reserved    float64
 	Min         float64
 	Raw         string
+}
+
+// redactedSegment renders the parsed fields scrubbed and Raw by LENGTH
+// only: Raw is the verbatim source segment, which re-embeds every field
+// (including free-text account names) in one string.
+func (s BalanceSegment) redactedSegment() string {
+	return fmt.Sprintf("BalanceSegment{AccountName:%q Currency:%q Available:%v Uncleared:%v Reserved:%v Min:%v RawLen:%d}",
+		scrubPII(s.AccountName), scrubPII(s.Currency),
+		s.Available, s.Uncleared, s.Reserved, s.Min, len(s.Raw))
+}
+
+func (s BalanceSegment) String() string   { return s.redactedSegment() }
+func (s BalanceSegment) GoString() string { return s.redactedSegment() }
+func (s BalanceSegment) Format(f fmt.State, verb rune) {
+	_, _ = fmt.Fprint(f, s.redactedSegment())
+}
+
+func (s BalanceSegment) LogSafe() map[string]any {
+	return map[string]any{
+		"AccountName": scrubPII(s.AccountName),
+		"Currency":    scrubPII(s.Currency),
+		"Available":   s.Available,
+		"Uncleared":   s.Uncleared,
+		"Reserved":    s.Reserved,
+		"Min":         s.Min,
+		"RawLen":      len(s.Raw),
+	}
 }
 
 // balanceNumRe is the ASCII gate for balance amounts (Python results.py
