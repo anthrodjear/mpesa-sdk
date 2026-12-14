@@ -457,7 +457,7 @@ jobs:
       - name: Build for CodeQL (Go module lives in go/)
         # An explicit autobuild is required for the compiled Go language;
         # Python and TypeScript use their extraction-only default mode.
-        uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           working-directory: go
 
