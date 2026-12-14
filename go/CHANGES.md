@@ -15,12 +15,11 @@ Companion docs in this module:
 - full package docs on
   [pkg.go.dev](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
-The current released version is the `Version` constant in `version.go`
+The current source version is the `Version` constant in `version.go`
 (`1.0.0`). This file adds no version literal of its own; the coordinated bump
-is enforced across the scoped list in `.bumpversion.toml` (currently twelve
+is enforced across the scoped list in `.bumpversion.toml` (currently eleven
 authoritative version literals plus the two mirrored changelog heading moves),
-with CI checking a five-literal-plus-lockfile core subset (see
-`.github/workflows/ci.yml`).
+with CI checking all eleven literals (see `.github/workflows/ci.yml`).
 
 # 1.0.0 (2026-12-14)
 

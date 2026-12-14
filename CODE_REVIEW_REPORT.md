@@ -3,7 +3,7 @@
 > **⚠️ HISTORICAL / SUPERSEDED — this report describes the 0.5.1 → 0.6.0
 > review, not the current release.** See `CHANGES.md` for the current version; `SECURITY.md` tracks the latest published release;
 > **B2B Express Checkout, Tax Remittance and Bill Manager shipped in 0.7.0**
-> (see `CHANGES.md:53-77`). Every verdict, scorecard and "remaining gap"
+> (see the 0.7.0 section of `CHANGES.md`). Every verdict, scorecard and "remaining gap"
 > below reflects the older 0.6.0 state and is preserved for the record only.
 > Where this report says those endpoint families were still planned or
 > absent, that was true **at the time of this review** and is no longer true
