@@ -107,7 +107,50 @@ network I/O:
   `sandbox` (default), `production` or `prod`. `NewClient(Config)` never reads
   the environment.
 
-## 3. Callback hierarchy
+## 3. Client lifecycle and configuration
+
+Construct one `*Client` per environment and share it (`NewClient(Config)` or
+`NewClientFromEnv()`); the token cache is guarded internally, so concurrent
+endpoints are safe. `Close()` zeros the cached bearer, clears its expiry and
+marks the client closed: every later operation returns `ErrClientClosed`, and
+a refresh that starts after `Close()` issues no OAuth request at all — the
+Basic-auth credential is never put on the wire again. A refresh already in
+flight when `Close()` runs cannot commit, so a closed client holds no bearer.
+A closed client must not be reused; call `Close()` once, typically via
+`defer client.Close()`.
+
+Three optional `Config` fields tune observability and the transport. Their
+zero values are the safe defaults, so an unconfigured client pays nothing for
+them:
+
+- **`Config.ErrorLogger`** — receives a bounded diagnostic (HTTP status,
+  content-type, a control-rune-stripped and PII-scrubbed body snippet capped at
+  200 bytes) for a non-2xx response whose body is **not** Daraja's
+  `{requestId, errorCode, errorMessage}` envelope. Nil — the default — discards
+  that detail; the caller still gets the generic `*MpesaError`. It is an
+  interface: implement `LogError(status int, contentType string, body []byte)`.
+  The SDK recovers its panics, so a broken logger cannot fail a request.
+- **`Config.SecurityEventSink`** — opt-in observer for non-secret security
+  events (refusals and recoveries). Nil — the default — builds no event and
+  starts no goroutine. A sink is `func(SecurityEvent)`; the `SecurityEvent`
+  field set is closed and carries no body, URL, token, key, MSISDN, receipt or
+  exact amount (amounts are a coarse power-of-ten bucket). The SDK invokes it
+  on a separate goroutine and recovers its panics, so a blocking or panicking
+  sink cannot delay or crash the request path; implementations must be safe for
+  concurrent use.
+- **`Config.AllowOpaqueHTTPTransport`** — default `false`. `NewClient` refuses
+  a custom `http.RoundTripper` whose TLS configuration it cannot inspect (for
+  example one hiding its inner transport behind a func/closure). Setting this
+  to `true` accepts such a transport, delegating TLS verification to the
+  caller. It relaxes only that inspection check: it does **not** permit
+  `InsecureSkipVerify` on an inspectable transport, nor relax the base-URL
+  allowlist, `TLSPinningEnabled`, or an insecure process-wide
+  `http.DefaultTransport` — each of those is still refused independently.
+
+See the "Observability" section of [../README.md](../README.md) for an
+`ErrorLogger` adapter example and the transport-inspection rules.
+
+## 4. Callback hierarchy
 
 Safaricom callbacks are **unsigned**: no HMAC, and a forged body parses
 perfectly. Delivery is at-least-once, so a duplicate POST must not
@@ -140,7 +183,7 @@ over 1 MiB (`{"Body":{"stkCallback":{…}}}` or a bare `stkCallback` object),
 and `ParseAsyncResultBody` refuses an async `{"Result":{…}}` body over 1 MiB
 before parsing it.
 
-## 4. Critical wire field casing
+## 5. Critical wire field casing
 
 Safaricom's gateway is case-sensitive and misspells several fields. The Go
 engine reproduces the wire spelling through JSON tags while exposing correctly
@@ -172,7 +215,7 @@ Three further parsing rules belong to this table:
 - `TransactionType` wire values are `CustomerPayBillOnline` /
   `CustomerBuyGoodsOnline`; the Go constants spell them that way.
 
-## 5. Result-code classification
+## 6. Result-code classification
 
 `ClassifyResultCode(code)` buckets a result code; `Classify()` is the method
 form on `STKCallbackResult`, `AsyncResultBody` and `STKQueryResponse`.
