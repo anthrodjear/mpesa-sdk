@@ -35,7 +35,7 @@ print(resp.response_code, resp.checkout_request_id)
 
 > **Money is whole KES.** Amounts are integers, never floats; inbound callback amounts are validated against a canonical grammar with no rounding or fractional KES. A callback amount is advisory until checked against your stored order.
 
-One hardened core is implemented in Go, Python and TypeScript against one executable wire contract; a shared fixture corpus pins identical wire behaviour across all three engines. Go and TypeScript have no runtime dependencies; Python uses `requests` and `cryptography`.
+One hardened core is implemented in Go, Python and TypeScript against one executable wire contract; a shared fixture corpus pins the wire values and shape covered across all three engines, and deliberate per-engine behaviours (validation strictness, timeout config, error carriers, token-cache scope) are documented in [contract/known-divergences.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/contract/known-divergences.md). Go and TypeScript have no runtime dependencies; Python uses `requests` and `cryptography`.
 
 ## Receiving callbacks
 

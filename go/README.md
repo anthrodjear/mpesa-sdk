@@ -1,7 +1,7 @@
 # mpesa — M-Pesa Daraja SDK (Go engine)
 
 [![Go](https://img.shields.io/badge/Go-1.26.12+-00ADD8?logo=go)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
-[![version](https://img.shields.io/badge/version-0.12.1-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
+[![version](https://img.shields.io/badge/version-1.0.0-blue)](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 A dependency-free Go client for the Safaricom **M-Pesa Daraja API** — standard
 library only, no third-party imports. Covers all twelve business endpoint
@@ -164,7 +164,7 @@ func settle(order Order, receipt string, amount int64) bool {
 }
 ```
 
-> **One hardened core, three languages.** Go, Python and TypeScript share one executable wire contract, pinned by a fixture corpus across all three engines. Go and TypeScript have no runtime dependencies.
+> **One hardened core, three languages.** Go, Python and TypeScript share one executable wire contract, with a fixture corpus across all three engines pinning the covered wire shapes; deliberate per-engine behaviours are documented in [contract/known-divergences.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/contract/known-divergences.md). Go and TypeScript have no runtime dependencies.
 
 > **Money is whole KES.** Amounts are integers, never floats; inbound callback amounts are validated against a canonical grammar with no rounding or fractional KES. A callback amount is advisory until checked against your stored order.
 
@@ -286,8 +286,13 @@ func main() {
 
 ## Error surface
 
-Every failure the client returns is one of the shapes below. Match with
-`errors.As` / `errors.Is` — never by string comparison on the message.
+The shapes below are the typed carriers. Transport failures wrap
+`ErrNotDispatched`; OAuth decode paths and business-leg encode/read/decode
+failures return a `fmt.Errorf` (with or without `%w`), as do
+configuration/validation failures not listed below; see
+[contract/known-divergences.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/contract/known-divergences.md)
+for the per-engine carrier differences. Match with `errors.As` / `errors.Is` —
+never by string comparison on the message.
 
 | Error | Returned when | Detect it with |
 |---|---|---|
@@ -348,7 +353,7 @@ Start with what ships inside the module:
   supported endpoints, the auth/clock model, the callback hierarchy and its
   five controls, the critical wire-field casing (including Safaricom's
   misspellings), and result-code classification.
-- [CHANGES.md](CHANGES.md) — the Go engine's release history through `0.12.1`,
+- [CHANGES.md](CHANGES.md) — the Go engine's release history through `1.0.0`,
   with cross-engine notes summarized rather than duplicated.
 
 The full per-endpoint wire contracts — field-by-field schemas and the complete

@@ -2,15 +2,15 @@
 
 ## Supported Versions
 
-The source tree tracks `0.12.1` in all three engines. The latest published registry release is `0.12.0` — npm `@mpesa-sdk/core`, PyPI's `mpesa-daraja-core` and the Go module all serve `0.12.0`, and no `0.12.1` release cut exists yet. Security fixes are applied to the **current source line (`0.12.1`) only** — older released lines do not receive backports.
+The source tree tracks `1.0.0` in all three engines. The latest published registry release is `0.12.1` — npm `@mpesa-sdk/core`, PyPI's `mpesa-daraja-core` and the Go module all serve `0.12.1`, and no `1.0.0` release cut exists yet. Security fixes are applied to the **current source line (`1.0.0`) only** — older released lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|
-| Go         | `go/`        | 0.12.1  | :white_check_mark: latest only     |
-| Python     | `python/`    | 0.12.1  | :white_check_mark: latest only     |
-| TypeScript | `typescript/`| 0.12.1  | :white_check_mark: latest only     |
+| Go         | `go/`        | 1.0.0   | :white_check_mark: latest only     |
+| Python     | `python/`    | 1.0.0   | :white_check_mark: latest only     |
+| TypeScript | `typescript/`| 1.0.0   | :white_check_mark: latest only     |
 
-The table lists the **supported source line** for all three engines: security fixes land on `0.12.1` only. npm, PyPI and the Go module all serve `0.12.0`, the latest published release; no `0.12.1` release cut exists yet. Report vulnerabilities against either the published version you run or the current source line.
+The table lists the **supported source line** for all three engines: security fixes land on `1.0.0` only. npm, PyPI and the Go module all serve `0.12.1`, the latest published release; no `1.0.0` release cut exists yet. Report vulnerabilities against either the published version you run or the current source line.
 
 ## Reporting a Vulnerability
 
@@ -303,7 +303,7 @@ Brief guidance when integrating this SDK:
 > statement about the current release's capability footprint, and no new
 > audit result is asserted here.
 
-The 0.8.0 capability run and CodeQL triage in [docs/security-audit-0.8.0.md](docs/security-audit-0.8.0.md) cover the fixes shipped in 0.9.0; [docs/security-audit.md](docs/security-audit.md) is the historical v0.5.1 measurement, preserved for the record. A fresh Capslock capability run for the `0.12.0` line — covering this release's new limit helper, separator-tolerant PII scrubber and bounded diagnostics sink, with no new capability class reachable in the library package — is recorded in [docs/security-audit-0.12.0.md](docs/security-audit-0.12.0.md). The independent review of the `0.11.0` line (12 parallel reviewers, two verification passes, plus re-reviews of every blocker) is recorded in [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md): all confirmed findings were fixed and re-verified, and no new Capslock capability run was performed for `0.11.0`.
+The 0.8.0 capability run and CodeQL triage in [docs/security-audit-0.8.0.md](docs/security-audit-0.8.0.md) cover the fixes shipped in 0.9.0; [docs/security-audit.md](docs/security-audit.md) is the historical v0.5.1 measurement, preserved for the record. A fresh Capslock capability run for the `0.12.0` line — covering that release's new limit helper, separator-tolerant PII scrubber and bounded diagnostics sink, with no new capability class reachable in the library package — is recorded in [docs/security-audit-0.12.0.md](docs/security-audit-0.12.0.md). The independent review of the `0.11.0` line (12 parallel reviewers, two verification passes, plus re-reviews of every blocker) is recorded in [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md) — now a historical ledger carrying a HISTORICAL banner — which records the findings confirmed at that time as fixed and re-verified for that release line, and no new Capslock capability run was performed for `0.11.0`.
 
 **Summary (v0.5.1 report):** All capabilities are expected and justified for a payment SDK. No capabilities indicate vulnerabilities or over-privilege.
 
