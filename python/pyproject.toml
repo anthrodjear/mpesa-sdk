@@ -20,7 +20,7 @@ name = "mpesa-daraja-core"
 # release ritual in CONTRIBUTING.md names it); tests/test_packaging.py fails
 # when this value and `mpesa.__version__` diverge.
 version = "1.0.0"
-description = "M-Pesa Daraja SDK for Python — one hardened core shared with Go and TypeScript under a single executable wire contract for the shapes covered by the shared fixture corpus; documented per-engine divergences in contract/known-divergences.md."
+description = "M-Pesa Daraja SDK for Python — one hardened core shared with Go and TypeScript under a single executable wire contract for the shapes covered by the shared fixture corpus; documented per-engine divergences: https://github.com/anthrodjear/mpesa-sdk/blob/main/contract/known-divergences.md."
 readme = "README.md"
 requires-python = ">=3.11"
 # PEP 639: an SPDX expression here becomes `License-Expression`, which is the

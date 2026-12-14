@@ -6,7 +6,7 @@
 [![npm](https://img.shields.io/npm/v/@mpesa-sdk/core?label=npm)](https://www.npmjs.com/package/@mpesa-sdk/core)
 [![CI](https://github.com/anthrodjear/mpesa-sdk/actions/workflows/ci.yml/badge.svg)](https://github.com/anthrodjear/mpesa-sdk/actions/workflows/ci.yml)
 
-A production-grade SDK for Safaricom's M-Pesa Daraja API in Go, Python and TypeScript. One wire contract, shared test vectors, and a documented per-engine security scope.
+A production-grade SDK for Safaricom's M-Pesa Daraja API in Go, Python and TypeScript. One wire contract for the shapes covered by the shared fixture corpus, shared test vectors, and a documented per-engine security scope.
 
 All twelve business endpoint families — fifteen calls — are covered (STK Push, STK Query, B2C payouts, C2B register/simulate, Transaction Status, Reversal, Account Balance, Dynamic QR, B2B Express Checkout, Tax Remittance and the four Bill Manager operations) plus OAuth token lifecycle management.
 
@@ -18,9 +18,9 @@ All twelve business endpoint families — fifteen calls — are covered (STK Pus
 |------------|----------|--------------------------------|-----------------------------------------|---------------------------------------|
 | Go         | 1.26.12+ | `go get github.com/anthrodjear/mpesa-sdk/go` | `import mpesa "github.com/anthrodjear/mpesa-sdk/go"` | none (stdlib only)                    |
 | Python     | 3.11+    | `pip install mpesa-daraja-core` | `import mpesa`                           | `requests`, `cryptography`            |
-| TypeScript | Node ≥20 | `npm install @mpesa-sdk/core`  | `import { ... } from "@mpesa-sdk/core"`  | none (native `fetch` + `node:crypto`) |
+| TypeScript | Node ≥20.19 | `npm install @mpesa-sdk/core`  | `import { ... } from "@mpesa-sdk/core"`  | none (native `fetch` + `node:crypto`) |
 
-**Version compatibility (1.x).** Breaking changes ship only in 2.0.0. Python: `mpesa-daraja-core>=1.0.0,<2`; TypeScript: `^1.0.0`; Go has no range syntax and resolves the newest v1 release.
+**Version compatibility (1.x).** Breaking changes to previously valid usage ship only in 2.0.0. Python: `mpesa-daraja-core>=1.0.0,<2`; TypeScript: `^1.0.0`; Go has no range syntax and resolves the newest v1 release.
 
 ## Getting credentials
 

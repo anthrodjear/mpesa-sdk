@@ -164,7 +164,7 @@ func settle(order Order, receipt string, amount int64) bool {
 }
 ```
 
-> **One hardened core, three languages.** Go, Python and TypeScript share one executable wire contract, pinned by a fixture corpus across all three engines. Go and TypeScript have no runtime dependencies.
+> **One hardened core, three languages.** Go, Python and TypeScript share one executable wire contract, with a fixture corpus across all three engines pinning the covered wire shapes; deliberate per-engine behaviours are documented in [contract/known-divergences.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/contract/known-divergences.md). Go and TypeScript have no runtime dependencies.
 
 > **Money is whole KES.** Amounts are integers, never floats; inbound callback amounts are validated against a canonical grammar with no rounding or fractional KES. A callback amount is advisory until checked against your stored order.
 
@@ -287,9 +287,11 @@ func main() {
 ## Error surface
 
 The shapes below are the typed carriers. Transport failures wrap
-`ErrNotDispatched`, and a small number of OAuth decode paths return a
-wrapped `fmt.Errorf`; see `contract/known-divergences.md` for the
-per-engine carrier differences. Match with `errors.As` / `errors.Is` —
+`ErrNotDispatched`; OAuth decode paths and business-leg encode/read/decode
+failures return a `fmt.Errorf` (with or without `%w`), as do
+configuration/validation failures not listed below; see
+[contract/known-divergences.md](https://github.com/anthrodjear/mpesa-sdk/blob/main/contract/known-divergences.md)
+for the per-engine carrier differences. Match with `errors.As` / `errors.Is` —
 never by string comparison on the message.
 
 | Error | Returned when | Detect it with |

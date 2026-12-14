@@ -101,6 +101,7 @@ Then, in this order:
    ```
 
 4. CI publishes PyPI and npm from `vX.Y.Z`, then the `go-tag` job in `publish-pypi.yml` creates `go/vX.Y.Z` from the **same commit**, idempotently, after verifying `go/version.go` declares that version. Go resolves `github.com/anthrodjear/mpesa-sdk/go` from that tag. Publishing is **tag-only — there is no `workflow_dispatch` trigger** (a manual dispatch would run in the default branch's write-capable cache scope while checking out a caller-selected ref, which CodeQL flags as a cache-poisoning path). The tag push is the explicit owner authorisation.
+5. Once PyPI, npm and the Go module all serve `vX.Y.Z` (spot-check each registry), land a docs commit flipping `SECURITY.md` §Supported Versions from 'published = previous release / no `X.Y.Z` cut yet' to 'latest published release is `X.Y.Z`' (and refresh the `REVIEW_FINDINGS.md` banner pointers in the same commit). Do not make that flip before publishing succeeds on all three registries.
 
 **Tag names are exact, not stylistic:**
 
