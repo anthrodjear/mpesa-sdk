@@ -448,7 +448,7 @@ jobs:
       # at the end of this job instead, keeping the token least-privilege.
       # -------------------------------------------------------------------
       - name: Initialize CodeQL (Go, Python, TypeScript)
-        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           # Comma-separated languages run sequentially in this single job:
           # adding a matrix would duplicate every other gate in `security`.
@@ -457,7 +457,7 @@ jobs:
       - name: Build for CodeQL (Go module lives in go/)
         # An explicit autobuild is required for the compiled Go language;
         # Python and TypeScript use their extraction-only default mode.
-        uses: github/codeql-action/autobuild@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        uses: github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           working-directory: go
 
