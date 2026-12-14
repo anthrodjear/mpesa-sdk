@@ -2,8 +2,7 @@
 
 > **⚠️ HISTORICAL — this ledger records the 2026-11-29 independent review
 > (versions initially reviewed 0.9.0, final release line 0.11.0), not the
-> current release.** The current source line is **0.12.1** (last published
-> release: 0.12.0). Findings, severities and "open" markers below describe
+> current release.** See `CHANGES.md` for the current version; `SECURITY.md` tracks the latest published release. Findings, severities and "open" markers below describe
 > that review at that time and are preserved for the record only; do not
 > use this document as a current status report.
 
