@@ -81,6 +81,12 @@ One command performs the whole bump; do not hand-edit version files:
 bump-my-version bump --verbose patch   # or: minor | major
 ```
 
+**Bump class:** patch = no observable behaviour change; minor within 1.x =
+additive surface or a disclosed tightening of previously-invalid shapes
+(with an Upgrade-caution note in the release entry); major = removal or an
+incompatible behaviour change, and breaking changes ship only as 2.0.0.
+The 0.x rule (breaking changes shipped as a minor) no longer applies at 1.x.
+
 Rehearse it first with `bump-my-version bump --dry-run --verbose patch`. Run it from the repository root on a clean tree. It rewrites every authoritative literal (`go/version.go`, `python/setup.py`, `python/pyproject.toml`, `python/mpesa/__init__.py`, `typescript/package.json`, both copies in `typescript/package-lock.json`, `typescript/src/index.ts`), advances the `# Unreleased` heading in `CHANGES.md` and its `python/CHANGES.md` mirror, and updates `current_version` in [`.bumpversion.toml`](.bumpversion.toml). It does **not** commit, tag, push or publish — that is intentional, and the config comments explain why. Historical changelog sections, docs version badges and dependency `0.10.x` floors are out of scope.
 
 Then, in this order:
@@ -95,6 +101,7 @@ Then, in this order:
    ```
 
 4. CI publishes PyPI and npm from `vX.Y.Z`, then the `go-tag` job in `publish-pypi.yml` creates `go/vX.Y.Z` from the **same commit**, idempotently, after verifying `go/version.go` declares that version. Go resolves `github.com/anthrodjear/mpesa-sdk/go` from that tag. Publishing is **tag-only — there is no `workflow_dispatch` trigger** (a manual dispatch would run in the default branch's write-capable cache scope while checking out a caller-selected ref, which CodeQL flags as a cache-poisoning path). The tag push is the explicit owner authorisation.
+5. Once PyPI, npm and the Go module all serve `vX.Y.Z` (spot-check each registry), land a docs commit flipping `SECURITY.md` §Supported Versions from 'published = previous release / no `X.Y.Z` cut yet' to 'latest published release is `X.Y.Z`' (and refresh the `REVIEW_FINDINGS.md` banner pointers in the same commit). Do not make that flip before publishing succeeds on all three registries.
 
 **Tag names are exact, not stylistic:**
 

@@ -15,12 +15,44 @@ Companion docs in this module:
 - full package docs on
   [pkg.go.dev](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
-The current released version is the `Version` constant in `version.go`
-(`0.12.1`). This file adds no version literal of its own; the coordinated bump
-is enforced across the scoped list in `.bumpversion.toml` (currently twelve
+The current source version is the `Version` constant in `version.go`
+(`1.0.0`). This file adds no version literal of its own; the coordinated bump
+is enforced across the scoped list in `.bumpversion.toml` (currently eleven
 authoritative version literals plus the two mirrored changelog heading moves),
-with CI checking a five-literal-plus-lockfile core subset (see
-`.github/workflows/ci.yml`).
+with CI checking all eleven literals (see `.github/workflows/ci.yml`).
+
+# 1.0.0 (2026-12-14)
+
+- **Callback and async parsing are fail-closed on the gateway's required
+  scalars.** STK callback parsing now requires all four wire scalars
+  (`ResultCode`, `ResultDesc`, `MerchantRequestID`, `CheckoutRequestID`),
+  rejects case-variant keys and empty envelopes, and async-result parsing
+  requires all six scalars — a present-but-empty `{"Result":{}}` no longer
+  parses into empty identifiers. No previously valid Daraja shape is
+  rejected: the gateway always sends these scalars.
+- **Outbound amounts gain the unconditional 10^12 magnitude guard, and
+  padded callback identities normalize to one dedup key.**
+  Whitespace-padded `MerchantRequestID`/`CheckoutRequestID`/`ResultCode`
+  values collapse to the trimmed identity in both decode paths, and the new
+  `STKCallbackResult.MpesaReceiptNumber()` returns the trimmed receipt for
+  dedup keys — the raw metadata map stays raw and a padded amount is still
+  refused.
+- **Errors no longer echo caller or gateway values.** `MpesaError.ErrorCode`
+  is PII-scrubbed at parse, validation errors report lengths/types instead
+  of echoing the offending value (identifier-type rejections are
+  length-only), and URL parse failures return the value-free
+  `mpesa: <field> is not a valid URL` instead of unwrapping `*url.Error`
+  with the full callback URL. The dispatched `stkPushPayload` render now
+  redacts `CallBackURL`/`PartyA`/`PhoneNumber` alongside `Password`.
+- **STK password derivation precedes the daily reservation, and
+  `expires_in` has one grammar.** The password is derived before quota
+  accrues, so a zero injected clock no longer burns a day's reservation.
+  OAuth `expires_in` accepts strict-int strings or bare numbers only;
+  anything else falls back to the 50-minute cadence instead of bricking
+  token refresh.
+- **`GeneratePassword` binds the trimmed passkey.** A whitespace-padded
+  passkey that passes the blank gate no longer embeds that padding in the
+  base64 credential plaintext; the trimmed key is bound identically.
 
 # Unreleased
 
