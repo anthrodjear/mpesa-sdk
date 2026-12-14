@@ -23,6 +23,14 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 10
+    # All codeql-action sub-actions (init/autobuild/analyze) must move in
+    # lockstep: the action refuses to run a workflow with mixed versions
+    # ("Loaded a configuration file for version X, but running version Y").
+    # Grouping them raises one PR that bumps every step together.
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
 
   - package-ecosystem: "gomod"
     directory: "/go"
