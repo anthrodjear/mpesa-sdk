@@ -1,7 +1,7 @@
 {
   "name": "@mpesa-sdk/core",
   "version": "1.0.0",
-  "description": "M-Pesa Daraja SDK in Go, Python and TypeScript under one executable wire contract. Zero runtime dependencies in Go and TypeScript.",
+  "description": "M-Pesa Daraja SDK in Go, Python and TypeScript under one executable wire contract, with a shared fixture corpus pinning the covered wire shapes and deliberate per-engine divergences documented in contract/known-divergences.md. Zero runtime dependencies in Go and TypeScript.",
   "keywords": [
     "mpesa",
     "daraja",

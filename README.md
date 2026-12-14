@@ -10,6 +10,8 @@ A production-grade SDK for Safaricom's M-Pesa Daraja API in Go, Python and TypeS
 
 All twelve business endpoint families — fifteen calls — are covered (STK Push, STK Query, B2C payouts, C2B register/simulate, Transaction Status, Reversal, Account Balance, Dynamic QR, B2B Express Checkout, Tax Remittance and the four Bill Manager operations) plus OAuth token lifecycle management.
 
+**Scope.** Safaricom Daraja API only — no multi-provider abstraction. **Not implemented:** Pull Transactions and Ratiba standing orders.
+
 ## Requirements & installation
 
 | Language   | Version  | Install                        | Import                                  | Runtime deps                          |
@@ -17,6 +19,8 @@ All twelve business endpoint families — fifteen calls — are covered (STK Pus
 | Go         | 1.26.12+ | `go get github.com/anthrodjear/mpesa-sdk/go` | `import mpesa "github.com/anthrodjear/mpesa-sdk/go"` | none (stdlib only)                    |
 | Python     | 3.11+    | `pip install mpesa-daraja-core` | `import mpesa`                           | `requests`, `cryptography`            |
 | TypeScript | Node ≥20 | `npm install @mpesa-sdk/core`  | `import { ... } from "@mpesa-sdk/core"`  | none (native `fetch` + `node:crypto`) |
+
+**Version compatibility (1.x).** Breaking changes ship only in 2.0.0. Python: `mpesa-daraja-core>=1.0.0,<2`; TypeScript: `^1.0.0`; Go has no range syntax and resolves the newest v1 release.
 
 ## Getting credentials
 
@@ -638,14 +642,14 @@ Listed so log inspection doesn't panic you; the SDKs emit/accept these verbatim:
 .
 ├── go/                     # Go engine (module github.com/anthrodjear/mpesa-sdk/go) — version.go, examples/stk_push/, testdata/
 ├── python/                 # PyPI mpesa-daraja-core — mpesa/ package, examples/, tests/
-├── typescript/             # npm @mpesa-sdk/core (source version 0.12.1; publishing is owner-gated) — src/, examples/, test/
+├── typescript/             # npm @mpesa-sdk/core (source version 1.0.0; publishing is owner-gated) — src/, examples/, test/
 ├── docs/apis/              # per-endpoint reference — source of truth for wire contracts
 ├── docs/security-audit-0.8.0.md # fresh 0.8.0 Capslock run (fixes shipped 0.9.0)
 ├── docs/security-audit-0.12.0.md # fresh 0.12.0 Capslock run (fixes shipped 0.12.0)
 ├── contract/               # shared cross-engine fixtures + known divergences — the executable form of the "one contract" claim
 ├── assets/certs/           # SandboxCertificate.cer · ProductionCertificate.cer
 ├── .github/                  # CI, promotion and dependency automation — see CONTRIBUTING.md
-├── CHANGES.md              # per-release changelog (0.12.1 is the current source version)
+├── CHANGES.md              # per-release changelog (1.0.0 is the current source version)
 ├── SECURITY.md             # vulnerability reporting · supported versions · release automation · hardening notes
 └── LICENSE
 ```

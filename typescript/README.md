@@ -123,7 +123,7 @@ function settle(order: Order, receipt: string | null, amount: number | null): bo
 }
 ```
 
-> **One hardened core, three languages.** Go, Python and TypeScript share one executable wire contract, pinned by a fixture corpus across all three engines. TypeScript has no runtime dependencies (native `fetch` + `node:crypto`).
+> **One hardened core, three languages.** Go, Python and TypeScript share one executable wire contract, with a fixture corpus across all three engines pinning the covered wire shapes; deliberate per-engine behaviours (validation strictness, timeout, error carriers, process-wide token cache) are documented in `contract/known-divergences.md`. TypeScript has no runtime dependencies (native `fetch` + `node:crypto`).
 
 > **Money is whole KES.** Amounts are integers, never floats; inbound callback amounts are validated against a canonical grammar with no rounding or fractional KES. A callback amount is advisory until checked against your stored order.
 

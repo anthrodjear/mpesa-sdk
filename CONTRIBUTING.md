@@ -81,6 +81,12 @@ One command performs the whole bump; do not hand-edit version files:
 bump-my-version bump --verbose patch   # or: minor | major
 ```
 
+**Bump class:** patch = no observable behaviour change; minor within 1.x =
+additive surface or a disclosed tightening of previously-invalid shapes
+(with an Upgrade-caution note in the release entry); major = removal or an
+incompatible behaviour change, and breaking changes ship only as 2.0.0.
+The 0.x rule (breaking changes shipped as a minor) no longer applies at 1.x.
+
 Rehearse it first with `bump-my-version bump --dry-run --verbose patch`. Run it from the repository root on a clean tree. It rewrites every authoritative literal (`go/version.go`, `python/setup.py`, `python/pyproject.toml`, `python/mpesa/__init__.py`, `typescript/package.json`, both copies in `typescript/package-lock.json`, `typescript/src/index.ts`), advances the `# Unreleased` heading in `CHANGES.md` and its `python/CHANGES.md` mirror, and updates `current_version` in [`.bumpversion.toml`](.bumpversion.toml). It does **not** commit, tag, push or publish — that is intentional, and the config comments explain why. Historical changelog sections, docs version badges and dependency `0.10.x` floors are out of scope.
 
 Then, in this order:
