@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-The source tree tracks `1.0.0` in all three engines. The latest published registry release is `0.12.1` — npm `@mpesa-sdk/core`, PyPI's `mpesa-daraja-core` and the Go module all serve `0.12.1`, and no `1.0.0` release cut exists yet. Security fixes are applied to the **current source line (`1.0.0`) only** — older released lines do not receive backports.
+The source tree tracks `1.0.0` in all three engines. The latest published registry release is `1.0.0` — npm `@mpesa-sdk/core`, PyPI's `mpesa-daraja-core` and the Go module all serve `1.0.0`. Security fixes are applied to the **current source line (`1.0.0`) only** — older released lines do not receive backports.
 
 | Engine     | Path         | Version | Supported                          |
 |------------|--------------|---------|------------------------------------|
@@ -10,7 +10,7 @@ The source tree tracks `1.0.0` in all three engines. The latest published regist
 | Python     | `python/`    | 1.0.0   | :white_check_mark: latest only     |
 | TypeScript | `typescript/`| 1.0.0   | :white_check_mark: latest only     |
 
-The table lists the **supported source line** for all three engines: security fixes land on `1.0.0` only. npm, PyPI and the Go module all serve `0.12.1`, the latest published release; no `1.0.0` release cut exists yet. Report vulnerabilities against either the published version you run or the current source line.
+The table lists the **supported source line** for all three engines: security fixes land on `1.0.0` only. npm, PyPI and the Go module all serve `1.0.0`, the latest published release. Report vulnerabilities against either the published version you run or the current source line.
 
 ## Reporting a Vulnerability
 
