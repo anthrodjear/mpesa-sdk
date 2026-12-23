@@ -860,7 +860,7 @@ func tunedTransport() (*http.Transport, error) {
 	// A process-wide default transport carrying a custom DialTLS performs its
 	// own handshake and bypasses TLSClientConfig verification — fail closed
 	// rather than silently inherit an uninspectable default.
-	if tr.DialTLS != nil || tr.DialTLSContext != nil {
+	if tr.DialTLS != nil || tr.DialTLSContext != nil { //nolint:staticcheck // intentional detection: a set DialTLS makes the transport opaque
 		return nil, fmt.Errorf("mpesa: refusing to clone http.DefaultTransport with a custom DialTLS/DialTLSContext (TLS verification cannot be inspected)")
 	}
 	return tr, nil
@@ -1023,7 +1023,7 @@ func NewClient(cfg Config) (*Client, error) {
 			// bypasses TLSClientConfig verification entirely — the inspection
 			// cannot see whether certificates are checked. Treat it as opaque:
 			// refuse by default, opt in with AllowOpaqueHTTPTransport.
-			if (tr.DialTLS != nil || tr.DialTLSContext != nil) && !cfg.AllowOpaqueHTTPTransport {
+			if (tr.DialTLS != nil || tr.DialTLSContext != nil) && !cfg.AllowOpaqueHTTPTransport { //nolint:staticcheck // intentional detection: a set DialTLS makes the transport opaque
 				return nil, fmt.Errorf("mpesa: refusing HTTPClient with a custom DialTLS/DialTLSContext whose TLS verification cannot be inspected (*http.Transport); set Config.AllowOpaqueHTTPTransport only if your DialTLS guarantees TLS verification itself (it does not permit disabling verification on an inspectable transport); with pinning enabled, install mpesa.SPKIVerifier(hostname, pins) on your own *http.Transport instead")
 			}
 			// The shallow http.Client copy would otherwise ALIAS the
@@ -1113,7 +1113,7 @@ func NewClient(cfg Config) (*Client, error) {
 			// callback installed on TLSClientConfig may never run — that
 			// would silently skip pinning, so refuse and point at the
 			// caller-mounted verifier.
-			if concrete.DialTLS != nil || concrete.DialTLSContext != nil {
+			if concrete.DialTLS != nil || concrete.DialTLSContext != nil { //nolint:staticcheck // intentional detection: a set DialTLS makes the transport opaque
 				c.events.emit("tls_pin_failed", "TLS", "custom_transport", 0, "", 0, 0)
 				return nil, fmt.Errorf("mpesa: TLSPinningEnabled cannot be enforced on an *http.Transport with a custom DialTLS/DialTLSContext (%T): install mpesa.SPKIVerifier(hostname, pins) in your own DialTLS instead of letting the SDK silently skip pinning", hc.Transport)
 			}

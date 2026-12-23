@@ -1067,15 +1067,16 @@ func (r *B2CPayoutRequest) ValidateWithLimits(limits TransactionLimits) error {
 // expectations — safe to call before hand-marshalling.
 //
 // Validate delegates to ValidateWithLimits with DefaultTransactionLimits;
-// TransactionStatus has no dedicated ceiling entry, so it is bounded by
-// TransactionLimits.Default.
+// TransactionStatus carries no Amount, so no ceiling gates it.
 func (r *TransactionStatusRequest) Validate() error {
 	return r.ValidateWithLimits(DefaultTransactionLimits())
 }
 
-// ValidateWithLimits is Validate with the Default ceiling applied to Amount.
-func (r *TransactionStatusRequest) ValidateWithLimits(limits TransactionLimits) error {
-	limits = resolveTransactionLimits(limits)
+// ValidateWithLimits is Validate. The limits argument is accepted for
+// symmetry with the amount-bearing requests but gates nothing here:
+// TransactionStatus carries no Amount, so there is no per-transaction
+// ceiling to apply.
+func (r *TransactionStatusRequest) ValidateWithLimits(_ TransactionLimits) error {
 	switch {
 	case r.TransactionID == "" && r.OriginalConversationID == "":
 		return fmt.Errorf("mpesa: exactly one of TransactionID or OriginalConversationID is required")

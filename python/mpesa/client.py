@@ -42,6 +42,7 @@ from typing import Any, TypeVar
 import requests
 from requests.adapters import DEFAULT_POOLSIZE, HTTPAdapter
 from requests.cookies import RequestsCookieJar
+from requests.structures import CaseInsensitiveDict
 from urllib3.util.retry import Retry
 
 # Back-compat re-export from mpesa._limits (the single source of truth),
@@ -402,12 +403,16 @@ class MpesaClient:
             # carry credentials for OTHER services; cloning them onto the
             # Daraja-bound session would leak them to Safaricom. Custom
             # non-sensitive headers (e.g. X-Caller) still snapshot-copy and
-            # stay isolated from later caller mutations.
-            self._session.headers = {
+            # stay isolated from later caller mutations. The snapshot is a
+            # CaseInsensitiveDict (Session.headers' declared type), not a
+            # plain dict: a dict assignment is rejected by strict stubs
+            # (pyright 1.1.414 in CI: dict[Any, Any] is not assignable to
+            # CaseInsensitiveDict[str]).
+            self._session.headers = CaseInsensitiveDict({
                 name: value
                 for name, value in dict(getattr(source, "headers", {}) or {}).items()
                 if not _is_sensitive_header(name)
-            }
+            })
             # ISOLATION: copy.copy(source) shared the caller's ``adapters``
             # mapping AND its adapter objects, so mounting on the clone
             # mutated the caller's session and close() tore down the

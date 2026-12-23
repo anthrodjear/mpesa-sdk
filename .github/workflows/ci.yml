@@ -146,8 +146,7 @@ jobs:
         # Pinned, not bare `pip install pyright`, mirroring the ruff step
         # above: a new pyright release must arrive through a commit here, not
         # float into the gate. The config lives in [tool.pyright] in
-        # python/pyproject.toml (basic mode, with two documented rule waivers
-        # for the SDK's deliberate dynamic typing); the dev extra's pyright
+        # python/pyproject.toml (basic mode, no rule waivers); the dev extra's pyright
         # range in the Install step is only a local convenience floor.
         run: |
           pip install pyright==1.1.414
