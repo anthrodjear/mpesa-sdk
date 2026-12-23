@@ -1802,6 +1802,14 @@ func isJSONObjectBody(body []byte) bool {
 // errorCode 401.003.01 (invalid/expired token) it force-refreshes the token
 // once under the generation guard and retries the business call exactly once
 // before surfacing errors — unless Config.DisableRetryOnUnauthorized is set.
+//
+// Refund classification: failures before the first business attempt (closed
+// client, initial token acquisition) and a transport failure of the FIRST
+// business attempt carry ErrNotDispatched, so endpoints refund the daily
+// reservation. Once the gateway has answered 401.003.01, failures on the retry
+// leg (forced-refresh failure or retry-attempt transport failure) are wrapped
+// in postDispatchError, which preserves the message and cause while hiding
+// ErrNotDispatched so the reservation sticks.
 func (c *Client) post(ctx context.Context, path string, payload any, out any) error {
 	tok, gen, err := c.tokenWithGen(ctx)
 	if err != nil {
@@ -1839,11 +1847,21 @@ func (c *Client) post(ctx context.Context, path string, payload any, out any) er
 					c.events.emit("unauthorized_retry", serviceForPath(path), "retry", status, errCodeInvalidToken, gen, 0)
 					freshTok, ferr := c.refreshAfterInvalidToken(ctx, gen)
 					if ferr != nil {
-						return ferr
+						// The first business attempt already reached the gateway
+						// and got 401.003.01, so this is POST-DISPATCH: mask
+						// ErrNotDispatched (forced-refresh transport failure or
+						// a cancelled refresh waiter) while preserving the
+						// message/cause, so the daily reservation is not
+						// refunded.
+						return postDispatch(ferr)
 					}
 					status, contentType, body, err = c.attempt(ctx, freshTok, path, payload)
 					if err != nil {
-						return err
+						// Same post-dispatch rule: a transport failure on the
+						// RETRY attempt comes back as notDispatched(path, err),
+						// but the first attempt already answered 401.003.01, so
+						// the daily reservation must be kept.
+						return postDispatch(err)
 					}
 				}
 			}

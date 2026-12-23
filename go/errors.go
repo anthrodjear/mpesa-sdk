@@ -58,6 +58,77 @@ func notDispatched(path string, err error) error {
 	return &notDispatchedError{msg: fmt.Sprintf("mpesa: POST %s: %v", path, err), err: err}
 }
 
+// postDispatchError wraps a failure on the 401.003.01 retry leg — a forced
+// OAuth refresh failure or a retry-attempt failure — AFTER the first business
+// request already reached the gateway and answered 401.003.01. Such failures
+// are NOT pre-dispatch even when their inner cause is a notDispatchedError (an
+// OAuth transport failure, a cancelled refresh waiter, or a retry-attempt
+// transport error): the gateway already answered the first attempt, so the
+// daily reservation must stick instead of being refunded.
+//
+// The wrapper preserves the caller-visible Error() message and every other
+// cause for errors.Is/errors.As (ErrClientClosed, ErrRefreshRateLimited,
+// *MpesaError, context.DeadlineExceeded, *OversizeError, *url.Error, ...)
+// while deliberately keeping ErrNotDispatched out of the Unwrap chain.
+type postDispatchError struct {
+	msg string
+	err error
+}
+
+func (e *postDispatchError) Error() string { return e.msg }
+
+// Unwrap exposes the wrapped error's non-sentinel causes so callers can still
+// classify them with errors.Is/errors.As while errors.Is(err, ErrNotDispatched)
+// stays false. Endpoints key their daily-ledger refund on ErrNotDispatched.
+func (e *postDispatchError) Unwrap() []error {
+	return causesWithoutNotDispatched(e.err, 0)
+}
+
+// maxPostDispatchUnwrapDepth bounds the chain walk; real error chains are
+// shallow, and the bound keeps a pathological self-referential error from
+// recursing forever.
+const maxPostDispatchUnwrapDepth = 32
+
+// causesWithoutNotDispatched flattens err's chain into the subset of causes
+// that do not match ErrNotDispatched. A *notDispatchedError carries the
+// sentinel plus the original cause; it is replaced by its cause so typed
+// errors (and context deadlines) survive. Any other wrapper that transitively
+// wraps ErrNotDispatched (fmt.Errorf("%w"), errors.Join, ...) is skipped and
+// its children are walked so the sentinel cannot leak through.
+func causesWithoutNotDispatched(err error, depth int) []error {
+	if err == nil || depth > maxPostDispatchUnwrapDepth {
+		return nil
+	}
+	if err == ErrNotDispatched {
+		return nil
+	}
+	if nd, ok := err.(*notDispatchedError); ok {
+		return causesWithoutNotDispatched(nd.err, depth+1)
+	}
+	if !errors.Is(err, ErrNotDispatched) {
+		return []error{err}
+	}
+	var out []error
+	switch w := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range w.Unwrap() {
+			out = append(out, causesWithoutNotDispatched(child, depth+1)...)
+		}
+	case interface{ Unwrap() error }:
+		out = append(out, causesWithoutNotDispatched(w.Unwrap(), depth+1)...)
+	}
+	return out
+}
+
+// postDispatch wraps a 401-retry-leg failure in postDispatchError. The
+// visible message is preserved byte-for-byte; nil stays nil.
+func postDispatch(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &postDispatchError{msg: err.Error(), err: err}
+}
+
 // MpesaError is the typed surface for non-2xx Daraja responses carrying the
 // standard {requestId, errorCode, errorMessage} envelope.
 type MpesaError struct {
