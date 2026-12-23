@@ -3,7 +3,6 @@
   "compilerOptions": {
     "noEmit": true,
     "rootDir": ".",
-    "baseUrl": ".",
     "types": ["node"],
     // Resolve the package specifier to source so examples/ and tests
     // type-check against src/ without a prior build.
