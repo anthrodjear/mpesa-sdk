@@ -173,7 +173,9 @@ def test_send_verify_error_is_marked_not_dispatched():
 
         client._session = _Stub()  # type: ignore[assignment]
         with pytest.raises(ValueError, match="verifying session") as excinfo:
-            client._send("tok", "POST", "/x", {}, None)
+            # pre_dispatch=True: a bare direct _send is a first attempt;
+            # the default (False) is the 401-retry spelling, unmarked.
+            client._send("tok", "POST", "/x", {}, None, pre_dispatch=True)
         assert _not_dispatched(excinfo.value) is True
     finally:
         client.close()

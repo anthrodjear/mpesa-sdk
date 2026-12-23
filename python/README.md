@@ -15,18 +15,19 @@ pip install mpesa-daraja-core
 ```python
 from mpesa import MpesaClient, STKPushRequest, TransactionType
 
-client = MpesaClient.from_env()  # reads MPESA_*; sandbox by default
-
-resp = client.stk_push(STKPushRequest(
-    transaction_type=TransactionType.CUSTOMER_PAY_BILL_ONLINE,
-    amount=100,
-    party_a="254712345678",
-    phone_number="254712345678",
-    call_back_url="https://example.com/stk/callback",
-    account_reference="Order42",
-    transaction_desc="test",
-))
-print(resp.response_code, resp.checkout_request_id)
+# reads MPESA_*; sandbox by default. The context manager closes the client
+# (and its HTTP session) on exit.
+with MpesaClient.from_env() as client:
+    resp = client.stk_push(STKPushRequest(
+        transaction_type=TransactionType.CUSTOMER_PAY_BILL_ONLINE,
+        amount=100,
+        party_a="254712345678",
+        phone_number="254712345678",
+        call_back_url="https://example.com/stk/callback",
+        account_reference="Order42",
+        transaction_desc="test",
+    ))
+    print(resp.response_code, resp.checkout_request_id)
 ```
 
 `from_env()` itself requires only `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET`; a missing or whitespace-only value raises `ValueError` naming the variable. The STK Push quick start above also needs `MPESA_SHORTCODE` and `MPESA_PASSKEY` — set all four before running it. `MPESA_SHORTCODE` and `MPESA_PASSKEY` are optional — values are trimmed, and a value that is empty after trimming leaves the field unset until the endpoints that need it raise a field-specific error (the passkey for STK Push/Query, the shortcode for `BusinessShortCode`/`ShortCode`/`PartyA`). `MPESA_ENVIRONMENT` accepts `sandbox` (default), `production` or `prod`; `MpesaClient.from_env("prod")` overrides the variable.

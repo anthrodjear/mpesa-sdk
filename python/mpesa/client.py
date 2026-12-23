@@ -41,6 +41,7 @@ from typing import Any, TypeVar
 
 import requests
 from requests.adapters import DEFAULT_POOLSIZE, HTTPAdapter
+from requests.cookies import RequestsCookieJar
 from urllib3.util.retry import Retry
 
 # Back-compat re-export from mpesa._limits (the single source of truth),
@@ -52,6 +53,7 @@ from ._limits import MAX_BODY_BYTES as _MAX_RESPONSE_BYTES  # noqa: F401
 from ._limits import read_capped
 from .auth import (
     TokenManager,
+    _as_dispatched_error,
     _mark_not_dispatched,
     _not_dispatched,
     _strip_request_response,
@@ -172,6 +174,24 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+_SENSITIVE_HEADER_NAMES = frozenset({
+    "authorization", "proxy-authorization", "cookie", "set-cookie",
+    "x-api-key", "api-key", "x-auth-token",
+})
+_SENSITIVE_HEADER_FRAGMENTS = ("token", "secret", "password", "api-key",
+                               "apikey")
+
+
+def _is_sensitive_header(name: object) -> bool:
+    """True for credential-bearing headers that must not ride to Daraja."""
+    if not isinstance(name, str):
+        return True
+    lower = name.strip().lower()
+    if lower in _SENSITIVE_HEADER_NAMES:
+        return True
+    return any(fragment in lower for fragment in _SENSITIVE_HEADER_FRAGMENTS)
+
+
 def _clone_adapter(adapter: Any) -> Any:
     """Pool-isolated twin of one mounted adapter (see :func:`_clone_adapters`).
 
@@ -268,10 +288,11 @@ class MpesaClient:
     """Daraja API engine bound to one :class:`~mpesa.config.Config`.
 
     TRUST BOUNDARY: an injected ``http_client`` is shallow-cloned and then
-    HARDENED -- headers are snapshot-copied, adapters remounted, cookies
-    deep-copied (``requests.Session.prepare_request`` merges live session
-    cookies into every request, so a shared jar would leak cross-request
-    state both ways), ``auth`` reset to ``None`` (no ambient credential
+    HARDENED -- headers are snapshot-copied (credential-bearing defaults
+    stripped), adapters remounted, cookies NOT forwarded (the clone starts
+    with a fresh empty jar: ``requests.Session.prepare_request`` merges
+    live session cookies into every request, so caller cookies would leak
+    to Daraja and Daraja cookies back), ``auth`` reset to ``None`` (no ambient credential
     pickup from the caller's session), ``proxies`` snapshotted into a new
     dict, response ``hooks`` and default ``params`` dropped (fresh empty
     containers -- no caller hook may observe SDK traffic or retry a
@@ -295,7 +316,7 @@ class MpesaClient:
     """
 
     @classmethod
-    def from_env(cls, env: object = None) -> "MpesaClient":
+    def from_env(cls, env: str | None = None) -> "MpesaClient":
         """Build a client from the environment.
 
         Only ``MPESA_CONSUMER_KEY`` and ``MPESA_CONSUMER_SECRET`` are hard
@@ -352,7 +373,10 @@ class MpesaClient:
         # Fail-fast credential validation (Go NewClient() cfg.Validate() parity):
         # reject empty consumer_key/consumer_secret at construction time so
         # misconfiguration surfaces immediately, not at first API call.
-        if not config.consumer_key or not config.consumer_secret:
+        # Whitespace-only values are blank credentials too (strip-check parity
+        # with from_env), not a valid Basic-auth pair.
+        if (not config.consumer_key.strip()
+                or not config.consumer_secret.strip()):
             raise ValueError(
                 "mpesa: Config.consumer_key and Config.consumer_secret "
                 "are required")
@@ -371,24 +395,40 @@ class MpesaClient:
         self._state_lock = threading.Lock()
         self._closed = False
         source = config.http_client
-        self._session = (copy.copy(source) if source is not None
-                         else requests.Session())
-        self._session.headers = dict(source.headers) if source is not None \
-            else {}
         if source is not None:
+            self._session = copy.copy(source)
+            # Snapshot headers, stripping credential-bearing defaults
+            # (Authorization/Cookie/API keys/tokens). A caller's session may
+            # carry credentials for OTHER services; cloning them onto the
+            # Daraja-bound session would leak them to Safaricom. Custom
+            # non-sensitive headers (e.g. X-Caller) still snapshot-copy and
+            # stay isolated from later caller mutations.
+            self._session.headers = {
+                name: value
+                for name, value in dict(getattr(source, "headers", {}) or {}).items()
+                if not _is_sensitive_header(name)
+            }
             # ISOLATION: copy.copy(source) shared the caller's ``adapters``
             # mapping AND its adapter objects, so mounting on the clone
             # mutated the caller's session and close() tore down the
             # caller's connection pools. The clone now owns a separate
-            # mapping of pool-isolated adapters (see _clone_adapters).
+            # mapping of pool-isolated adapters (see _clone_adapters); only
+            # the adapters we actually cloned are closed by close().
+            source_adapters = dict(getattr(source, "adapters", {}) or {})
             self._session.adapters = _clone_adapters(source)
-            # Deep-copy the cookie jar: copy.copy above shares it, and
-            # prepare_request would otherwise merge the caller's live
-            # cookies into our requests (and ours back on real Sessions
-            # via response cookie extraction).
-            cookies = getattr(source, "cookies", None)
-            if cookies is not None:
-                self._session.cookies = copy.deepcopy(cookies)
+            self._owned_adapters = [
+                adapter for prefix, adapter in self._session.adapters.items()
+                if adapter is not source_adapters.get(prefix)
+            ]
+            self._has_unowned_adapters = (
+                len(self._owned_adapters) < len(self._session.adapters)
+            )
+            # Do NOT forward the caller's cookie jar: prepare_request merges
+            # live session cookies into every request, so caller cookies
+            # (auth/session cookies for other hosts) would ride along to
+            # Daraja. Start with a fresh empty jar owned by this clone.
+            if hasattr(source, "cookies"):
+                self._session.cookies = RequestsCookieJar()
             # Drop ambient auth (Basic/Digest tuple or callable) so the
             # caller's credential is never sent to Daraja hosts; the SDK
             # injects its own per-request Authorization header instead.
@@ -410,29 +450,44 @@ class MpesaClient:
             # containers keep even the references isolated.
             self._session.hooks = {}
             self._session.params = {}
+        else:
+            # Default session: keep requests' own default headers
+            # (User-Agent, Accept-Encoding, Accept, Connection); replacing
+            # them with {} disabled gzip negotiation and standard headers.
+            self._session = requests.Session()
+            self._owned_adapters = list(
+                getattr(self._session, "adapters", {}).values())
+            self._has_unowned_adapters = False
         # Refuse netrc/env pickup on OUR clone only (caller object untouched
         # except where noted above); TLS stays forced on below.
         self._session.trust_env = False
         self._session.verify = True  # forced on OUR clone only
         # Timeout validation: non-numeric values (e.g. "fast") raise
-        # ValueError, not the bare TypeError that `> 0` would produce on a
-        # str/None; non-positive and non-finite values are rejected below.
+        # ValueError naming the field and the TYPE only (never a repr: a
+        # huge int such as 10**400 or a hostile __repr__ must not flood or
+        # raise inside this message), not the bare TypeError that `> 0`
+        # would produce on a str/None. OverflowError from float(10**400)
+        # is caught here too, so no raw OverflowError escapes construction.
+        # Non-positive and non-finite values are rejected below.
         try:
             timeout = float(config.timeout_seconds)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(
-                "mpesa: Config.timeout_seconds must be a number of seconds, "
-                f"got {config.timeout_seconds!r}") from exc
+                "mpesa: Config.timeout_seconds must be a finite positive "
+                "number of seconds, got "
+                f"{type(config.timeout_seconds).__name__}") from exc
         # A non-finite timeout (inf, 1e309) would be handed to urllib3 and
         # fail deep inside socket.settimeout; NaN would be silently masked
-        # as the default. Fail fast at configuration time instead.
+        # as the default. Fail fast at configuration time instead. The
+        # converted float's repr is short and safe to include.
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError(
                 "mpesa: Config.timeout_seconds must be a finite positive "
-                f"number of seconds, got {config.timeout_seconds!r}")
+                f"number of seconds, got {timeout!r}")
         self._timeout = timeout
         self._tokens = TokenManager(
-            _OAuthOnlySession(self._session), base_url=self._base_url,
+            _OAuthOnlySession(self._session),  # type: ignore[arg-type]
+            base_url=self._base_url,
             consumer_key=config.consumer_key,
             consumer_secret=config.consumer_secret,
             now=config.now, timeout=self._timeout)
@@ -462,6 +517,14 @@ class MpesaClient:
         already in flight cannot be recalled, but the cache is emptied here
         and every endpoint re-checks the flag before dispatch. Idempotent.
 
+        ADAPTER OWNERSHIP: when an injected session carried a pass-through
+        adapter (a subclass or exotic adapter we did NOT clone -- see
+        ``_clone_adapter``), that adapter is shared with the caller and
+        must survive our close. In that case only the adapters WE cloned
+        are closed and ``session.close()`` is NOT called (which would tear
+        down the caller's shared adapter). Otherwise the whole session is
+        closed as before.
+
         ORDERING GUARANTEE (flag -> ``tokens.mark_closed()`` -> ``clear()`` ->
         session close): once this method returns the client is closed AND its
         ``TokenManager`` is flagged closed, so no NEW mint can start and an
@@ -485,9 +548,21 @@ class MpesaClient:
             self._closed = True
         self._tokens.mark_closed()
         self._tokens.clear()
-        closer = getattr(self._session, "close", None)
-        if callable(closer):
-            closer()
+        if self._has_unowned_adapters:
+            # Some mounted adapters are shared with the caller (pass-through
+            # clone). Close ONLY the adapters we cloned so the caller's
+            # shared adapter and its connection pools stay usable.
+            for adapter in self._owned_adapters:
+                adapter_close = getattr(adapter, "close", None)
+                if callable(adapter_close):
+                    try:
+                        adapter_close()
+                    except Exception:
+                        pass
+        else:
+            closer = getattr(self._session, "close", None)
+            if callable(closer):
+                closer()
 
     def _check_open(self) -> None:
         """Fail fast at endpoint entry if :meth:`close` already ran."""
@@ -555,17 +630,22 @@ class MpesaClient:
         :meth:`_post_model`). A failed send AFTER accrue does NOT roll
         back -- gateway rejections, 401-retry failures and body-read errors
         after a response arrived all keep their reservation: the gateway
-        answered, so only a failure BEFORE any answer -- a transport
-        failure on the initial OAuth GET or the business POST, or a
-        marked ``verify`` assertion on either leg, all tagged by
-        :func:`mpesa.auth._mark_not_dispatched` -- rolls back via
-        :meth:`_rollback_daily` (the endpoint branches catch
-        ``(RequestException, ValueError)`` and refund only when the
-        marker is present; an unmarked ``ValueError`` propagates with
-        its reservation kept). A truncated 2xx stream is therefore NOT a
-        refund -- "sent" is proved by the response object, not by a clean
-        body. Only a pre-dispatch rejection (validation or daily-ceiling
-        ``ValueError``) costs nothing, because it never accrues.
+        answered, so only a FIRST-attempt failure before any answer -- a
+        transport failure on the initial OAuth GET or the first business
+        POST, or a marked ``verify`` assertion on that first attempt, all
+        tagged by :func:`mpesa.auth._mark_not_dispatched` -- rolls back via
+        :meth:`_rollback_daily` (the endpoint branches catch ANY
+        ``Exception`` and refund only when the marker is present; an
+        unmarked exception propagates unchanged with its reservation kept).
+        A truncated 2xx stream (body-read transport failure or timeout) is
+        therefore NOT a refund -- "sent" is proved by the response object,
+        not by a clean body. Pre-business-dispatch token-leg failures
+        (closed client, rate-limited refresh, OAuth non-2xx/decode errors)
+        ARE tagged inside :meth:`_post_model` so they refund; once the
+        first POST has answered 401, forced-refresh and retry-leg failures
+        are deliberately unmarked and keep the reservation. Only a
+        pre-dispatch rejection (validation or daily-ceiling ``ValueError``)
+        costs nothing, because it never accrues.
 
         BUCKETS: ``reversal``, ``generate_qr_code``, ``b2b_payment``,
         ``tax_remittance`` and ``bill_register``/``bill_update`` each get
@@ -630,13 +710,14 @@ class MpesaClient:
                         accrual_day: "str | None") -> None:
         """Return *amount* to *service*'s daily quota after a transport error.
 
-        Called by the endpoint methods only for a ``RequestException`` that
+        Called by the endpoint methods only for an exception that
         :func:`mpesa.auth._not_dispatched` marks as a pre-response failure
         (Go ``ErrNotDispatched`` parity): the payment never reached a
         gateway answer, so the reservation must not persist. Gateway
-        rejections, validation errors and body-read errors AFTER a response
-        arrived keep their reservation -- the request WAS answered and the
-        gateway's verdict (or the partial body) is authoritative.
+        rejections, validation errors, token-leg errors of a 401 retry
+        (first attempt already answered) and body-read errors AFTER a
+        response arrived keep their reservation -- the request WAS answered
+        and the gateway's verdict (or the partial body) is authoritative.
         Clamped at zero: concurrent accruals and clock skew can make the
         running total smaller than *amount*; we never drive it negative.
 
@@ -709,7 +790,8 @@ class MpesaClient:
         return self._clock()
 
     def _send(self, token: str, method: str, path: str,
-              json_body: Any, params: Any) -> tuple[int, str, bytes]:
+              json_body: Any, params: Any, *,
+              pre_dispatch: bool = False) -> tuple[int, str, bytes]:
         """Authenticated round-trip returning ``(status_code,
         content_type, body)``.
 
@@ -726,7 +808,26 @@ class MpesaClient:
         byte cap but trickles past the budget raises ``TimeoutError``
         rather than hanging; that typed error is deliberately NOT wrapped
         into the 413 oversize ``MpesaError`` below.
+
+        CLOSE RACE: after token acquisition and immediately before the
+        verify check / ``session.request`` the closed flag is re-checked
+        under ``_state_lock``. A concurrent ``close()`` wins: no business
+        POST is dispatched. *pre_dispatch* is True only for the FIRST
+        attempt of an endpoint call (nothing has reached the gateway yet,
+        so pre-dispatch failures -- closed re-check, verify assertion,
+        transport failure before any response -- are tagged
+        not-dispatched and their daily reservation refunds). On the 401
+        retry leg it is False (the first POST already answered, so NOTHING
+        is tagged and the reservation stays, Go/TS parity). Body-read
+        failures are never tagged on either leg: a response arrived.
         """
+        with self._state_lock:
+            closed = self._closed
+        if closed:
+            closed_error = ClientClosedError("mpesa: client is closed")
+            if pre_dispatch:
+                _mark_not_dispatched(closed_error)
+            raise closed_error
         # C10: assert the LIVE verify state immediately before dispatch,
         # mirroring the OAuth leg's fail-closed re-check in
         # TokenManager._refresh. Construction forces verify=True on the
@@ -734,15 +835,17 @@ class MpesaClient:
         # ABSENT verify fails closed here too, so no bearer rides an
         # unverified business leg.
         if not getattr(self._session, "verify", False):
-            # Marked not-dispatched (fix round R1 F3): nothing was sent,
-            # so the endpoint refund branch must give the reservation
-            # back -- an unmarked ValueError would strand it, since the
-            # branches refund only marked pre-response failures.
+            # First attempt only (fix round R1 F3): nothing was sent, so
+            # tag it not-dispatched and the endpoint refund branch gives
+            # the reservation back. On the 401 retry leg the first POST
+            # already answered, so the same failure stays UNMARKED and
+            # the reservation is kept.
             verify_error = ValueError(
                 "mpesa: MpesaClient requires a verifying session for "
                 "business traffic (session.verify is falsy or absent at "
                 "request time)")
-            _mark_not_dispatched(verify_error)
+            if pre_dispatch:
+                _mark_not_dispatched(verify_error)
             raise verify_error
         # Total read budget, captured BEFORE the request so time spent in
         # connect/headers counts against it too (slowloris defence). The
@@ -755,16 +858,27 @@ class MpesaClient:
                 headers={"Authorization": f"Bearer {token}",
                          "Content-Type": "application/json"})
         except requests.exceptions.RequestException as exc:
-            # No response: the request provably never reached a gateway
-            # answer. Tag it so the endpoint's daily refund can tell this
-            # apart from a body-read failure (Go ErrNotDispatched parity).
-            # Strip the Bearer-bearing request/response before re-raise.
-            _mark_not_dispatched(exc)
+            # No response obtained. On the FIRST attempt that proves the
+            # request never reached a gateway answer, so tag it for the
+            # daily refund (Go ErrNotDispatched parity). On the 401 retry
+            # leg the first POST already answered: do NOT tag, the
+            # reservation stays. Strip the Bearer-bearing
+            # request/response before re-raise on either leg.
+            if pre_dispatch:
+                _mark_not_dispatched(exc)
             _strip_request_response(exc)
             raise
         try:
             body = read_capped(response, f"{path} response",
                                deadline=deadline)
+        except requests.exceptions.RequestException as exc:
+            # A streaming body-read transport failure (ChunkedEncodingError
+            # etc.) carries the PreparedRequest with the Bearer credential
+            # and the Response. Strip both before re-raise. Deliberately
+            # NOT marked not-dispatched: the gateway answered (a response
+            # object exists), so the consumed-on-attempt reservation stays.
+            _strip_request_response(exc)
+            raise
         except ValueError as exc:
             # Oversize body: the response arrived but exceeds the
             # accumulation bound. Typed MpesaError(413) matches Go/TS
@@ -801,20 +915,38 @@ class MpesaClient:
         ACCOUNTING: callers accrue the daily quota BEFORE this dispatch
         (see :meth:`_accrue_daily`); failures raised here -- gateway
         non-2xx, body-read errors -- do NOT roll the reservation back
-        (consumed-on-attempt). Only the pre-response failures tagged by
-        :func:`mpesa.auth._mark_not_dispatched` (transport failures and
-        the marked ``verify`` assertions on either leg) are refunded, by
-        the endpoint-level ``except`` branch calling
-        :meth:`_rollback_daily`.
+        (consumed-on-attempt). Only FIRST-attempt pre-response failures
+        tagged by :func:`mpesa.auth._mark_not_dispatched` (initial
+        token-leg failures, and first-attempt transport/verify failures
+        via ``_send(pre_dispatch=True)``) are refunded, by the
+        endpoint-level ``except`` branch calling :meth:`_rollback_daily`.
+        Once the first POST has answered 401.003.01, the forced-refresh
+        and retry legs are post-answer: failures there are re-raised
+        through :func:`mpesa.auth._as_dispatched_error` (forced refresh)
+        or left unmarked (``_send(pre_dispatch=False)``), so the
+        reservation is kept on every retry-side failure.
 
         ``originator`` is the effective async idempotency key actually sent
         on the request. Pass it only for endpoints whose ACK model has that
         field so an omitted gateway echo still comes back to the caller.
         """
-        self._check_open()
-        token, gen = self._tokens.get_token_with_gen()
+        # Every token-leg failure happens BEFORE the business POST: a close
+        # race on the entry re-check (ClientClosedError), a token manager
+        # closed race (TokenManagerClosedError), a refresh rate-limit
+        # refusal, a non-2xx OAuth response (MpesaError), an OAuth 200
+        # decode failure (ValueError/InvalidTokenError). Tag them all
+        # not-dispatched so the endpoint refund branch returns the daily
+        # reservation instead of stranding it. (Post-dispatch business
+        # failures raised below are never tagged, so their reservations
+        # stay consumed.)
+        try:
+            self._check_open()
+            token, gen = self._tokens.get_token_with_gen()
+        except Exception as exc:
+            _mark_not_dispatched(exc)
+            raise
         status_code, content_type, body = self._send(
-            token, "POST", path, payload, None)
+            token, "POST", path, payload, None, pre_dispatch=True)
         if status_code == 401 and self._cfg.retry_on_unauthorized:
             probe = MpesaError.from_response(401, body, content_type)
             if probe.error_code == _ERR_INVALID_TOKEN:
@@ -822,12 +954,21 @@ class MpesaClient:
                     "unauthorized_retry", service="transport",
                     outcome="retry", status_code=401,
                     gateway_error_code=_ERR_INVALID_TOKEN, generation=gen)
-                fresh = self._tokens.refresh_after_invalid_token(gen)
+                try:
+                    fresh = self._tokens.refresh_after_invalid_token(gen)
+                except Exception as exc:
+                    # Retry boundary: the first POST already answered, so
+                    # a forced-refresh failure (which TokenManager tagged
+                    # not-dispatched for the initial leg) must KEEP the
+                    # reservation. Re-raise a fresh copy with the marker
+                    # cleared -- never mutate the shared round error.
+                    raise _as_dispatched_error(exc) from exc
                 status_code, content_type, body = self._send(
-                    fresh, "POST", path, payload, None)
+                    fresh, "POST", path, payload, None, pre_dispatch=False)
         if not 200 <= status_code <= 299:
             raise MpesaError.from_response(status_code, body, content_type)
-        return model.from_json(_ack_body_with_originator(body, originator))
+        decoder: Any = model
+        return decoder.from_json(_ack_body_with_originator(body, originator))
 
     # ---- endpoints --------------------------------------------------------
 
@@ -857,7 +998,7 @@ class MpesaClient:
                    "Timestamp": timestamp}
         try:
             return self._post_model(STK_PUSH_PATH, payload, STKPushResponse)
-        except (requests.exceptions.RequestException, ValueError) as exc:
+        except Exception as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("stk", req.amount, accrual_day)
             raise
@@ -913,7 +1054,7 @@ class MpesaClient:
         try:
             return self._post_model(B2C_PATH, req.to_payload(), B2CResponse,
                                     originator=req.originator_conversation_id)
-        except (requests.exceptions.RequestException, ValueError) as exc:
+        except Exception as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("b2c", req.amount, accrual_day)
             raise
@@ -959,7 +1100,7 @@ class MpesaClient:
         try:
             return self._post_model(REVERSAL_PATH, req.to_payload(),
                                     ConversationResponse)
-        except (requests.exceptions.RequestException, ValueError) as exc:
+        except Exception as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("reversal", req.amount, accrual_day)
             raise
@@ -1016,7 +1157,7 @@ class MpesaClient:
         try:
             return self._post_model(C2B_SIMULATE_PATH, req.to_payload(),
                                     C2BAckResponse)
-        except (requests.exceptions.RequestException, ValueError) as exc:
+        except Exception as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("c2b", req.amount, accrual_day)
             raise
@@ -1045,7 +1186,7 @@ class MpesaClient:
         try:
             return self._post_model(QR_CODE_PATH, req.to_payload(),
                                     QRCodeResponse)
-        except (requests.exceptions.RequestException, ValueError) as exc:
+        except Exception as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("qr", req.amount, accrual_day)
             raise
@@ -1078,7 +1219,7 @@ class MpesaClient:
             return self._post_model(B2B_PAYMENT_PATH, req.to_payload(),
                                     ConversationResponse,
                                     originator=req.originator_conversation_id)
-        except (requests.exceptions.RequestException, ValueError) as exc:
+        except Exception as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("b2b", req.amount, accrual_day)
             raise
@@ -1117,7 +1258,7 @@ class MpesaClient:
             return self._post_model(TAX_REMITTANCE_PATH, req.to_payload(),
                                     ConversationResponse,
                                     originator=req.originator_conversation_id)
-        except (requests.exceptions.RequestException, ValueError) as exc:
+        except Exception as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("tax", req.amount, accrual_day)
             raise
@@ -1143,7 +1284,7 @@ class MpesaClient:
         try:
             return self._post_model(BILL_REGISTER_PATH, req.to_payload(),
                                     BillAckResponse)
-        except (requests.exceptions.RequestException, ValueError) as exc:
+        except Exception as exc:
             if _not_dispatched(exc):
                 self._rollback_daily("bill", req.amount, accrual_day)
             raise
@@ -1184,7 +1325,7 @@ class MpesaClient:
         try:
             return self._post_model(BILL_UPDATE_PATH, req.to_payload(),
                                     BillAckResponse)
-        except (requests.exceptions.RequestException, ValueError) as exc:
+        except Exception as exc:
             if amount and _not_dispatched(exc):
                 self._rollback_daily("bill", amount, accrual_day)
             raise

@@ -21,7 +21,9 @@ Example::
 from __future__ import annotations
 
 import base64
+import copy
 import json
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -132,6 +134,35 @@ def _fresh_error(exc: BaseException) -> BaseException:
     return fresh
 
 
+def _as_dispatched_error(exc: BaseException) -> BaseException:
+    """A copy of *exc* with the not-dispatched marker CLEARED.
+
+    The 401.003.01 retry boundary: TokenManager tags OAuth-leg failures
+    "not dispatched" because no BUSINESS request had been sent yet. Once
+    the first business POST has answered 401, a forced-refresh failure is
+    a post-answer failure and must keep the daily reservation (Go/TS
+    parity), so the client re-raises through this helper. The copy is
+    essential: the leader's exception instance is shared as the round
+    error for every waiter, so clearing the marker on the original would
+    rewrite other callers' errors. Type, args and attributes carry over
+    via :func:`_fresh_error`; only the marker flips to False.
+    """
+    fresh = _fresh_error(exc)
+    if fresh is exc:
+        # Exotic exception type that could not be reconstructed: shallow
+        # copy so the shared round error itself is never mutated.
+        try:
+            fresh = copy.copy(exc)
+        except Exception:
+            return exc
+    try:
+        setattr(fresh, _NOT_DISPATCHED_ATTR, False)
+    except Exception:  # exotic exception type: best-effort only
+        pass
+    _strip_request_response(fresh)
+    return fresh
+
+
 class _RefreshRound:
     """The outcome of ONE refresh attempt, shared with its waiters.
 
@@ -152,11 +183,16 @@ class _RefreshRound:
     waiters (the anti-stampede property).
     """
 
-    __slots__ = ("error", "forced")
+    __slots__ = ("clear_epoch", "error", "forced")
 
-    def __init__(self, forced: bool = False) -> None:
+    def __init__(self, forced: bool = False, clear_epoch: int = 0) -> None:
         self.error: BaseException | None = None
         self.forced = forced
+        # ``clear()`` epoch captured UNDER THE CLAIM LOCK in
+        # ``_single_flight``, before the round is published. Capturing it
+        # later (inside ``_refresh``) would miss a ``clear()`` that lands
+        # between claim and refresh start and wrongly publish its token.
+        self.clear_epoch = clear_epoch
 
 
 class TokenManagerClosedError(RuntimeError):
@@ -246,7 +282,31 @@ class TokenManager:
         self._base_url = normalized
         self._consumer_key = consumer_key
         self._consumer_secret = consumer_secret
-        self._timeout = float(timeout)
+        # Validate the OAuth timeout up front: NaN/inf/<=0 would otherwise
+        # reach urllib3's socket timeout (or be silently masked), turning a
+        # misconfiguration into a hang or an immediate failure deep inside
+        # requests instead of a clear construction error. Only int/float
+        # (never bool, which float() would silently read as 1.0/0.0, and
+        # never str, which float() would silently parse) are accepted;
+        # a huge int such as 10**400 overflows float() and must surface
+        # as this ValueError, never a raw OverflowError. The offending
+        # type is named, never its repr (a huge int repr is a log flood).
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+            raise ValueError(
+                "mpesa: TokenManager timeout must be a finite positive "
+                f"number of seconds, got {type(timeout).__name__}")
+        try:
+            timeout_value = float(timeout)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                "mpesa: TokenManager timeout must be a finite positive "
+                f"number of seconds, got {type(timeout).__name__} "
+                "(out of range)") from exc
+        if not math.isfinite(timeout_value) or timeout_value <= 0:
+            raise ValueError(
+                "mpesa: TokenManager timeout must be a finite positive "
+                f"number of seconds, got {timeout_value!r}")
+        self._timeout = timeout_value
         self._now: Callable[[], datetime] = now or (
             lambda: datetime.now(timezone.utc))
         self._lock = threading.Lock()
@@ -262,6 +322,7 @@ class TokenManager:
         # starts). The manager itself carries no session to tear down -- the
         # client owns that -- so this flag is the manager's whole close story.
         self._closed = False
+        self._clear_epoch = 0
         self._refreshing = False
         self._round: _RefreshRound | None = None
         self._token: str | None = None
@@ -306,6 +367,12 @@ class TokenManager:
         with self._lock:
             self._token = None
             self._expires_at = None
+            # Epoch bump: an OAuth refresh already in flight captured the
+            # previous epoch, so its commit sees the mismatch and refuses to
+            # publish a bearer that was minted before this clear(). The next
+            # get_token() mints fresh instead of replaying the pre-clear
+            # result. The generation/failure counters stay untouched.
+            self._clear_epoch += 1
 
     def mark_closed(self) -> None:
         """Flag the manager closed so it mints and publishes no bearer.
@@ -478,19 +545,26 @@ class TokenManager:
                 # records the mode it runs in, because the failure-sharing
                 # rule above is mode-dependent.
                 self._refreshing = True
-                refresh_round = _RefreshRound(forced=forced)
+                # Capture the clear epoch HERE, under the claim lock: a
+                # clear() racing between claim and _refresh() must be seen
+                # at commit time (see _RefreshRound.clear_epoch).
+                refresh_round = _RefreshRound(
+                    forced=forced, clear_epoch=self._clear_epoch)
                 self._round = refresh_round
                 emit_forced = forced
                 gen_at_claim = self._gen
             break
 
-        if emit_forced:
-            # A forced round is exactly the 401.003.01 recovery path; a peer
-            # token adopted in recheck() claims no round and emits nothing.
-            _emit_security_event(
-                "refresh_forced", service="oauth", outcome="forced",
-                generation=gen_at_claim)
         try:
+            if emit_forced:
+                # A forced round is exactly the 401.003.01 recovery path; a
+                # peer token adopted in recheck() claims no round and emits
+                # nothing. Inside the try so a BaseException from the sink
+                # (KeyboardInterrupt/SystemExit) still releases the claimed
+                # round instead of wedging _refreshing forever.
+                _emit_security_event(
+                    "refresh_forced", service="oauth", outcome="forced",
+                    generation=gen_at_claim)
             token = self._refresh(force=forced)
         except BaseException as exc:
             with self._lock:
@@ -522,10 +596,20 @@ class TokenManager:
             return max(1.0, seconds / 2.0)
         return max(60.0, min(seconds - 60, 3000))
 
-    def _refresh(self, force: bool = False) -> str:
+    def _refresh(self, force: bool = False,
+                 clear_epoch: int | None = None) -> str:
         """Hard OAuth round-trip against
         ``{base}/oauth/v1/generate?grant_type=client_credentials``
         (docs/apis/oauth.md).
+
+        ``clear_epoch`` is the ``clear()`` epoch captured at round CLAIM
+        (stored on the :class:`_RefreshRound`); the commit block compares
+        against it so a ``clear()`` landing between claim and this call
+        cannot publish a pre-clear bearer. When omitted (direct calls,
+        subclass overrides that call ``super()._refresh(force)``), the
+        claimed round's epoch is used while a round is in flight,
+        otherwise the epoch at gate entry. Subclasses overriding
+        ``_refresh(force)`` keep working unchanged.
 
         NO lock is held across the network call. The caller (the leader
         elected by :meth:`get_token_with_gen` or
@@ -577,6 +661,18 @@ class TokenManager:
         rate_limited_error: RefreshRateLimitedError | None = None
         gen_at_gate: int | None = None
         with self._lock:
+            # Epoch resolution (see the ``clear_epoch`` parameter): an
+            # explicit argument wins; otherwise the CLAIMED round's epoch
+            # while a round is in flight (the leader path, including
+            # subclass overrides); otherwise the current epoch. Crucially
+            # this never re-reads the live epoch on the leader path, so a
+            # clear() between claim and here is still detected at commit.
+            if clear_epoch is not None:
+                clear_epoch_at_start = clear_epoch
+            elif self._refreshing and self._round is not None:
+                clear_epoch_at_start = self._round.clear_epoch
+            else:
+                clear_epoch_at_start = self._clear_epoch
             now_gate = self._monotonic()
             if not force:
                 if (self._failures >= _REFRESH_FAILURE_THRESHOLD
@@ -658,6 +754,23 @@ class TokenManager:
                 _emit_security_event(
                     "oversize_rejected", service="oauth", outcome="rejected")
                 raise
+            except TimeoutError as exc:
+                # Slowloris deadline on the OAuth body read: no usable
+                # gateway answer was obtained and the BUSINESS leg never
+                # dispatched, so mark it not-dispatched exactly like the
+                # other pre-dispatch OAuth failures (a direct TokenManager
+                # caller gets the same classifier answer as a client).
+                _mark_not_dispatched(exc)
+                _strip_request_response(exc)
+                raise
+            except requests.exceptions.RequestException as exc:
+                # A streaming body-read failure (ChunkedEncodingError etc.)
+                # carries the PreparedRequest with the OAuth Basic credential.
+                # Strip it before re-raise; the business leg never dispatched,
+                # so the pre-dispatch marker is preserved for daily refunds.
+                _mark_not_dispatched(exc)
+                _strip_request_response(exc)
+                raise
             if not 200 <= response.status_code <= 299:
                 content_type = response.headers.get("content-type", "")
                 raise MpesaError.from_response(
@@ -691,6 +804,17 @@ class TokenManager:
                 self._expires_at = None
                 raise TokenManagerClosedError(
                     "mpesa: token manager is closed")
+            if self._clear_epoch != clear_epoch_at_start:
+                # clear() ran while this OAuth round was in flight: do not
+                # publish the pre-clear result into the cache. Hand the
+                # freshly minted bearer back to THIS in-flight caller (the
+                # request already asked for it) without touching the cache
+                # or generation; the next get_token() sees an empty cache
+                # and mints again. The mint DID succeed, so the failure
+                # counter resets like any success (the rate-limit gate
+                # counts consecutive failures, and this was not one).
+                self._failures = 0
+                return token_response.access_token
             now = self._now()
             self._token = token_response.access_token
             self._expires_at = now + timedelta(

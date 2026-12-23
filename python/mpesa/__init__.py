@@ -27,12 +27,17 @@ duplicate deliveries, it does not authenticate origin); secrets/tokens
 are redacted from every repr.
 """
 
-from .auth import TokenManager
+from .auth import TokenManager, TokenManagerClosedError
 from .callback_token import callback_token_equal, new_callback_token
 from .callbacks import MetadataItem, StkCallbackResult
 from .classification import ResultClass, classify_result_code
-from .client import MpesaClient
-from .config import Config
+from .client import ClientClosedError, MpesaClient
+from .config import (
+    Config,
+    SecurityEvent,
+    SecurityEventSink,
+    configure_security_event_sink,
+)
 from .enums import (
     ORGANIZATION_SHORTCODE,
     RECEIVER_IDENTIFIER_ORG,
@@ -79,7 +84,13 @@ from .responses import (
     STKPushResponse,
     STKQueryResponse,
 )
-from .results import AsyncResult, BalanceSegment, parse_balance_segments
+from .results import (
+    AsyncResult,
+    BalanceSegment,
+    Parameter,
+    ReferenceItem,
+    parse_balance_segments,
+)
 
 __version__ = "1.0.0"
 
@@ -98,6 +109,7 @@ __all__ = [
     "C2BAckResponse",
     "C2BRegisterRequest",
     "C2BSimulateRequest",
+    "ClientClosedError",
     "CommandID",
     "Config",
     "ConversationResponse",
@@ -109,10 +121,12 @@ __all__ = [
     "MpesaError",
     "OAuthToken",
     "ORGANIZATION_SHORTCODE",
+    "Parameter",
     "QRCodeRequest",
     "QRCodeResponse",
     "QRTrxCode",
     "RECEIVER_IDENTIFIER_ORG",
+    "ReferenceItem",
     "RefreshRateLimitedError",
     "ResponseType",
     "ResultClass",
@@ -121,15 +135,19 @@ __all__ = [
     "STKPushResponse",
     "STKQueryRequest",
     "STKQueryResponse",
+    "SecurityEvent",
+    "SecurityEventSink",
     "ServiceLimits",
     "StkCallbackResult",
     "TaxRemittanceRequest",
     "TokenManager",
+    "TokenManagerClosedError",
     "TransactionLimits",
     "TransactionStatusRequest",
     "TransactionType",
     "callback_token_equal",
     "classify_result_code",
+    "configure_security_event_sink",
     "generate_password",
     "new_callback_token",
     "new_originator_id",

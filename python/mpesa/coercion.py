@@ -35,11 +35,12 @@ Divergences from go/coercion.go (intentional, documented):
 
 from __future__ import annotations
 
+import decimal
 import json
 import math
 import re
 import unicodedata
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
 # _redaction is dependency-free (re/unicodedata only), so importing its
@@ -242,6 +243,34 @@ def coerce_int(raw: Any) -> int | None:
     return None
 
 
+#: Deterministic Decimal context for ALL money parsing/quantization. The
+#: host process may have changed the ambient ``decimal`` context (a tiny
+#: ``prec=1``, a low ``Emax``, a different rounding mode, or a disabled
+#: trap that lets NaN/Infinity through). Every operation below runs inside
+#: ``decimal.localcontext(_MONEY_CONTEXT)`` so the result depends ONLY on
+#: the input, never on whatever the application did to its thread context.
+#: Precision 28 matches the stdlib default (ample for the 10**12 cap and
+#: 2dp quantum); ``Emax`` is roomy; all traps stay at their defaults so
+#: ``decimal.Overflow``/``InvalidOperation`` raise inside the local block
+#: and are caught and converted to ``None`` (the public surface never
+#: leaks a raw decimal exception or a NaN/Infinity).
+_MONEY_CONTEXT = decimal.Context(
+    prec=28,
+    rounding=decimal.ROUND_HALF_EVEN,
+    Emin=-999999,
+    Emax=999999,
+    capitals=1,
+    clamp=0,
+    flags=[],
+    traps=[
+        decimal.InvalidOperation,
+        decimal.DivisionByZero,
+        decimal.Overflow,
+        decimal.Underflow,
+    ],
+)
+
+
 def _quantize_money(value: Decimal) -> Decimal | None:
     """Bound-, finite- and positivity-check *value*; canonicalize to 2dp.
 
@@ -257,13 +286,40 @@ def _quantize_money(value: Decimal) -> Decimal | None:
     which is silent cent loss (``Decimal("1.005")`` -> ``1.00``). Only
     already shape-gated Decimals should reach this helper: quantize itself
     rounds.
+
+    MUST be called inside :func:`_money_context` (the public entry points
+    wrap the whole parse/quantize sequence in one ``localcontext``) so
+    ambient precision/traps/Emax cannot alter the outcome; any decimal
+    ``ArithmeticError`` (``Overflow``, ``InvalidOperation``, ...) degrades
+    to ``None`` and a non-finite result is rejected before returning.
     """
-    if not value.is_finite() or value <= 0 or abs(value) > _MAX_AMOUNT:
-        return None
     try:
-        return value.quantize(_MONEY_QUANTUM)
-    except (InvalidOperation, ValueError):  # 28dp default context overflow
+        if not value.is_finite() or value <= 0 or abs(value) > _MAX_AMOUNT:
+            return None
+        quantized = value.quantize(_MONEY_QUANTUM)
+    except (ArithmeticError, ValueError, OverflowError):
         return None
+    if not quantized.is_finite():
+        return None
+    return quantized
+
+
+class _money_context:
+    """Pinned deterministic Decimal context for :func:`coerce_amount`.
+
+    A tiny context manager (avoids importing contextlib) so the host's
+    ambient thread-local context -- precision, Emax, traps, rounding --
+    cannot change parsing, comparison or quantization results.
+    """
+
+    __slots__ = ("_cm",)
+
+    def __enter__(self) -> decimal.Context:
+        self._cm = decimal.localcontext(_MONEY_CONTEXT)
+        return self._cm.__enter__()
+
+    def __exit__(self, *exc_info: Any) -> None:
+        self._cm.__exit__(*exc_info)
 
 
 def coerce_amount(value: Any) -> Decimal | None:
@@ -305,31 +361,48 @@ def coerce_amount(value: Any) -> Decimal | None:
     """
     if isinstance(value, bool):
         return None
-    if isinstance(value, Decimal):
-        return _coerce_amount_text(str(value))
-    if isinstance(value, int):
+    # EVERY Decimal operation (construction from int/str, comparisons,
+    # quantize) runs under the pinned deterministic context so the host's
+    # ambient ``decimal`` settings cannot change the result. NOTE: the
+    # Decimal is built from the ORIGINAL str/Decimal, never from ``str()``
+    # of a caller Decimal inside a small-precision context where str() is
+    # unaffected anyway (Decimal.__str__ ignores context).
+    with _money_context():
         try:
-            return _quantize_money(Decimal(value))
-        except (InvalidOperation, ValueError, OverflowError):
+            if isinstance(value, Decimal):
+                return _coerce_amount_text(str(value))
+            if isinstance(value, int):
+                try:
+                    return _quantize_money(Decimal(value))
+                except (ArithmeticError, ValueError, OverflowError):
+                    return None
+            if isinstance(value, float):
+                # Integral floats go through the numeric path: a 13-digit repr
+                # at the cap (1e12 -> "1000000000000.0") must not be rejected
+                # by the 12-digit wire-shape gate. A non-zero fraction
+                # ("10.1" -> "10.1") and noisy binary tails
+                # ("0.30000000000000004") still fail that shape gate instead
+                # of being silently rounded.
+                if not math.isfinite(value) or abs(value) > _MAX_AMOUNT:
+                    return None
+                if value.is_integer():
+                    return _quantize_money(Decimal(int(value)))
+                return _coerce_amount_text(repr(value))
+            if isinstance(value, str):
+                return _coerce_amount_text(value)
             return None
-    if isinstance(value, float):
-        # Integral floats go through the numeric path: a 13-digit repr at the
-        # cap (1e12 -> "1000000000000.0") must not be rejected by the 12-digit
-        # wire-shape gate. A non-zero fraction ("10.1" -> "10.1") and noisy
-        # binary tails ("0.30000000000000004") still fail that shape gate
-        # instead of being silently rounded.
-        if not math.isfinite(value) or abs(value) > _MAX_AMOUNT:
+        except (ArithmeticError, ValueError, OverflowError):
             return None
-        if value.is_integer():
-            return _quantize_money(Decimal(int(value)))
-        return _coerce_amount_text(repr(value))
-    if isinstance(value, str):
-        return _coerce_amount_text(value)
-    return None
 
 
 def _coerce_amount_text(text: str) -> Decimal | None:
-    """Shape-gate *text*, then parse it as bounded whole-KES money."""
+    """Shape-gate *text*, then parse it as bounded whole-KES money.
+
+    Caller must hold the pinned money context (see :class:`_money_context`);
+    the parse and quantize are wrapped so a decimal ``ArithmeticError``
+    (including ``decimal.Overflow`` from a hostile/huge context edge)
+    degrades to ``None`` rather than escaping.
+    """
     if not _AMOUNT_RE.fullmatch(text):
         return None
     _, sep, fraction = text.partition(".")
@@ -337,7 +410,7 @@ def _coerce_amount_text(text: str) -> Decimal | None:
         return None
     try:
         return _quantize_money(Decimal(text))
-    except (InvalidOperation, ValueError):
+    except (ArithmeticError, ValueError, OverflowError):
         return None
 
 

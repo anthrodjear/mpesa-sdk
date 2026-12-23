@@ -305,24 +305,36 @@ def test_hand_raised_error_and_late_mutation_are_scrubbed():
     assert_no_pii(str(err))
 
 
-def test_error_code_and_request_id_are_scrubbed_only_in_rendered_copies():
-    """str(exc) and exc.args are logs; the public attributes are not."""
+def test_error_code_and_request_id_are_scrubbed_on_the_attributes_too():
+    """Public attributes are scrubbed AT CONSTRUCTION, not only in renders.
+
+    SECURITY JUSTIFICATION (changed from "scrubbed only in rendered
+    copies"): callers and structured loggers read ``exc.request_id`` and
+    ``exc.error_code`` directly into APM spans and log records, so leaving
+    the attributes raw leaked PII that ``str(exc)`` masked. Scrubbing
+    before storage closes that path; dotted gateway codes like
+    ``401.003.01`` are not PII-shaped and stay intact for the retry probe.
+    """
     err = MpesaError(
         401, request_id=f"trace-{MSISDN}", error_code=f"401.{RECEIPT}",
         error_message="token rejected",
     )
-    # RENDERED copies are safe...
     assert_no_pii(str(err))
     assert_no_pii(str(err.args))
     assert_no_pii(repr(err.args))
     for arg in err.args:
         assert_no_pii(arg)
-    # ...while the public attributes stay raw for the retry probe/trace ID.
+    # ...and the public attributes are scrubbed too.
     assert err.status_code == 401
-    assert err.request_id == f"trace-{MSISDN}"
-    assert err.error_code == f"401.{RECEIPT}"
+    assert_no_pii(err.request_id)
+    assert_no_pii(err.error_code)
     assert err.error_message == "token rejected"
-    assert err.error_code.startswith("401.")  # retry probe still works
+    assert err.error_code is not None and err.error_code.startswith("401.")
+    assert "[REDACTED]" in err.request_id
+    # The real retry probe code passes through untouched.
+    probe = MpesaError(401, request_id="r-1", error_code="401.003.01")
+    assert probe.error_code == "401.003.01"
+    assert probe.request_id == "r-1"
 
 
 def test_from_response_scrubs_pii_in_code_and_request_id():
@@ -334,8 +346,12 @@ def test_from_response_scrubs_pii_in_code_and_request_id():
     err = MpesaError.from_response(500, body, "application/json")
     assert_no_pii(str(err))
     assert_no_pii(str(err.args))
-    assert err.request_id == MSISDN
-    assert err.error_code == RECEIPT
+    # SECURITY JUSTIFICATION (updated): attributes are now scrubbed at
+    # construction, so PII-shaped requestId/errorCode are masked there too.
+    assert_no_pii(err.request_id)
+    assert_no_pii(err.error_code)
+    assert err.request_id == "[REDACTED]"
+    assert err.error_code == "[REDACTED]"
     assert err.status_code == 500
 
 

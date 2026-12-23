@@ -99,26 +99,18 @@ mpesa = ["py.typed"]
 # `pyright==1.1.414` and runs bare `pyright` in the python job, mirroring the
 # pinned-ruff pattern in ci.yml.
 #
-# WAIVER (scoped down from full basic, deliberately documented, not silent):
-# basic mode reports 11 pre-existing errors at introduction — 9x
-# reportArgumentType + 2x reportAttributeAccessIssue, all in client.py /
-# results.py. They are the deliberate dynamic-typing design of this SDK, not
-# typos: sessions are duck-typed (an OAuth-only session object is passed
-# where a `requests.Session` is annotated), and callback/result parsers widen
-# wire values to `int | str | None` and then validate/coerce at runtime
-# (fail-closed), so static argument types cannot express the contract.
-# Mass-annotating around that design is out of scope for the CI unit, so
-# exactly those two rules are waived here; every other basic rule (return
-# types, operator/call/index issues, possibly-unbound variables, missing
-# imports, undefined variables, ...) stays an error. Re-enable both rules —
-# and delete this waiver — in the same change that tightens the client.py
-# session typing and the results.py parser value types. Until then a new
-# argument-type mismatch in those two files will NOT be caught by pyright;
-# ruff (F821 etc.) and the test suite remain the net for that class.
+# No blanket waivers: reportArgumentType and reportAttributeAccessIssue
+# stay at their basic-mode defaults (error). The gate passes with only
+# narrow, site-local suppressions that remain in the source -- e.g. the
+# ``# type: ignore[arg-type]`` on the duck-typed ``_OAuthOnlySession``
+# passed to ``TokenManager`` in client.py, and the ``decoder: Any``
+# widening for the generic model ``from_json`` dispatch. Those two spots
+# are deliberate dynamic-typing seams (a duck-typed session object and a
+# type-erased response model); everything else is checked. Do not
+# reintroduce a rule-level waiver here to silence a new mismatch --
+# fix it at the site or scope the suppression to the one line.
 typeCheckingMode = "basic"
 pythonVersion = "3.11"
 include = ["mpesa"]
-reportArgumentType = "none"
-reportAttributeAccessIssue = "none"
 reportMissingImports = "error"
 reportUndefinedVariable = "error"

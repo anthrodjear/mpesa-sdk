@@ -225,8 +225,59 @@ def _enum_value(value: Any) -> Any:
     return value.value if isinstance(value, enum.Enum) else value
 
 
+def _require_str(field_name: str, value: Any) -> str:
+    """Require a ``str`` field, raising a field-named ValueError.
+
+    A non-str value (None, int, bytes, ...) used to blow up later as
+    AttributeError/TypeError inside ``.strip()``/``len()``/``isprintable``
+    instead of the documented validation contract (ValueError). The
+    message names the field and the offending TYPE only -- never the value.
+    """
+    if not isinstance(value, str):
+        raise ValueError(
+            f"mpesa: {field_name} must be a string, "
+            f"got {type(value).__name__}")
+    return value
+
+
+#: Bound for a caller-supplied value preview in validation errors (see
+#: :func:`_value_detail`): callers echo these errors into logs.
+_PREVIEW_CHARS = 32
+
+
+def _bound_preview(value: str) -> str:
+    """Bounded, single-line preview of an invalid string input.
+
+    Keeps only printable (non-control, non-format, non-line-separator)
+    characters, at most ``_PREVIEW_CHARS`` of them, so an arbitrary-length
+    or ANSI/newline payload cannot flood or forge a log line. Mirrors
+    ``mpesa.enums._safe_preview``.
+    """
+    kept = []
+    for ch in value:
+        if len(kept) >= _PREVIEW_CHARS:
+            break
+        if ch.isprintable():
+            kept.append(ch)
+    return "".join(kept)
+
+
+def _value_detail(value: Any) -> str:
+    """Value-safe detail for an invalid enum/choice input.
+
+    A ``str`` renders as a bounded printable preview (quoted); anything
+    else renders its TYPE NAME only. ``repr()`` of an arbitrary object is
+    never called: a hostile ``__repr__`` can raise, run attacker code, or
+    return unbounded text straight into a caller-logged error message.
+    """
+    if isinstance(value, str):
+        return repr(_bound_preview(value))
+    return f"expected a string, got {type(value).__name__}"
+
+
 def _require(field_name: str, value: str) -> None:
-    if not (value or "").strip():
+    _require_str(field_name, value)
+    if not value.strip():
         raise ValueError(f"mpesa: {field_name} is required")
 
 
@@ -244,6 +295,7 @@ def _check_length(field_name: str, value: str, limit: int,
     the actual gate. The error reports only the measured length, never
     *value*: it may carry a signed callback token or other caller data.
     """
+    _require_str(field_name, value)
     measured = (len(value.encode("utf-8")) if unit == "bytes"
                 else len(value))
     if measured > limit:
@@ -253,6 +305,7 @@ def _check_length(field_name: str, value: str, limit: int,
 
 def _printable(field_name: str, value: str, cap: int) -> None:
     """Reject non-printable content and over-length free-text identifiers."""
+    _require_str(field_name, value)
     if not all(ch.isprintable() for ch in value):
         raise ValueError(f"mpesa: {field_name} contains non-printable characters")
     if len(value) > cap:
@@ -271,7 +324,8 @@ def _free_text(field_name: str, value: str, cap: int,
     Returns the trimmed value so callers normalise in place, as the async
     models already did.
     """
-    text = (value or "").strip()
+    _require_str(field_name, value)
+    text = value.strip()
     if not all(ch.isprintable() for ch in text):
         raise ValueError(f"mpesa: {field_name} contains non-printable characters")
     _check_length(field_name, text, cap, "characters")
@@ -288,7 +342,8 @@ def _shortcode(field_name: str, value: str) -> str:
     case (several callers match on it) and adds the shape check that
     ``Config`` already applies to its own shortcode field.
     """
-    text = (value or "").strip()
+    _require_str(field_name, value)
+    text = value.strip()
     if not text:
         raise ValueError(f"mpesa: {field_name} is required")
     if not _SHORTCODE_RE.fullmatch(text):
@@ -443,6 +498,7 @@ def _url(field_name: str, value: str, *, require_https: bool = False) -> None:
     neither an IP literal nor a valid IDNA DNS name fails closed here instead
     of reaching a resolver.
     """
+    _require_str(field_name, value)
     _check_length(field_name, value, _MAX_URL_BYTES, "bytes")
     if _strip_format_chars(value) != value:
         # Value-free diagnostic: a callback URL can carry a signed token.
@@ -546,6 +602,7 @@ def _phone(field_name: str, raw: str) -> str:
     raises, so a malformed number must not travel inside the message
     (``_shortcode``'s documented rule, same reasoning).
     """
+    _require_str(field_name, raw)
     try:
         return normalize_phone(raw)
     except ValueError:
@@ -726,8 +783,9 @@ class STKPushRequest:
         allowed = (TransactionType.CUSTOMER_PAY_BILL_ONLINE.value,
                    TransactionType.CUSTOMER_BUY_GOODS_ONLINE.value)
         if tt not in allowed:
-            raise ValueError(f"mpesa: TransactionType {tt!r} not in "
-                             "{CustomerPayBillOnline, CustomerBuyGoodsOnline}")
+            raise ValueError(
+                f"mpesa: TransactionType {_value_detail(tt)} not in "
+                "{CustomerPayBillOnline, CustomerBuyGoodsOnline}")
         # _amount_int enforces positivity, whole-numberness and the
         # MAGNITUDE guard; the tier ceiling comes from limits via
         # _check_transaction_limit, which names service and override path.
@@ -736,12 +794,14 @@ class STKPushRequest:
         self.party_a = _phone("PartyA", self.party_a)
         self.phone_number = _phone("PhoneNumber", self.phone_number)
         _url("CallBackURL", self.call_back_url, require_https=require_https)
-        if not self.account_reference.strip():
-            raise ValueError("mpesa: AccountReference is required")
+        # PartyB is not shape-validated here (documented divergence: the
+        # gateway owns its shortcode rule in Python), but it must at least
+        # be a string when supplied -- "" means "use BusinessShortCode".
+        _require_str("PartyB", self.party_b)
+        _require("AccountReference", self.account_reference)
         self.account_reference = _free_text(
             "AccountReference", self.account_reference, 12)
-        if not self.transaction_desc.strip():
-            raise ValueError("mpesa: TransactionDesc is required")
+        _require("TransactionDesc", self.transaction_desc)
         self.transaction_desc = _free_text(
             "TransactionDesc", self.transaction_desc, 13)
         self._validated = True
@@ -823,9 +883,11 @@ class C2BRegisterRequest:
         # URL registration carries no amount; ``limits`` is accepted for a
         # uniform client-side call only (see requests_async PARITY CONTRACT).
         rt = _enum_value(self.response_type)
-        if rt not in (ResponseType.COMPLETED.value, ResponseType.CANCELLED.value):
+        if rt not in (ResponseType.COMPLETED.value,
+                      ResponseType.CANCELLED.value):
             raise ValueError(
-                f"mpesa: ResponseType {rt!r} must be Completed or Cancelled")
+                f"mpesa: ResponseType {_value_detail(rt)} must be "
+                "Completed or Cancelled")
         self.short_code = _shortcode("ShortCode", self.short_code)
         _url("ConfirmationURL", self.confirmation_url,
              require_https=require_https)
@@ -873,8 +935,9 @@ class C2BSimulateRequest:
         allowed = (TransactionType.CUSTOMER_PAY_BILL_ONLINE.value,
                    TransactionType.CUSTOMER_BUY_GOODS_ONLINE.value)
         if cmd not in allowed:
-            raise ValueError(f"mpesa: simulate CommandID {cmd!r} not in "
-                             "{CustomerPayBillOnline, CustomerBuyGoodsOnline}")
+            raise ValueError(
+                f"mpesa: simulate CommandID {_value_detail(cmd)} not in "
+                "{CustomerPayBillOnline, CustomerBuyGoodsOnline}")
         self.short_code = _shortcode("ShortCode", self.short_code)
         _amount_int("simulate Amount", self.amount)
         _check_transaction_limit("simulate Amount", "c2b", self.amount, limits)
@@ -926,6 +989,11 @@ class QRCodeRequest:
                  *, require_https: bool = False) -> None:
         _require("MerchantName", self.merchant_name)
         _require("RefNo", self.ref_no)
+        # Printable gate + length caps (Go/TS aligned): control runes are
+        # refused and the values stay bounded. The wire values are NOT
+        # trimmed here (MerchantName/RefNo pass through verbatim).
+        _printable("MerchantName", self.merchant_name, 100)
+        _printable("RefNo", self.ref_no, 64)
         _amount_int("QR Amount", self.amount)
         # QR spends its OWN tier bucket (mpesa.limits) for BOTH bounds --
         # the per-transaction check and the daily accrual -- so one
@@ -933,11 +1001,23 @@ class QRCodeRequest:
         # engine. Resolving it to ``default`` instead made a raised QR
         # tier honoured on one bound and ignored on the other.
         _check_transaction_limit("QR Amount", "qr", self.amount, limits)
-        try:
-            self.trx_code = QRTrxCode(_enum_value(self.trx_code))
-        except ValueError:
-            raise ValueError(f"mpesa: TrxCode {_enum_value(self.trx_code)!r} "
-                             "not in {BG, WA, PB, SM, SB}") from None
+        # Value-free on arrival: never hand an arbitrary object to the enum
+        # constructor (its error path reprs the value: a hostile __repr__
+        # can raise or leak unbounded text into a logged message). Only a
+        # real str is coerced; anything else reports its type only.
+        raw_trx = _enum_value(self.trx_code)
+        if isinstance(raw_trx, str):
+            try:
+                self.trx_code = QRTrxCode(raw_trx)
+            except ValueError:
+                raise ValueError(
+                    f"mpesa: TrxCode {_value_detail(raw_trx)} not in "
+                    "{BG, WA, PB, SM, SB}") from None
+        else:
+            raise ValueError(
+                f"mpesa: TrxCode {_value_detail(raw_trx)} not in "
+                "{BG, WA, PB, SM, SB}")
+        _require_str("CPI", self.cpi)
         cpi = self.cpi.strip()
         # Length, never the value: an overlong input must not become a
         # multi-megabyte error string that lands in the caller's log.
@@ -945,6 +1025,7 @@ class QRCodeRequest:
                 or not cpi.isascii():
             raise ValueError(f"mpesa: CPI must be 5-12 ASCII digits "
                              f"(got {len(cpi)} characters)")
+        _require_str("Size", self.size)
         size = self.size.strip()
         # Length-capped exactly like the CPI bound above: without a cap a
         # multi-MB digit string passed every existing gate and serialized
@@ -975,16 +1056,24 @@ def _payer_number_if_set(field_name: str, value: str) -> str:
     unset case costs nothing here; only a SUPPLIED value is normalized
     (mirroring ``TransactionStatusRequest``'s optional ``IdentifierType``
     branch). Never call ``_phone`` unconditionally: an optional field must
-    not make an empty value a validation error (lesson D4).
+    not make an empty value a validation error (lesson D4). A non-str
+    value (None/int/bytes) is rejected by type BEFORE any ``.strip()`` --
+    ``(value or "").strip()`` used to raise AttributeError for those.
     """
-    if not (value or "").strip():
+    _require_str(field_name, value)
+    if not value.strip():
         return ""
     return _phone(field_name, value)
 
 
 def _optional_free_text(field_name: str, value: str, cap: int) -> str:
-    """Optional free text: empty passes through untouched (D4 lesson)."""
-    if not (value or "").strip():
+    """Optional free text: empty passes through untouched (D4 lesson).
+
+    Non-str values are rejected by type first (see
+    :func:`_payer_number_if_set`); ``""``/whitespace-only means unset.
+    """
+    _require_str(field_name, value)
+    if not value.strip():
         return ""
     return _free_text(field_name, value, cap)
 
@@ -1144,7 +1233,8 @@ class BillUpdateRequest:
         # let _clean drop the key. A supplied value is still shape-checked.
         self.expiry_date = _optional_free_text(
             "ExpiryDate", self.expiry_date, 10)
-        if (self.call_back_url or "").strip():
+        _require_str("CallBackURL", self.call_back_url)
+        if self.call_back_url.strip():
             _url("CallBackURL", self.call_back_url, require_https=require_https)
         else:
             self.call_back_url = ""
