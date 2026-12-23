@@ -346,11 +346,19 @@ class Config:
         # ASCII-only digit class, mirroring helpers.py's re.ASCII discipline:
         # bare \d also matches Unicode Nd digits ("١٢٣٤٥" are Nd), and a
         # shortcode is a shortcode on the wire, never an exotic-script one.
-        if self.shortcode and not re.fullmatch(r"[0-9]{5,10}", self.shortcode):
-            raise ValueError(
-                f"mpesa: Config.shortcode must be 5-10 digits, "
-                f"got {self.shortcode!r}"
-            )
+        if self.shortcode:
+            if not isinstance(self.shortcode, str):
+                # Type only: never echo a non-string value (or its repr).
+                raise ValueError(
+                    "mpesa: Config.shortcode must be 5-10 digits, got "
+                    f"{type(self.shortcode).__name__}"
+                )
+            if not re.fullmatch(r"[0-9]{5,10}", self.shortcode):
+                # Length-only: never echo the value (it may carry caller data).
+                raise ValueError(
+                    f"mpesa: Config.shortcode must be 5-10 digits, "
+                    f"got {len(self.shortcode)} characters"
+                )
 
     @property
     def base_url(self) -> str:
@@ -392,7 +400,10 @@ class Config:
 
     def validate_credentials(self) -> None:
         """Raise an actionable error unless both OAuth credentials are set."""
-        if not self.consumer_key or not self.consumer_secret:
+        # Whitespace-only counts as blank: " " cannot authenticate and used
+        # to pass this gate (and the client constructor).
+        if (not self.consumer_key.strip()
+                or not self.consumer_secret.strip()):
             raise ValueError(
                 "mpesa: Config.consumer_key and Config.consumer_secret "
                 "are required before calling any endpoint"

@@ -405,6 +405,25 @@ describe("sink semantics", () => {
     await flush();
   });
 
+  it("an async sink that REJECTS does not become an unhandled rejection", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const rejecting = (() => Promise.reject(new Error("async sink boom"))) as unknown as SecurityEventSink;
+      configureSecurityEventSink(rejecting);
+      expect(() => parseAsyncResultJson("{")).toThrow();
+      await flush();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
   it("a sink registered by a client survives construction of a sink-less client", async () => {
     // Documented process-wide rule (Python parity): constructing a client
     // WITHOUT a sink does not clear another client's registration.

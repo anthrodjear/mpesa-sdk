@@ -19,7 +19,7 @@ name: Publish to npm
 #
 # npm provenance requirements (docs.npmjs.com):
 #   - GitHub-hosted runner (ubuntu-latest), never self-hosted
-#   - npm CLI >= 11.5.1 (Node >= 22.14.0) - installed explicitly below
+#   - npm CLI >= 11.5.1 (Node >= 22.14.0) - pinned exactly to 11.5.1 below
 #   - public package published from a public repository - both true here
 #   - package.json "repository" matches the publishing repository (case-sensitive)
 # Only the `publish` job receives `id-token: write`; build steps never see OIDC.
@@ -196,10 +196,11 @@ jobs:
     needs: release-gate
     runs-on: ubuntu-latest
     # Deliberately no `environment:` and no `id-token: write` here. This job
-    # runs npm ci, which executes devDependency install scripts over whatever
-    # the tag points at - if it could mint an OIDC token, a compromised
-    # dependency would have a publishing credential, not just sandboxed code
-    # execution. The publish credential is minted in the second job only.
+    # runs the npm build/test toolchain (`npm ci --ignore-scripts` below, then
+    # the repo's bash scripts) over whatever the tag points at - if it could
+    # mint an OIDC token, a compromised dependency would have a publishing
+    # credential, not just sandboxed code execution. The publish credential is
+    # minted in the second job only.
     permissions:
       contents: read
     outputs:
@@ -251,8 +252,8 @@ jobs:
         with:
           ref: ${{ steps.validate.outputs.ref }}
           # Nothing in this workflow pushes, and leaving the runner's
-          # GITHUB_TOKEN in .git/config would hand that credential to every
-          # install script `npm ci` executes below.
+          # GITHUB_TOKEN in .git/config would hand that credential to the
+          # build/test scripts that run below.
           persist-credentials: false
 
       - name: Set up Node (release toolchain, no cache)
@@ -268,15 +269,17 @@ jobs:
           # this run actually installed.
           package-manager-cache: false
 
-      - name: Install npm CLI pinned (>= 11.5.1 is required for trusted publishing)
+      - name: Install npm CLI 11.5.1 (exact pin; trusted publishing requires >= 11.5.1)
         shell: bash
         run: |
           set -euo pipefail
-          # Pinned range rather than `npm@latest`, for the same reason every
-          # other tool in this repository is pinned: a new major could change
-          # publishing behaviour without a commit here. 11.5.1 is the first
-          # release that performs the OIDC trusted-publishing exchange.
-          npm install --global "npm@^11.5.1"
+          # Exact pin, not a range and not `npm@latest`: a floating `^` range
+          # let any new 11.x release into the release build without a commit
+          # here, and the npm CLI decides what bytes `npm pack` produces and
+          # performs the OIDC exchange in the publish job (which holds
+          # id-token: write). 11.5.1 is the first release that performs the
+          # OIDC trusted-publishing exchange.
+          npm install --global "npm@11.5.1"
           npm --version
 
       - name: Assert the package version matches the release
@@ -437,13 +440,14 @@ jobs:
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
 
-      - name: Install npm CLI pinned (>= 11.5.1 is required for trusted publishing)
+      - name: Install npm CLI 11.5.1 (exact pin; trusted publishing requires >= 11.5.1)
         shell: bash
         run: |
           set -euo pipefail
-          # Same pinned CLI as the build job: the version that performs the
-          # OIDC exchange must be pinned, not whatever the runner ships.
-          npm install --global "npm@^11.5.1"
+          # Same exact pin as the build job: the version that performs the
+          # OIDC exchange must be pinned, not whatever the runner ships and
+          # not a floating range. This job holds id-token: write.
+          npm install --global "npm@11.5.1"
           npm --version
 
       - name: Download the verified tarball
@@ -590,7 +594,7 @@ jobs:
               > "${content}/manifest.diff"; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "Version ${VERSION} is already on npm; the packaged contents are identical to the tarball this workflow built (byte digests differ, which is npm-CLI tarball generation, not code). Skipping publish."
-            echo "::warning::@mpesa-sdk/core@${VERSION} is already published with a byte-different but content-identical tarball. npm: ${remote_shasum}; built: ${local_shasum}. Skipping publish because npm versions are immutable - but the build and publish toolchains do not generate byte-reproducible tarballs. Pin the npm CLI version that packs the artifact so this drift stops recurring."
+            echo "::warning::@mpesa-sdk/core@${VERSION} is already published with a byte-different but content-identical tarball. npm: ${remote_shasum}; built: ${local_shasum}. Skipping publish because npm versions are immutable; tarball generation is not byte-reproducible even with npm pinned."
             exit 0
           fi
 

@@ -1003,6 +1003,51 @@ describe("logSafeRequest", () => {
     expect(blob).not.toContain("254712345678");
   });
 
+  it("does not pollute Object.prototype when an own __proto__ key is present", () => {
+    const hostile = JSON.parse('{"__proto__":{"polluted":"yes"},"remarks":"ok"}') as Record<string, unknown>;
+    const out = logSafeRequest(hostile);
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+    expect((out as { polluted?: unknown }).polluted).toBeUndefined();
+    expect(Object.getPrototypeOf(out)).toBe(Object.prototype);
+    expect(out["remarks"]).toBe("ok");
+    // The __proto__ key itself is preserved as an own data property (safely).
+    expect(Object.prototype.hasOwnProperty.call(out, "__proto__")).toBe(true);
+    const nested = logSafeRequest({ wrapper: JSON.parse('{"__proto__":{"polluted":"yes"}}') });
+    expect(({} as Record<string, unknown>)["polluted"]).toBeUndefined();
+    expect(Object.getPrototypeOf(nested["wrapper"])).toBe(Object.prototype);
+  });
+
+  it("does not throw when a property getter throws", () => {
+    const req = {
+      amount: 5,
+      get remarks(): string {
+        throw new Error("getter boom");
+      },
+      nested: {
+        get broken(): string {
+          throw new Error("nested getter boom");
+        },
+        ok: "fine",
+      },
+    };
+    let out: Record<string, unknown> | undefined;
+    expect(() => {
+      out = logSafeRequest(req);
+    }).not.toThrow();
+    expect(out?.["amount"]).toBe(5);
+    expect(out?.["remarks"]).toBe("[unreadable]");
+    expect((out?.["nested"] as Record<string, unknown>)["broken"]).toBe("[unreadable]");
+    expect((out?.["nested"] as Record<string, unknown>)["ok"]).toBe("fine");
+    // A throwing getter on a redacted field never even needs its value read.
+    const secretGetter = {
+      get securityCredential(): string {
+        throw new Error("secret getter boom");
+      },
+    };
+    expect(() => logSafeRequest(secretGetter)).not.toThrow();
+    expect(logSafeRequest(secretGetter)["securityCredential"]).toBe("[REDACTED]");
+  });
+
   it("breaks cycles without throwing and never mutates the caller's nested data", () => {
     const req: Record<string, unknown> = { amount: 1, nested: { securityCredential: "LIVE" } };
     req["self"] = req;

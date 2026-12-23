@@ -7,7 +7,7 @@
  *   export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=... \
  *          MPESA_INITIATOR_NAME=... MPESA_INITIATOR_PASSWORD=... \
  *          MPESA_CERT_PATH=/path/to/mpesa_public_cert.cer MPESA_TAX_PIN=...
- *   npx tsx examples/b2b_and_tax.ts
+ *   npx --yes tsx examples/b2b_and_tax.ts
  */
 import { readFileSync } from "node:fs";
 import {
@@ -17,7 +17,7 @@ import {
   logSafeRequest,
   securityCredential,
 } from "@mpesa-sdk/core";
-import { requiredEnv } from "./_env.js";
+import { environmentFromEnv, requiredEnv } from "./_env.js";
 import { reportAndExit } from "./_report_error.js";
 
 async function main(): Promise<void> {
@@ -25,6 +25,7 @@ async function main(): Promise<void> {
     consumerKey: requiredEnv("MPESA_CONSUMER_KEY"),
     consumerSecret: requiredEnv("MPESA_CONSUMER_SECRET"),
     shortcode: requiredEnv("MPESA_SHORTCODE"),
+    environment: environmentFromEnv(),
   });
   const client = new MpesaClient({ config: cfg, timeoutMs: 15_000 });
 

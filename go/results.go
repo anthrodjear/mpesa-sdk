@@ -50,17 +50,67 @@ type AsyncResultBody struct {
 	paramDupes int
 }
 
+// asyncResultScalars is the scalar-only decode shape for AsyncResultBody.
+// ResultParameters/ReferenceData are deliberately NOT fields: encoding/json
+// matches struct tags case-insensitively, so a "resultparameters" key would
+// otherwise populate (or fail on) the section instead of being treated as
+// absent, as Python/TS exact dict lookups do.
+type asyncResultScalars struct {
+	ResultType               FlexString `json:"ResultType"`
+	ResultCode               FlexString `json:"ResultCode"`
+	ResultDesc               string     `json:"ResultDesc"`
+	OriginatorConversationID string     `json:"OriginatorConversationID"`
+	ConversationID           string     `json:"ConversationID"`
+	TransactionID            string     `json:"TransactionID"`
+}
+
 // UnmarshalJSON decodes the wire shape and eagerly builds the flattened
-// parameter view. The alias avoids recursion and leaves paramsCache unset
-// until we assign it here; the typed fields keep their own decode hooks.
+// parameter view. Sections are decoded from an exact-case key probe only
+// (see asyncResultScalars) and the identity/result scalars are trimmed
+// (Python/TS coerce_str parity).
 func (r *AsyncResultBody) UnmarshalJSON(b []byte) error {
-	type plain AsyncResultBody
-	var p plain
-	if err := json.Unmarshal(b, &p); err != nil {
+	var s asyncResultScalars
+	if err := json.Unmarshal(b, &s); err != nil {
 		return err
 	}
-	capWireStrings(&p)
-	*r = AsyncResultBody(p)
+	out := AsyncResultBody{
+		ResultType: s.ResultType,
+		ResultCode: s.ResultCode,
+		ResultDesc: s.ResultDesc,
+
+		OriginatorConversationID: s.OriginatorConversationID,
+		ConversationID:           s.ConversationID,
+		TransactionID:            s.TransactionID,
+	}
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(b, &raw) == nil {
+		if paramsRaw, ok := raw["ResultParameters"]; ok && string(paramsRaw) != "null" {
+			var params ResultParameters
+			if err := json.Unmarshal(paramsRaw, &params); err != nil {
+				return err
+			}
+			out.ResultParameters = &params
+		}
+		if refRaw, ok := raw["ReferenceData"]; ok && string(refRaw) != "null" {
+			var ref ReferenceData
+			if err := json.Unmarshal(refRaw, &ref); err != nil {
+				return err
+			}
+			out.ReferenceData = &ref
+		}
+	}
+	// Scalar trim parity: Python coerce_str / TS coerceWireString trim these
+	// identity/result scalars at parse time (before the length cap, matching
+	// coerce_str's strip-then-cap order). Metadata/parameter VALUES are not
+	// trimmed here, so a padded TransactionAmount stays refused by the strict
+	// amount gate.
+	out.ResultCode = FlexString(strings.TrimSpace(out.ResultCode.String()))
+	out.ResultDesc = strings.TrimSpace(out.ResultDesc)
+	out.OriginatorConversationID = strings.TrimSpace(out.OriginatorConversationID)
+	out.ConversationID = strings.TrimSpace(out.ConversationID)
+	out.TransactionID = strings.TrimSpace(out.TransactionID)
+	capWireStrings(&out)
+	*r = out
 	r.paramsCache = buildParamsCache(r.ResultParameters)
 	r.paramDupes = countParamDuplicates(r.ResultParameters)
 	return nil
@@ -250,6 +300,28 @@ type ResultParameters struct {
 	ResultParameter []ResultParameter `json:"ResultParameter"`
 }
 
+// UnmarshalJSON decodes ResultParameters with the EXACT-CASE "ResultParameter"
+// key only. A case-variant list key is ignored (empty params) matching
+// Python/TS exact dict lookups; an exact-case non-list value (scalar/object)
+// is a loud shape error.
+func (p *ResultParameters) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	listRaw, ok := raw["ResultParameter"]
+	if !ok || string(listRaw) == "null" {
+		p.ResultParameter = nil
+		return nil
+	}
+	var items []ResultParameter
+	if err := json.Unmarshal(listRaw, &items); err != nil {
+		return fmt.Errorf("mpesa: unexpected AsyncResult shape: ResultParameter must be a list: %w", err)
+	}
+	p.ResultParameter = items
+	return nil
+}
+
 func (p ResultParameters) redactedParameters() string {
 	parts := make([]string, 0, len(p.ResultParameter))
 	for _, item := range p.ResultParameter {
@@ -278,6 +350,27 @@ type ResultParameter struct {
 	Value json.RawMessage `json:"Value,omitempty"`
 }
 
+// UnmarshalJSON decodes a parameter with the EXACT-CASE "Key"/"Value" keys
+// only, matching Python/TS exact lookups (a case-variant key leaves Key ""
+// and Value nil rather than populating the parameter).
+func (p *ResultParameter) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	p.Key = ""
+	p.Value = nil
+	if keyRaw, ok := raw["Key"]; ok {
+		if err := json.Unmarshal(keyRaw, &p.Key); err != nil {
+			return err
+		}
+	}
+	if valRaw, ok := raw["Value"]; ok {
+		p.Value = append(json.RawMessage(nil), valRaw...)
+	}
+	return nil
+}
+
 // redactedParameter scrubs both halves: the raw Value is the fmt-path twin
 // of Parameters() values (MSISDN/receipt carriers), so it must never print
 // verbatim.
@@ -302,25 +395,27 @@ type ReferenceData struct {
 }
 
 // UnmarshalJSON tolerates both observed Safaricom shapes: ReferenceItem as a
-// single object (b2c.md sample) or as a list.
+// single object (b2c.md sample) or as a list. The section key is matched
+// EXACT-CASE: a case-variant "referenceitem" key is treated as absent (empty
+// list), matching Python/TS exact dict lookups.
 func (rd *ReferenceData) UnmarshalJSON(b []byte) error {
-	var probe struct {
-		ReferenceItem json.RawMessage `json:"ReferenceItem"`
-	}
-	if err := json.Unmarshal(b, &probe); err != nil {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
-	if len(probe.ReferenceItem) == 0 || string(probe.ReferenceItem) == "null" {
+	itemRaw, ok := raw["ReferenceItem"]
+	if !ok || len(itemRaw) == 0 || string(itemRaw) == "null" {
+		rd.ReferenceItem = nil
 		return nil
 	}
 	var single ReferenceItem
-	if err := json.Unmarshal(probe.ReferenceItem, &single); err == nil {
+	if err := json.Unmarshal(itemRaw, &single); err == nil {
 		rd.ReferenceItem = []ReferenceItem{single}
 		return nil
 	}
 	var many []ReferenceItem
-	if err := json.Unmarshal(probe.ReferenceItem, &many); err != nil {
-		return err
+	if err := json.Unmarshal(itemRaw, &many); err != nil {
+		return fmt.Errorf("mpesa: unexpected AsyncResult shape: ReferenceItem must be a list or object: %w", err)
 	}
 	rd.ReferenceItem = many
 	return nil
@@ -371,24 +466,28 @@ func (ri ReferenceItem) LogSafe() map[string]any {
 // UnmarshalJSON coerces a numeric/boolean echoed Value to its wire text,
 // matching Python's coerce_str and TypeScript's coerceWireString. Without it
 // a single numeric Value fails the whole AsyncResultBody decode and drops
-// ResultCode/TransactionID along with the optional reference data.
+// ResultCode/TransactionID along with the optional reference data. Keys are
+// matched EXACT-CASE ("Key"/"Value"), matching Python/TS exact lookups.
 func (ri *ReferenceItem) UnmarshalJSON(b []byte) error {
-	var probe struct {
-		Key   string          `json:"Key"`
-		Value json.RawMessage `json:"Value"`
-	}
-	if err := json.Unmarshal(b, &probe); err != nil {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
 	}
-	ri.Key = probe.Key
-	if len(probe.Value) == 0 || string(probe.Value) == "null" {
+	ri.Key = ""
+	if keyRaw, ok := raw["Key"]; ok {
+		if err := json.Unmarshal(keyRaw, &ri.Key); err != nil {
+			return err
+		}
+	}
+	valRaw := raw["Value"]
+	if len(valRaw) == 0 || string(valRaw) == "null" {
 		ri.Value = ""
 		return nil
 	}
 	var fs FlexString
-	if err := json.Unmarshal(probe.Value, &fs); err != nil {
+	if err := json.Unmarshal(valRaw, &fs); err != nil {
 		// Same fallback as buildParamsCache: keep the raw wire text.
-		ri.Value = string(probe.Value)
+		ri.Value = string(valRaw)
 		return nil
 	}
 	ri.Value = fs.String()

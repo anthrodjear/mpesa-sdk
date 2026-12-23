@@ -29,8 +29,16 @@
  * const order = repo.byCheckout(result.CheckoutRequestID); // dedup FIRST
  * if (order === undefined) return ack();                   // unknown: ACK, ignore
  * if (result.classify() === ResultClass.SUCCESS) {         // HINT only —
+ *   // Stored-amount gate BEFORE trusting any advisory receipt/amount: a
+ *   // duplicated or forged amount must never reach settlement.
+ *   if (!result.amountMatches(order.amount)) return markPendingReconcile(order);
  *   const resp = await client.stkQuery({ checkoutRequestID: result.CheckoutRequestID });
- *   if (resp.ResultCode === "0") settle(order, result.mpesaReceiptNumber() ?? "", result.amount() ?? 0);
+ *   if (resp.ResultCode === "0") {
+ *     // The QUERY ResultCode is the authoritative verdict; STK Query echoes
+ *     // no receipt, so the typed callback accessor supplies it (the
+ *     // amountMatches gate above already checked the stored amount).
+ *     settle(order, result.mpesaReceiptNumber(), order.amount);
+ *   }
  * } else {
  *   markPendingReconcile(order); // stkQuery decides; never refund on a hit
  * }
@@ -38,10 +46,10 @@
  * @packageDocumentation
  */
 
-import { MetadataMap } from "./types.js";
+import { MetadataMap, capScalarValue, emitSecurityEvent } from "./types.js";
 import { coerceAmount, coerceWireInt, coerceWireString } from "./coercion.js";
 import { ResultClass, classifyResultCode } from "./classification.js";
-import { MpesaDecodeError, scrubRenderText } from "./errors.js";
+import { MpesaDecodeError, scrubRenderText, stripLeadingBom } from "./errors.js";
 import { bodyTooLargeError } from "./_bounded-read.js";
 import type { MetadataItem } from "./types.js";
 
@@ -73,7 +81,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  */
 function itemName(value: unknown): string {
   if (value === null || value === undefined) return "";
-  if (typeof value === "string") return value;
+  if (typeof value === "string") return capScalarValue(value) as string;
   if (typeof value === "number") return Number.isFinite(value) ? String(value) : "";
   if (typeof value === "boolean") return value ? "true" : "false";
   return "";
@@ -101,6 +109,27 @@ function phoneNumberFrom(value: unknown): string | null {
 }
 
 /**
+ * Private callback storage held in a module-level WeakMap (Config secret
+ * pattern) — never as own properties. `{ ...cb }`, `JSON.stringify(cb)` and
+ * `util.inspect(cb, { customInspect: false, showHidden: true })` therefore
+ * reveal no `_items` / `_metadata` carrying the payer MSISDN or receipt.
+ */
+interface StkCallbackStore {
+  items: readonly MetadataItem[];
+  metadata: MetadataMap | null;
+}
+
+const STK_CALLBACK_STORE = new WeakMap<StkCallback, StkCallbackStore>();
+
+function callbackStoreOf(cb: StkCallback): StkCallbackStore {
+  const store = STK_CALLBACK_STORE.get(cb);
+  if (store === undefined) {
+    throw new Error("mpesa: internal error: StkCallback storage not initialized");
+  }
+  return store;
+}
+
+/**
  * A parsed STK Push callback outcome: the four wire scalars (normalized to
  * strings) plus first-wins metadata accessors. Immutable — construct via
  * {@link StkCallback.parse} or {@link parseSTKCallback}.
@@ -108,6 +137,12 @@ function phoneNumberFrom(value: unknown): string | null {
  * The accessors tolerate the ABSENT `CallbackMetadata` Safaricom sends on
  * failures: every getter returns null/empty rather than throwing, and
  * {@link StkCallback.classify} is the only decision-grade signal.
+ *
+ * WeakMap-backed metadata/items (and the prototype accessors over them) are
+ * non-enumerable and are not own properties. `structuredClone(cb)` copies
+ * only the own scalar fields and drops the metadata store (the payer MSISDN
+ * and receipt) — a deliberate PII trade-off, not a bug; re-parse the raw body
+ * instead of cloning if a full copy is needed.
  */
 export class StkCallback {
   /** Gateway merchant request id (echo of the push request). */
@@ -118,10 +153,6 @@ export class StkCallback {
   readonly ResultCode: string;
   /** Gateway result description. */
   readonly ResultDesc: string;
-  /** Raw metadata items, duplicates included, order preserved. */
-  private readonly _items: readonly MetadataItem[];
-  /** Lazily-built first-wins metadata map (one pass, O(1) per getter). */
-  private _metadata: MetadataMap | null = null;
 
   /**
    * @param init - Pre-normalized fields (see {@link StkCallback.parse}).
@@ -137,7 +168,13 @@ export class StkCallback {
     this.CheckoutRequestID = init.checkoutRequestID;
     this.ResultCode = init.resultCode;
     this.ResultDesc = init.resultDesc;
-    this._items = init.items;
+    // Raw metadata items live in the module-level WeakMap, NOT as own props.
+    // Each item and the array are copied/frozen so items()/metadata() cannot
+    // mutate the parsed result.
+    STK_CALLBACK_STORE.set(this, {
+      items: Object.freeze(init.items.map((item) => Object.freeze({ ...item }))),
+      metadata: null,
+    });
   }
 
   /**
@@ -199,9 +236,10 @@ export class StkCallback {
         items.push({
           Name: itemName(entry["Name"]),
           // A missing Value is explicit absence (null), never a fake
-          // zero — Python `entry.get("Value")` parity.
+          // zero — Python `entry.get("Value")` parity. String values join
+          // the shared 4096-char scalar cap (Go/Python parity).
           Value: Object.prototype.hasOwnProperty.call(entry, "Value")
-            ? entry["Value"]
+            ? capScalarValue(entry["Value"])
             : null,
         });
       }
@@ -220,21 +258,24 @@ export class StkCallback {
    * @returns The raw metadata items (duplicates included, order preserved).
    */
   items(): readonly MetadataItem[] {
-    return this._items;
+    return callbackStoreOf(this).items;
   }
 
   /**
    * First-wins metadata map (Go `MetadataMap()` / Python `metadata()`
    * parity). Absent metadata yields an empty map; duplicate names keep
    * the FIRST value — count losses with {@link StkCallback.duplicateKeys}.
+   * The returned map is an immutable view (mutating it cannot alter
+   * {@link StkCallback.amount} / {@link StkCallback.amountMatches}).
    *
    * @returns The flattened metadata map.
    */
   metadata(): MetadataMap {
-    if (this._metadata === null) {
-      this._metadata = new MetadataMap(this._items);
+    const store = callbackStoreOf(this);
+    if (store.metadata === null) {
+      store.metadata = new MetadataMap(store.items, { frozen: true });
     }
-    return this._metadata;
+    return store.metadata;
   }
 
   /**
@@ -315,10 +356,11 @@ export class StkCallback {
   // ── PII-safe rendering (whitelist, never a blacklist) ──────────────────
   //
   // Callback metadata carries the payer MSISDN (`PhoneNumber`) and the
-  // M-Pesa receipt (`MpesaReceiptNumber`). `console.log(result)` /
-  // `JSON.stringify(result)` would otherwise walk `_items` / `_metadata`
-  // and print both into a log sink. Only non-PII wire scalars are exposed.
-  // The typed accessors above remain the only route to advisory PII.
+  // M-Pesa receipt (`MpesaReceiptNumber`). Raw items now live in a
+  // module-level WeakMap (see STK_CALLBACK_STORE), so spread /
+  // JSON.stringify / inspect(customInspect:false) cannot reach them; only
+  // non-PII wire scalars are exposed in renderings. The typed accessors
+  // above remain the only route to advisory PII.
 
   /**
    * Log-safe, PII-free object for structured logging. Every whitelisted
@@ -398,22 +440,38 @@ export function parseSTKCallback(raw: string | Uint8Array): StkCallback {
     // `catch (e instanceof MpesaError)` sees the cap like any other
     // failure mode — the same taxonomy as the auth/client transport caps.
     // Label "callback body" preserves the historic message text.
-    throw bodyTooLargeError("callback body", MAX_CALLBACK_BODY_BYTES);
+    emitSecurityEvent("oversize_rejected", {
+      service: "callback", outcome: "rejected", statusCode: 413,
+    });
+    throw bodyTooLargeError("callback body", MAX_CALLBACK_BODY_BYTES, byteLen);
   }
-  const text =
+  // ignoreBOM: true keeps the BOM in the decoded text so string and bytes
+  // paths share the same single-leading-BOM strip below (consistent rule).
+  const text = stripLeadingBom(
     typeof raw === "string"
       ? raw
-      : new TextDecoder("utf-8", { fatal: false }).decode(raw);
+      : new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(raw),
+  );
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch (err) {
     const reason = err instanceof Error ? err.name : "SyntaxError";
+    emitSecurityEvent("callback_parse_rejected", {
+      service: "callback", outcome: "rejected",
+    });
     throw new MpesaDecodeError(
       `mpesa: unparseable callback body (${reason})`,
     );
   }
-  // Arrays/scalars fail the plain-object guard inside parse() as shape
-  // errors — never a TypeError on a property read.
-  return StkCallback.parse(parsed);
+  try {
+    // Arrays/scalars fail the plain-object guard inside parse() as shape
+    // errors — never a TypeError on a property read.
+    return StkCallback.parse(parsed);
+  } catch (err) {
+    emitSecurityEvent("callback_parse_rejected", {
+      service: "callback", outcome: "rejected",
+    });
+    throw err;
+  }
 }

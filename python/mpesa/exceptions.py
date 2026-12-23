@@ -78,11 +78,12 @@ def _sanitize(value: str, limit: int = _MAX_FIELD_CHARS) -> str:
 
 
 def _scrub_optional(value: str | None) -> str | None:
-    """Scrub an optional member for RENDERING (never mutate the attribute).
+    """Scrub an optional error-envelope member (None stays None).
 
-    The retry probe keys on ``error_code`` and operators keep ``request_id``
-    as a trace handle, so the public attributes stay verbatim. Only the text
-    copies that land in ``args``/``__str__`` are masked.
+    Used BOTH when storing ``request_id``/``error_code``/``error_message``
+    and for the text copies rendered in ``args``/``__str__``. gateway dotted
+    codes such as ``401.003.01`` are not PII-shaped and pass through
+    unchanged, so the 401 retry probe still matches.
     """
     return scrub_text(value) if value is not None else None
 
@@ -205,25 +206,27 @@ class MpesaError(Exception):
     def __init__(self, status_code: int, request_id: str | None = None,
                  error_code: str | None = None,
                  error_message: str | None = None) -> None:
-        """Store the four attributes verbatim; scrub only their RENDERED copies.
+        """Store the four attributes SCRUBBED (PII-masked) from the start.
 
         A gateway often echoes the caller's MSISDN/receipt inside
         ``errorMessage`` -- but it can also put one in ``requestId`` or
         ``errorCode``. This object is rendered by every ``logger.exception``
-        on the call path (``str(exc)``) and by traceback printers (``args``),
-        so ALL interpolated copies must be masked. The public attributes
-        stay raw: the 401 retry probe keys on ``error_code`` and operators
-        keep ``request_id`` as a trace handle. Redaction is idempotent.
+        on the call path (``str(exc)``), by traceback printers (``args``),
+        and its public attributes are read straight into structured logs and
+        APM spans, so ALL FOUR fields are scrubbed BEFORE storage. Masking
+        only the rendered copies left ``exc.request_id``/``exc.error_code``
+        holding raw PII. The gateway's dotted code ``401.003.01`` is not
+        PII-shaped and passes through unchanged, so the 401 retry probe
+        keeps matching. Redaction is idempotent.
         """
         self.status_code = status_code
-        self.request_id = request_id
-        self.error_code = error_code
-        self.error_message = (scrub_text(error_message)
-                              if error_message is not None else None)
+        self.request_id = _scrub_optional(request_id)
+        self.error_code = _scrub_optional(error_code)
+        self.error_message = _scrub_optional(error_message)
         super().__init__(
             status_code,
-            _scrub_optional(request_id),
-            _scrub_optional(error_code),
+            self.request_id,
+            self.error_code,
             self.error_message,
         )
 
@@ -234,8 +237,9 @@ class MpesaError(Exception):
             scrubbed = scrub_text(self.error_message)
             if scrubbed:
                 parts.append(scrubbed)
-        # Public attributes stay raw for callers; only these text copies are
-        # masked, so a PII-shaped code/id cannot reach a log via str(exc).
+        # Attributes are already scrubbed at construction; these rendered
+        # copies are re-scrubbed (idempotent) in case a caller mutated the
+        # public attribute afterwards.
         code = _scrub_optional(self.error_code)
         if code:
             parts.append(f"[{code}]")
@@ -279,12 +283,12 @@ class MpesaError(Exception):
             parsed = None
         if isinstance(parsed, dict):
             for key in raw:
-                raw[key] = _envelope_value(parsed.get(key))
+                raw[key] = _sanitize(_envelope_value(parsed.get(key)))
         err = cls(
             status_code=status_code,
-            request_id=_sanitize(raw["requestId"]) or None,
-            error_code=_sanitize(raw["errorCode"]) or None,
-            error_message=_sanitize(raw["errorMessage"]) or None,
+            request_id=raw["requestId"] or None,
+            error_code=raw["errorCode"] or None,
+            error_message=raw["errorMessage"] or None,
         )
         if not any(raw.values()):
             err.error_message = _UNPARSEABLE_MESSAGE

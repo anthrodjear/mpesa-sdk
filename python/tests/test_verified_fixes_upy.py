@@ -244,8 +244,11 @@ def test_business_leg_strips_request_response_before_reraise():
     stub = _RaisingSession()
     client._session = stub  # type: ignore[assignment]
     with pytest.raises(requests.exceptions.ConnectionError) as excinfo:
+        # pre_dispatch=True: this direct _send stands in for a FIRST
+        # attempt (the signature default False is the 401-retry-leg-safe
+        # spelling, where nothing is tagged -- see _post_model).
         client._send("tok", "POST", "/mpesa/stkpush/v1/processrequest",
-                     {}, None)
+                     {}, None, pre_dispatch=True)
     assert excinfo.value.request is None
     assert excinfo.value.response is None
     assert _not_dispatched(excinfo.value) is True

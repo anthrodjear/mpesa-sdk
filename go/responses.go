@@ -23,6 +23,29 @@ type STKPushResponse struct {
 	CustomerMessage     string     `json:"CustomerMessage"`
 }
 
+// normalizeACKCode trims a decoded status code at the ACK decode boundary.
+// Python's coerce_str and TypeScript's coerceWireString both trim, so a
+// padded wire value (" 0 ") must classify and accept identically in Go.
+func normalizeACKCode(code FlexString) FlexString {
+	return FlexString(strings.TrimSpace(code.String()))
+}
+
+// UnmarshalJSON decodes the ACK and normalizes the trimmed ResponseCode and
+// identity fields (Python coerce_str / TypeScript coerceWireString parity).
+func (r *STKPushResponse) UnmarshalJSON(b []byte) error {
+	type plain STKPushResponse
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	r.MerchantRequestID = strings.TrimSpace(p.MerchantRequestID)
+	r.CheckoutRequestID = strings.TrimSpace(p.CheckoutRequestID)
+	r.ResponseCode = normalizeACKCode(p.ResponseCode)
+	r.ResponseDescription = p.ResponseDescription
+	r.CustomerMessage = p.CustomerMessage
+	return nil
+}
+
 // IsAccepted reports whether Daraja acknowledged the push (ResponseCode "0").
 // Acceptance is NOT payment confirmation — settle only via callback or query.
 func (r STKPushResponse) IsAccepted() bool { return r.ResponseCode == "0" }
@@ -64,6 +87,23 @@ type STKQueryResponse struct {
 	ResultDesc          string     `json:"ResultDesc"`
 }
 
+// UnmarshalJSON decodes the query response and normalizes the trimmed
+// ResponseCode and ResultCode (Python/TS trim parity).
+func (r *STKQueryResponse) UnmarshalJSON(b []byte) error {
+	type plain STKQueryResponse
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	r.ResponseCode = normalizeACKCode(p.ResponseCode)
+	r.ResponseDescription = p.ResponseDescription
+	r.MerchantRequestID = strings.TrimSpace(p.MerchantRequestID)
+	r.CheckoutRequestID = strings.TrimSpace(p.CheckoutRequestID)
+	r.ResultCode = normalizeACKCode(p.ResultCode)
+	r.ResultDesc = p.ResultDesc
+	return nil
+}
+
 func (r STKQueryResponse) redactedACK() string {
 	return fmt.Sprintf("STKQueryResponse{ResponseCode:%q ResponseDescription:%q MerchantRequestID:%q CheckoutRequestID:%q ResultCode:%q ResultDesc:%q}",
 		scrubPII(r.ResponseCode.String()), scrubPII(r.ResponseDescription),
@@ -100,6 +140,20 @@ type ConversationResponse struct {
 // B2CResponse aliases the shared ACK shape returned by B2CPayout.
 type B2CResponse = ConversationResponse
 
+// UnmarshalJSON decodes the ACK and normalizes the trimmed ResponseCode.
+func (r *ConversationResponse) UnmarshalJSON(b []byte) error {
+	type plain ConversationResponse
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	r.OriginatorConversationID = strings.TrimSpace(p.OriginatorConversationID)
+	r.ConversationID = strings.TrimSpace(p.ConversationID)
+	r.ResponseCode = normalizeACKCode(p.ResponseCode)
+	r.ResponseDescription = p.ResponseDescription
+	return nil
+}
+
 func (r ConversationResponse) redactedACK() string {
 	return fmt.Sprintf("ConversationResponse{OriginatorConversationID:%q ConversationID:%q ResponseCode:%q ResponseDescription:%q}",
 		scrubPII(r.OriginatorConversationID), scrubPII(r.ConversationID),
@@ -129,6 +183,19 @@ type C2BAckResponse struct {
 	ResponseDescription      string     `json:"ResponseDescription"`
 }
 
+// UnmarshalJSON decodes the ACK and normalizes the trimmed ResponseCode.
+func (r *C2BAckResponse) UnmarshalJSON(b []byte) error {
+	type plain C2BAckResponse
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	r.OriginatorConversationID = strings.TrimSpace(p.OriginatorConversationID)
+	r.ResponseCode = normalizeACKCode(p.ResponseCode)
+	r.ResponseDescription = p.ResponseDescription
+	return nil
+}
+
 func (r C2BAckResponse) redactedACK() string {
 	return fmt.Sprintf("C2BAckResponse{OriginatorConversationID:%q ResponseCode:%q ResponseDescription:%q}",
 		scrubPII(r.OriginatorConversationID), scrubPII(r.ResponseCode.String()), scrubPII(r.ResponseDescription))
@@ -155,6 +222,21 @@ type QRCodeResponse struct {
 	RequestID           string     `json:"RequestID"`
 	ResponseDescription string     `json:"ResponseDescription"`
 	QRCode              string     `json:"QRCode"`
+}
+
+// UnmarshalJSON decodes the ACK and normalizes the trimmed ResponseCode
+// (Python/TS coerce_str trim parity; the payload QRCode stays verbatim).
+func (r *QRCodeResponse) UnmarshalJSON(b []byte) error {
+	type plain QRCodeResponse
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	r.ResponseCode = normalizeACKCode(p.ResponseCode)
+	r.RequestID = strings.TrimSpace(p.RequestID)
+	r.ResponseDescription = p.ResponseDescription
+	r.QRCode = p.QRCode
+	return nil
 }
 
 // redactedACK never renders the QRCode payload (an opaque, potentially
@@ -202,6 +284,21 @@ type BillAckResponse struct {
 	// BillRefNumber echoes the bill reference when the gateway returns it;
 	// absent from some ACKs, so it must never be treated as required.
 	BillRefNumber string `json:"BillRefNumber"`
+}
+
+// UnmarshalJSON decodes the ACK and normalizes the trimmed ResponseCode.
+func (r *BillAckResponse) UnmarshalJSON(b []byte) error {
+	type plain BillAckResponse
+	var p plain
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	r.ResponseCode = normalizeACKCode(p.ResponseCode)
+	r.ResponseDescription = p.ResponseDescription
+	r.ConversationID = strings.TrimSpace(p.ConversationID)
+	r.OriginatorConversationID = strings.TrimSpace(p.OriginatorConversationID)
+	r.BillRefNumber = p.BillRefNumber
+	return nil
 }
 
 func (r BillAckResponse) redactedACK() string {

@@ -115,6 +115,79 @@ describe("parsed callback / response render hooks (whitelist)", () => {
     expect(res.transactionReceipt()).toBe(RECEIPT);
   });
 
+  it("spread, JSON.stringify and inspect(customInspect:false) reveal no PII fields", () => {
+    const cb = parseSTKCallback(STK_CALLBACK);
+    const asyncBody = {
+      Result: {
+        ResultType: 0, ResultCode: 0, ResultDesc: "ok",
+        OriginatorConversationID: "o-1", ConversationID: "c-1",
+        TransactionID: RECEIPT,
+        ResultParameters: { ResultParameter: [
+          { Key: "TransactionReceipt", Value: RECEIPT },
+          { Key: "PhoneNumber", Value: MSISDN },
+        ] },
+        ReferenceData: { ReferenceItem: [{ Key: "phone", Value: MSISDN }] },
+      },
+    };
+    const res = ParsedAsyncResult.parse(asyncBody);
+    const map = new MetadataMap([
+      { Name: "PhoneNumber", Value: MSISDN },
+      { Name: "MpesaReceiptNumber", Value: RECEIPT },
+    ]);
+    const renderings = [
+      JSON.stringify({ ...cb }),
+      inspect({ ...cb }, { customInspect: false, depth: 6, showHidden: true }),
+      JSON.stringify({ ...res }),
+      inspect({ ...res }, { customInspect: false, depth: 6, showHidden: true }),
+      JSON.stringify({ ...map }),
+      inspect({ ...map }, { customInspect: false, depth: 6, showHidden: true }),
+      inspect(cb, { customInspect: false, depth: 6, showHidden: true }),
+      inspect(res, { customInspect: false, depth: 6, showHidden: true }),
+      inspect(map, { customInspect: false, depth: 6, showHidden: true }),
+    ].join("\n");
+    expect(renderings).not.toContain(MSISDN);
+    expect(renderings).not.toContain(RECEIPT);
+    // No private storage field names leak as own enumerable properties.
+    for (const obj of [cb, res, map] as unknown as Array<Record<string, unknown>>) {
+      expect(Object.keys(obj)).not.toContain("_items");
+      expect(Object.keys(obj)).not.toContain("_metadata");
+      expect(Object.keys(obj)).not.toContain("_parameters");
+      expect(Object.keys(obj)).not.toContain("items");
+      expect(Object.keys(obj)).not.toContain("index");
+    }
+  });
+
+  it("mutating returned metadata/parameters cannot change the amount gate", () => {
+    const cb = parseSTKCallback(
+      `{"Body":{"stkCallback":{
+        "MerchantRequestID":"m-1","CheckoutRequestID":"ws_CO_1",
+        "ResultCode":0,"ResultDesc":"ok",
+        "CallbackMetadata":{"Item":[{"Name":"Amount","Value":100}]}
+      }}}`,
+    );
+    const md = cb.metadata();
+    (md as unknown as { set(k: string, v: unknown): void }).set("Amount", 9999);
+    expect(md.get("Amount")).toBe(100);
+    expect(cb.amount()).toBe(100);
+    expect(cb.amountMatches(100)).toBe(true);
+    expect(cb.amountMatches(9999)).toBe(false);
+    expect(cb.items()).toHaveLength(1);
+
+    const res = ParsedAsyncResult.parse({
+      Result: {
+        ResultType: 0, ResultCode: 0, ResultDesc: "ok",
+        OriginatorConversationID: "o-1", ConversationID: "c-1", TransactionID: "t-1",
+        ResultParameters: { ResultParameter: [{ Key: "TransactionAmount", Value: 100 }] },
+      },
+    });
+    const params = res.parameters();
+    (params as unknown as { set(k: string, v: unknown): void }).set("TransactionAmount", 9999);
+    expect(params.get("TransactionAmount")).toBe(100);
+    expect(res.amount()).toBe(100);
+    expect(res.amountMatches(100)).toBe(true);
+    expect(res.amountMatches(9999)).toBe(false);
+  });
+
   it("MetadataMap renderings are key-only — values are never printed", () => {
     const map = new MetadataMap([
       { Name: "PhoneNumber", Value: MSISDN },

@@ -247,8 +247,11 @@ describe("contract fixtures", () => {
           expect(segments.length).toBe(requireExpect(c, "segments"));
           // The skipped counter is Go/Python-only: parseBalanceSegments
           // returns ONLY the kept rows, so "skipped" is not observable
-          // here. A regression that dropped every row would still satisfy
-          // this assertion — the count is pinned by the other two engines.
+          // here. Guard against a parser that always returns []: every
+          // balance fixture body carries at least one `|`-delimited row, and
+          // a sane row with the same shape must parse to a segment.
+          expect(body.text.split("&").some((row) => row.includes("|"))).toBe(true);
+          expect(parseBalanceSegments("Acct|KES|100|0|0|0")).toHaveLength(1);
           break;
         }
         case "error_envelope": {

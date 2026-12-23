@@ -24,17 +24,25 @@ from mpesa import (
 
 def main() -> None:
     # 1. Build config from environment variables.
-    cfg = Config(
-        consumer_key=os.environ["MPESA_CONSUMER_KEY"],
-        consumer_secret=os.environ["MPESA_CONSUMER_SECRET"],
-        shortcode=os.environ["MPESA_SHORTCODE"],
-        passkey=os.environ["MPESA_PASSKEY"],
-        environment=Environment.from_config(
-            os.environ.get("MPESA_ENVIRONMENT")),  # sandbox default; "production"/"prod"
-        timeout_seconds=30.0,  # default ceiling per request
-    )
+    try:
+        cfg = Config(
+            consumer_key=os.environ["MPESA_CONSUMER_KEY"],
+            consumer_secret=os.environ["MPESA_CONSUMER_SECRET"],
+            shortcode=os.environ["MPESA_SHORTCODE"],
+            passkey=os.environ["MPESA_PASSKEY"],
+            environment=Environment.from_config(
+                (os.environ.get("MPESA_ENVIRONMENT") or "").strip() or None),
+            timeout_seconds=30.0,  # default ceiling per request
+        )
+    except KeyError as exc:
+        print(f"\n✗ missing env var {exc} — check MPESA_* configuration",
+              file=sys.stderr)
+        sys.exit(1)
+    except ValueError as exc:
+        print(f"\n✗ Config/validation error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
-    # 2. Create a client (shares the underlying requests.Session).
+    # 2. Create a client; close it in finally so the session is released.
     client = MpesaClient(cfg)
 
     try:
@@ -66,10 +74,9 @@ def main() -> None:
                   f"{resp.response_description}")
 
     except MpesaError as exc:
-        # str(exc) only: it is the scrubbed render. The raw error_code /
-        # request_id attributes are deliberately NOT printed -- they stay
-        # verbatim for the retry probe/trace join, so a gateway echo of a
-        # payer number there would leak straight into this log line.
+        # str(exc) is the scrubbed render; the error_code / request_id
+        # attributes are scrubbed at construction too, but print str(exc)
+        # only -- the safe render never echoes gateway PII.
         print(f"\n✗ Daraja error: {exc}", file=sys.stderr)
         sys.exit(1)
     except ValueError as exc:
@@ -78,6 +85,8 @@ def main() -> None:
         print(f"\n✗ Config/validation error: {exc}", file=sys.stderr)
         print("  check your MPESA_* env vars and limits config", file=sys.stderr)
         sys.exit(1)
+    finally:
+        client.close()
 
 
 if __name__ == "__main__":

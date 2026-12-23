@@ -7,7 +7,7 @@
  *          MPESA_INITIATOR_NAME=... MPESA_INITIATOR_PASSWORD=... \
  *          MPESA_CERT_PATH=/path/to/mpesa_public_cert.cer \
  *          MPESA_RECIPIENT_MSISDN=2547XXXXXXXX
- *   npx tsx examples/b2c_payout.ts
+ *   npx --yes tsx examples/b2c_payout.ts
  *
  * The recipient MSISDN is PII: supplied at runtime, never hard-coded here.
  */
@@ -19,7 +19,7 @@ import {
   logSafeRequest,
   securityCredential,
 } from "@mpesa-sdk/core";
-import { requiredEnv } from "./_env.js";
+import { environmentFromEnv, requiredEnv } from "./_env.js";
 import { reportAndExit } from "./_report_error.js";
 
 async function main(): Promise<void> {
@@ -28,6 +28,7 @@ async function main(): Promise<void> {
     consumerKey: requiredEnv("MPESA_CONSUMER_KEY"),
     consumerSecret: requiredEnv("MPESA_CONSUMER_SECRET"),
     shortcode: requiredEnv("MPESA_SHORTCODE"),
+    environment: environmentFromEnv(),
   });
   // TS keeps its timeout knob on the client, not on Config.
   const client = new MpesaClient({ config: cfg, timeoutMs: 15_000 });

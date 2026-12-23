@@ -52,12 +52,12 @@ MPESA_ENVIRONMENT=sandbox
 
 #### Choosing the environment
 
-The one knob whose accepted values differ per engine — check your language before setting `prod`:
+All three env loaders accept the same values for `MPESA_ENVIRONMENT` (`sandbox`, `production` or `prod`, trimmed and case-insensitive). What differs is **where** the variable is read: Go's manual `Config` ignores it (use `ConfigFromEnv()` / `NewClientFromEnv()`), and an explicit blank **argument** to Python `Environment.from_config("")` or TypeScript `fromEnv("")` raises instead of defaulting to sandbox:
 
 | Engine | Accepted `MPESA_ENVIRONMENT` values | Where it is read |
 |--------|-------------------------------------|------------------|
-| Go | `sandbox` · `production` · `prod`, read by `NewClientFromEnv()`; manual `Config.Environment` still works | `Config.Environment` |
-| Python | `sandbox` · `production` · `prod` (any case, trimmed) | `Environment.from_config` |
+| Go | `sandbox` · `production` · `prod` (trimmed, lowercased); manual `Config.Environment` ignores the environment entirely | `ConfigFromEnv()` / `NewClientFromEnv()` |
+| Python | `sandbox` · `production` · `prod` (any case, trimmed); explicit `Environment.from_config("")` raises | `Environment.from_config` / `MpesaClient.from_env` |
 | TypeScript | `sandbox` · `production` · `prod` (trimmed, lowercased); anything else throws `ConfigError`. Unset (or blank) env var = sandbox; an explicit blank **argument** is rejected | `MpesaClient.fromEnv()` |
 
 Request timeouts are owned by the client object, not by an environment variable: Go sets
@@ -71,13 +71,13 @@ Python instead **fails fast at build time**: a non-numeric, non-finite or non-po
 An empty `MPESA_ENVIRONMENT` (unset, or set to `""`) means **sandbox** in all three engines:
 Go `ConfigFromEnv` maps `""` to `Sandbox`, Python `MpesaClient.from_env` maps an empty
 variable to unset before `Environment.from_config`, and TypeScript `MpesaClient.fromEnv`
-treats a blank value as sandbox. Go now trims and lowercases the variable (`NewClientFromEnv`),
+treats a blank value as sandbox. Go trims and lowercases the variable (`ConfigFromEnv` / `NewClientFromEnv`),
 Python treats empty-after-strip as unset, and TypeScript trims/lowercases too — so
 `sandbox`, `production` and `prod` work in all three engines regardless of case or padding.
 Explicit **arguments** are never defaulted: Python `Environment.from_config("")` and
 TypeScript `fromEnv("")` both raise.
 
-Credentials never leak through text rendering: `repr()`/`log_safe()` (Python), `GoString`/`Format` (Go), and `toString()`/`toJSON()`/`logSafe()` (TypeScript) all redact secrets — `consumerSecret`/`passkey` are omitted entirely in all three engines. The `consumerKey` mask keeps first-4/last-4 **anchors** for long keys, but short values render differently per engine: Go emits `""` for an empty value, a fixed `"****"` for 1–8 runes and `first4…last4` (U+2026) for 9+ (`go/config.go` `maskCredential`); Python keeps a same-length `"*"` run for 1–7 characters, `"****"` at exactly 8 and `first4…last4` for 9+ (`python/mpesa/config.py` `_mask_credential`); TypeScript emits a fixed `"****"` for ≤ 8 characters and ASCII `first4...last4` for 9+ (`typescript/src/config.ts`). No engine ever renders the raw key. Log configs freely — but only via those accessors. All three engines now ship a one-call env loader: `MpesaClient.fromEnv()` (TypeScript), `MpesaClient.from_env()` (Python) and `mpesa.NewClientFromEnv()` (Go). Each hard-requires only `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET`, naming a missing (or whitespace-only) variable in its error; `MPESA_SHORTCODE` and `MPESA_PASSKEY` are optional and are enforced lazily by the endpoints that need them (field-specific errors). The manual `Config` path remains available in every engine.
+Credentials never leak through text rendering: `repr()`/`log_safe()` (Python), `GoString`/`Format` (Go), and `toString()`/`toJSON()`/`logSafe()` (TypeScript) all redact secrets — `consumerSecret`/`passkey` are omitted entirely in all three engines. The `consumerKey` mask keeps first-4/last-4 **anchors** for long keys, but short values render differently per engine: Go emits `""` for an empty value, a fixed `"****"` for 1–8 runes and `first4…last4` (U+2026) for 9+ (`go/config.go` `maskCredential`); Python keeps a same-length `"*"` run for 1–7 characters, `"****"` at exactly 8 and `first4…last4` for 9+ (`python/mpesa/config.py` `_mask_credential`); TypeScript emits a fixed `"****"` for ≤ 8 characters and ASCII `first4...last4` for 9+ (`typescript/src/config.ts`). No engine ever renders the raw key. Log configs freely — but only via those accessors. All three engines now ship a one-call env loader: `MpesaClient.fromEnv()` (TypeScript), `MpesaClient.from_env()` (Python) and `mpesa.NewClientFromEnv()` (Go; `mpesa.ConfigFromEnv()` returns the same loader as a `Config`). Each hard-requires only `MPESA_CONSUMER_KEY` and `MPESA_CONSUMER_SECRET`, naming a missing (or whitespace-only) variable in its error; `MPESA_SHORTCODE` and `MPESA_PASSKEY` are optional and are enforced lazily by the endpoints that need them (field-specific errors). The manual `Config` path remains available in every engine; it does not apply the env loader's trimming (Python's `MpesaClient` constructor still rejects whitespace-only credentials; Go and TypeScript manual `Config` validation only require non-empty values).
 
 ### Transaction limits
 
@@ -85,7 +85,7 @@ Every engine now enforces per-transaction amount ceilings client-side (opt-in pe
 
 ## Quick start
 
-Every snippet below is complete enough to run — fill the env vars first.
+The three Quick-start snippets are complete once you fill the env vars. Later Usage-guide snippets are illustrative fragments that reuse the quick-start `client` (and, in Go, `ctx`, or app objects such as `order`/`settle`/`repo`) unless the snippet shows its own setup; imports needed by a fragment are shown when cheap to include.
 
 > ⚠️ **Accepted ≠ paid.** `ResponseCode "0"` means Daraja queued the prompt; the customer's PIN settles it. The verdict arrives on your callback URL (or via STK Query) — never treat the push ack as a payment.
 
@@ -106,7 +106,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	resp, err := client.STKPush(context.Background(), mpesa.STKPushRequest{
+	ctx := context.Background()
+	resp, err := client.STKPush(ctx, mpesa.STKPushRequest{
 		TransactionType: mpesa.TransactionTypePayBillOnline, Amount: 100,
 		PartyA: "254712345678", PhoneNumber: "254712345678",
 		CallBackURL:      "https://example.com/stk/callback",
@@ -420,6 +421,8 @@ The sync reply is only a **queue ack**. The verdict arrives later as a `{"Result
 **The `{"Result": {…}}` wrapper is mandatory.** TypeScript (`parseAsyncResultBody` / `parseAsyncResult` / `parseAsyncResultJson`, `typescript/src/types.ts`) and Python (`AsyncResult.from_json`, `python/mpesa/results.py`) reject a **flat, unwrapped** `{ResultCode, ResultDesc}` body outright — a forged two-field POST never survives structural validation. Go's entry point is the 1 MiB-capped `mpesa.ParseAsyncResultBody` (`go/results.go`), which requires the `Result` wrapper **before** unmarshal and rejects a flat body outright — the same fail-closed shape in every engine:
 
 ```python
+from mpesa import AsyncResult, ResultClass, parse_balance_segments
+
 result = AsyncResult.from_json(raw_body)
 if result.classify() is ResultClass.SUCCESS:
     receipt = result.transaction_receipt()      # typed accessor
@@ -455,7 +458,7 @@ if (result.classify() === ResultClass.SUCCESS) {
 }
 ```
 
-Malformed bodies raise a typed `MpesaDecodeError` (never a raw `SyntaxError`/`TypeError`). Raw-body entry points cap the POST at **1 MiB (UTF-8 bytes) before any parsing** — TypeScript `parseAsyncResultBody` / `parseAsyncResultJson`, Python `AsyncResult.from_json` and Go `mpesa.ParseAsyncResultBody` — so an oversize callback never materialises in memory. For the light-weight envelope only, `parseAsyncResult(body)` (already-decoded JSON) or `parseAsyncResultJson(raw)` (capped raw body) return the 4-field `AsyncResultEnvelope`.
+Malformed bodies raise a typed `MpesaDecodeError` (never a raw `SyntaxError`/`TypeError`). Raw-body entry points cap the POST at **1 MiB (UTF-8 bytes) before any parsing** — TypeScript `parseAsyncResultBody` / `parseAsyncResultJson`, Python `AsyncResult.from_json` and Go `mpesa.ParseAsyncResultBody` — so an oversize callback never materialises in memory. For the light-weight envelope only, `parseAsyncResult(body)` (already-decoded JSON) or `parseAsyncResultJson(raw)` (capped raw body) return the `AsyncResultEnvelope` — six required scalars (`ResultType`, `ResultCode`, `ResultDesc`, `OriginatorConversationID`, `ConversationID`, `TransactionID`) plus the optional `MerchantRequestID` and `CheckoutRequestID` fields (8 fields in the TypeScript interface; optional keys are omitted when absent).
 
 These pushes are **unsigned** like every other callback, so a parsed envelope is never proof of payment. Settlement needs four things (the pattern behind `settleFromAuthoritativeStatus` in `typescript/examples/callbacks.ts`):
 
@@ -488,29 +491,29 @@ B2C, Transaction Status, Reversal and Account Balance require an API-operator **
 ```python
 import os
 from pathlib import Path
-from mpesa import MpesaClient, security_credential
 
-client = MpesaClient.from_env()  # credentials from MPESA_*; sandbox by default
+from mpesa import B2CPayoutRequest, CommandID, MpesaClient, security_credential
 
-cert = Path("assets/certs/SandboxCertificate.cer").read_bytes()   # PEM or DER
-cred = security_credential(cert, os.environ["MPESA_INITIATOR_PASSWORD"])
-ack = client.b2c_payout(B2CPayoutRequest(
-    initiator_name=os.environ["MPESA_INITIATOR_NAME"],
-    security_credential=cred,
-    command_id=CommandID.BUSINESS_PAYMENT,
-    amount=100,                     # KES 10–250000
-    party_b="+254705912645",        # recipient MSISDN (party_a ← cfg.shortcode)
-    remarks="payout order 42",      # 2–100 chars
-    queue_time_out_url="https://example.com/payments/timeout",
-    result_url="https://example.com/payments/result",
-))
+with MpesaClient.from_env() as client:  # credentials from MPESA_*; sandbox by default
+    cert = Path("assets/certs/SandboxCertificate.cer").read_bytes()   # PEM or DER
+    cred = security_credential(cert, os.environ["MPESA_INITIATOR_PASSWORD"])
+    ack = client.b2c_payout(B2CPayoutRequest(
+        initiator_name=os.environ["MPESA_INITIATOR_NAME"],
+        security_credential=cred,
+        command_id=CommandID.BUSINESS_PAYMENT,
+        amount=100,                     # KES 10–250000
+        party_b="+254705912645",        # recipient MSISDN (party_a ← cfg.shortcode)
+        remarks="payout order 42",      # 2–100 chars
+        queue_time_out_url="https://example.com/payments/timeout",
+        result_url="https://example.com/payments/result",
+    ))
 # ack is the queue ticket only — the verdict lands on result_url.
 # Persist ack.originator_conversation_id with the pending payout NOW and
 # pass it back as originator_conversation_id on EVERY retry: a timeout can
 # mean Daraja already dispatched the money even though the reply was lost.
 ```
 
-Same flow in Go:
+Same flow in Go — a fragment that reuses `client` and `ctx` from the Go quick start (which sets `ctx := context.Background()`); add the `os`/`log` imports:
 
 ```go
 cert, err := os.ReadFile("assets/certs/SandboxCertificate.cer")  // PEM or DER
@@ -544,6 +547,9 @@ ack, err := client.B2CPayout(ctx, mpesa.B2CPayoutRequest{
 Register your confirmation/validation endpoints once (production registration is effectively one-shot), then fake inbound payments in sandbox:
 
 ```python
+from mpesa import C2BRegisterRequest, C2BSimulateRequest, CommandID, ResponseType
+
+# client from the Quick start above
 client.c2b_register_url(C2BRegisterRequest(
     response_type=ResponseType.COMPLETED,   # accept payment if validation is unreachable
     validation_url="https://example.com/c2b/validation",
@@ -564,6 +570,9 @@ Sandbox only — simulation fails against production. Details: [docs/apis/c2b.md
 Fully synchronous; returns a base64 QR payload. Valid `TrxCode`s: `BG` buy-goods, `WA` withdraw-at-agent, `PB` paybill, `SM` send-money, `SB` send-to-business.
 
 ```python
+from mpesa import QRCodeRequest, QRTrxCode
+
+# client from the Quick start above
 qr = client.generate_qr_code(QRCodeRequest(
     merchant_name="TEST SUPERMARKET",
     ref_no="Invoice 042",
@@ -580,6 +589,7 @@ render(qr.qr_code)                # base64 image payload
 Every non-2xx Daraja response raises/returns one typed error carrying four diagnostic fields — `status_code`, `error_code`, `error_message`, `request_id` (naming per language below). Fields are sanitized, so hostile gateway output can't inject control characters into your logs.
 
 ```python
+# req is an STKPushRequest; client from the Quick start above
 try:
     client.stk_push(req)
 except MpesaError as exc:   # exc.status_code / exc.error_code /
@@ -588,6 +598,7 @@ except MpesaError as exc:   # exc.status_code / exc.error_code /
 ```
 
 ```go
+// req is an mpesa.STKPushRequest; client and ctx from the Quick start above
 resp, err := client.STKPush(ctx, req)
 var merr *mpesa.MpesaError   // merr.StatusCode / merr.ErrorCode /
 if errors.As(err, &merr) {  // merr.ErrorMessage / merr.RequestID
@@ -596,6 +607,7 @@ if errors.As(err, &merr) {  // merr.ErrorMessage / merr.RequestID
 ```
 
 ```ts
+// req is an STKPushRequest; client from the Quick start above
 try { await client.stkPush(req); }
 catch (err) {
   if (err instanceof MpesaError) log(err.statusCode, err.errorCode, err.errorMessage, err.requestId);
@@ -610,7 +622,7 @@ catch (err) {
 - **Callbacks and async results are unsigned** — anyone who can reach your endpoint can forge a payload. Harden with unguessable URL tokens, `CheckoutRequestID`/`OriginatorConversationID` binding, field validation, and the [gateway IP whitelist](docs/apis/getting-started.md#callback-source-ip-whitelist).
 - **Secrets are redacted in every text form** of `Config` and credential-bearing requests — but `pickle`/`asdict`/raw struct copies still carry them; redact at the log boundary. TypeScript request objects are plain interfaces (no `inspect` hook), so log them through `logSafeRequest(req)` — it redacts whole URL values (a callback token may sit in the path), matches secret/URL keys case-insensitively, and recurses through nested objects and arrays (Go: `req.LogSafe()`, Python: `repr(req)`).
 - **Tokens live in memory only**, generation-guarded against cross-replica invalidation; nothing touches disk.
-- **Transport is hardened**: TLS verification forced on injected sessions (Python), redirects refused (all engines), response sizes capped.
+- **Transport is hardened**: TLS verification forced on injected sessions (Python) and checked at construction and before each credential-bearing dispatch in TypeScript (refuses `NODE_TLS_REJECT_UNAUTHORIZED=0`); redirects refused (all engines); response sizes capped. Python clones an injected `requests.Session`: credential-bearing default headers are stripped, the caller's cookies are not forwarded (fresh empty jar), non-sensitive custom headers are snapshot-copied, ambient `auth`/`hooks`/`params` are dropped, and standard `HTTPAdapter`s are pool-isolated with retries/redirects disabled; non-standard adapters pass by reference (documented trust transfer). Go clones an injected `*http.Transport`, refuses opaque custom `RoundTripper`s (and `*http.Transport`s with custom `DialTLS`/`DialTLSContext`) unless `Config.AllowOpaqueHTTPTransport` is set, and always enforces its never-follow-redirects policy.
 - **Transport pinning (Go only)** — opt-in SPKI certificate pinning is the flagship transport control. Set `Config.TLSPinningEnabled = true` and register each expected host's pin with `mpesa.PinSPKI(hostname, spkiHash)`, where `spkiHash` is the SHA-256 of the DER-encoded SubjectPublicKeyInfo of the server's RSA public key. A host with no registered pin is unaffected, so you can roll pins one host at a time and keep a current + backup pin per host. Pinning is **additive to** ordinary TLS verification, never a replacement: a chain that fails normal validation is rejected before pinning is consulted, and the client refuses transports with `InsecureSkipVerify`. There is no built-in helper to compute the hash — the practical starting point is to fetch the live endpoint's certificate and hash its SPKI with `openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary`, then verify the derived hash against a channel you trust before registering it. (Go only: `PinSPKI` and `Config.TLSPinningEnabled` exist in no other engine.)
 
 ## Behavior guarantees
@@ -623,7 +635,7 @@ catch (err) {
 | Token caching        | Cached bearer refreshed eagerly and single-flight; a generation guard resolves `401.003.01` across replicas without stampedes, and the failed call is retried once with the fresh token — transparently |
 | Refresh rate limit   | After **3 consecutive** OAuth refresh failures, further **unforced** refreshes are refused for **5 s** with `mpesa: refresh rate limited ...` — this breaks a crash-loop rather than hammering the token endpoint. The window is measured from the last **failure instant** on a **monotonic clock** in all three engines (`go/client.go` `lastRefreshFailureMono`, Python `_last_attempt_mono` via `time.monotonic`, TypeScript `performance.now()` via `_monotonicNow`), never on the wall clock, so an NTP step backwards cannot spuriously trip it or re-arm it; the wall clock is still what drives token expiry. A refused (gated) attempt is not an attempt: it neither counts as a failure nor extends the window. The counter resets on the first successful refresh, and a 401-triggered **forced** refresh always bypasses the gate while still advancing its failure clock, so an all-forced crash loop cannot leave the gate stale. All three engines. Rendering differs per engine: Go emits the bare prefix **and** joins the exported sentinel `ErrRefreshRateLimited` with `%w` (since 0.12.1 — classify with `errors.Is(err, mpesa.ErrRefreshRateLimited)`, not string equality; the historical prefix is retained byte-for-byte with a `: mpesa: refresh rate limited` suffix appended), Python emits the bare prefix as the typed `RefreshRateLimitedError`, while TypeScript raises a `MpesaError` rendered as `mpesa: HTTP 429 refresh rate limited ...`. Details: [docs/apis/oauth.md](docs/apis/oauth.md#refresh-rate-limiting--mpesa-refresh-rate-limited-) |
 | Concurrency          | Go `Client` is safe to share across goroutines; Python `TokenManager` is lock-synchronized; TypeScript dedups refreshes via a shared in-flight promise |
-| Value semantics      | Request objects are copied, never mutated — injected defaults stay local to the call            |
+| Value semantics      | Client calls never mutate the caller's request: Go takes request structs by value, Python copies via `dataclasses.replace`, TypeScript shallow-copies — injected defaults stay local to the call. Calling `Validate()`/`validate()` directly normalizes fields in place (Go trims remarks and normalizes MSISDNs/PartyB; Python models normalize in `validate()`), so validate a copy if you reuse the object |
 | Secret hygiene       | `Config`/request reprs redact `consumerSecret`, `passkey`, `securityCredential`, tokens      |
 | Transaction ceilings | Per-transaction ceilings enforced client-side before any network I/O (default 250,000 KES per service bucket); per-day ceilings only with daily tracking opt-in; an unset field inherits the default and `0` means unlimited — [limits.md](docs/apis/limits.md) |
 
@@ -661,12 +673,16 @@ Setup, local checks, branch workflow, CI checks and code standards are documente
 ### Examples
 
 Runnable examples for every flow live under each engine's `examples/` directory
-(plus the original STK Push example). Fill the `MPESA_*` env vars first; run from
-the engine directory, e.g. `cd go/examples/b2c_payout && go run .`,
+(plus the original STK Push example). Fill the `MPESA_*` env vars first; every
+example reads `MPESA_ENVIRONMENT` (`sandbox` default, `production`/`prod` opt in)
+with the same normalization as the env loaders. Run from the engine directory,
+e.g. `cd go/examples/b2c_payout && go run .`,
 `cd python && python examples/b2c_payout.py`, or
-`cd typescript && npm run build && npx tsx examples/b2c_payout.ts` — every
+`cd typescript && npm run build && npx --yes tsx examples/b2c_payout.ts` — every
 TypeScript example imports `@mpesa-sdk/core`, whose package `exports` resolve to
-`dist/index.js`, so the `tsc` build (`npm run build`) must run before `npx tsx`.
+the built `dist/` output (`dist/index.js` for ESM), so `npm run build` must run
+first. `tsx` is not a dependency of the TypeScript package: `npx --yes tsx`
+fetches it on first use (network required), or install `tsx` yourself.
 
 The `examples/callbacks` files below are parser demos over canned callback bodies — they are not
 HTTP handlers: they do not token-gate a live request, cap its body, dedup, ACK or reconcile. The
@@ -722,7 +738,7 @@ No. Initiator-based APIs (B2C, Transaction Status, Reversal, Account Balance) en
 
 **Does `MPESA_ENVIRONMENT` behave identically in all three engines?**
 
-No. TypeScript's `MPESA_ENVIRONMENT` accepts `sandbox`, `production` or `prod` (trimmed and lowercased) — `prod` works in the variable as well as in the `fromEnv("prod")` argument. Python accepts `sandbox`/`production`/`prod` after trimming and lowercasing; Go reads no environment variable at all unless you use `NewClientFromEnv()`, which accepts all three spellings. See [Configuration](README.md#configuration).
+Yes for the accepted values: all three env loaders accept `sandbox`, `production` or `prod` (trimmed and case-insensitive), and `prod` works in TypeScript's variable as well as in `fromEnv("prod")`. The differences are in where the variable is read: Go's manual `Config` ignores it entirely (use `ConfigFromEnv()` or `NewClientFromEnv()`), and an explicit blank argument - Python `Environment.from_config("")`, TypeScript `fromEnv("")` - raises instead of defaulting to sandbox. See [Configuration](README.md#configuration).
 
 ## License
 

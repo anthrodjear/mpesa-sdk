@@ -455,6 +455,14 @@ const inetATonPartsMax = 4
 // the blocklist runs — see normalizeNumericHost. The part count is NOT capped
 // here: a five-part numeric host is numeric-looking and must be rejected by
 // normalizeNumericHost, not waved through as an ordinary DNS name.
+//
+// Empty-hex shorthands ("127.0.0x.0.1", "0x.0.0.1", "10.0X.0.1"): WHATWG
+// URL parsers treat a component that STARTS with 0x/0X as a hex number even
+// with no digits (0x == 0), so those hosts resolve to loopback/link-local.
+// inetATonPartRe requires at least one hex digit, which let such a host fall
+// through to the DNS branch where it is a valid-looking LDH label. A part
+// starting with 0x/0X is therefore numeric-shaped regardless of digit count,
+// routing it to normalizeNumericHost where the empty hex fails closed.
 func looksLikeNumericHost(host string) bool {
 	if host == "" {
 		return false
@@ -467,11 +475,23 @@ func looksLikeNumericHost(host string) bool {
 		return true
 	}
 	for _, p := range strings.Split(host, ".") {
-		if p == "" || !inetATonPartRe.MatchString(p) {
+		if p == "" {
+			return false
+		}
+		if !inetATonPartRe.MatchString(p) && !hasHexPrefix(p) {
 			return false
 		}
 	}
 	return true
+}
+
+// hasHexPrefix reports whether a host component starts with 0x/0X. Such a
+// component is an inet_aton/WHATWG hex-number attempt even when the hex
+// digits are empty ("0x") or invalid ("0xzz"): route it to
+// normalizeNumericHost, which fails closed on anything that is not a valid
+// IPv4 literal, instead of letting it fall through as a DNS label.
+func hasHexPrefix(part string) bool {
+	return strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X")
 }
 
 // inetATonPartValue parses one inet_aton component in decimal, octal (leading
@@ -673,6 +693,15 @@ func requireURLPolicy(field, v string, production bool) error {
 	if strings.IndexFunc(v, unicode.IsSpace) >= 0 {
 		return fmt.Errorf("mpesa: %s must not contain whitespace", field)
 	}
+	// Control-character gate: C0 controls (NUL/BEL/ESC/US), DEL, and the C1
+	// range (U+0080–U+009F, e.g. U+009B CSI) are rejected anywhere in the URL.
+	// url.Parse silently accepts several of them in path/query/fragment, and
+	// net/http would carry them onto the wire (or a resolver would strip them),
+	// where they can forge log lines or alter parsing downstream. The error is
+	// value-free: a callback URL can carry a signed capability token.
+	if strings.IndexFunc(v, unicode.IsControl) >= 0 {
+		return fmt.Errorf("mpesa: %s must not contain control characters", field)
+	}
 	// The parse error is deliberately value-free. `%w` on a *url.Error echoes
 	// the whole parsed URL back — including any capability token in its path
 	// or query — into whatever log or APM trace surfaces the validation error.
@@ -825,24 +854,33 @@ var b2cCommands = map[CommandID]bool{
 // 5-10 digits. Same shape as Config.Validate's Shortcode gate.
 var shortcodeRe = regexp.MustCompile(`^\d{5,10}$`)
 
-// requireShortcode enforces the documented shortcode shape. Used for
-// STK Push PartyB, which the client default-injects from BusinessShortCode.
+// requireShortcode trims v, enforces the documented shortcode shape, and
+// returns the trimmed value so callers persist and send exactly what was
+// validated (Python `_shortcode` / TypeScript `requireShortcode` parity).
+// Used for every shortcode-bearing field: STK Push BusinessShortCode/PartyB,
+// STK Query BusinessShortCode, B2C/TransactionStatus/AccountBalance PartyA,
+// B2B/Tax PartyA/PartyB, Bill/C2B ShortCode.
 //
 // Why validate it here: PartyB used to reach the wire unvalidated, so a typo
 // surfaced as the gateway's generic 500.001.1001 "wrong credentials" (which
 // reads like a password/timestamp problem) instead of a clear client-side
 // error naming the field.
 //
-// The failure message reports the byte LENGTH, never the value: Python's
-// `_shortcode` and TypeScript's `requireShortcode` deliberately name only
-// "got N characters", because a caller who echoes a validation error into
-// a log must not be handed a megabyte-scale copy of the input that
+// An empty or whitespace-only value fails the "is required" gate (Python/TS
+// parity). The malformed-shape message reports the byte LENGTH, never the
+// value: Python's `_shortcode` and TypeScript's `requireShortcode` deliberately
+// name only "got N characters", because a caller who echoes a validation error
+// into a log must not be handed a megabyte-scale copy of the input that
 // produced it.
-func requireShortcode(field, v string) error {
-	if !shortcodeRe.MatchString(v) {
-		return fmt.Errorf("mpesa: %s must be a numeric shortcode of 5-10 digits (got %d bytes)", field, len(v))
+func requireShortcode(field, v string) (string, error) {
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" {
+		return "", fmt.Errorf("mpesa: %s is required", field)
 	}
-	return nil
+	if !shortcodeRe.MatchString(trimmed) {
+		return "", fmt.Errorf("mpesa: %s must be a numeric shortcode of 5-10 digits (got %d bytes)", field, len(trimmed))
+	}
+	return trimmed, nil
 }
 
 // Validate checks every documented STK Push constraint (amount, MSISDNs,
@@ -861,21 +899,22 @@ func (r *STKPushRequest) Validate() error {
 // Every other check is identical. Existing minimums are preserved (Amount
 // must be positive); only the maximum now comes from Config.
 //
-// The limits are enforced AS GIVEN — this function does NOT merge anything —
-// so pass a materialized set: DefaultTransactionLimits(), or the Client's
-// resolved Config.Limits (which is merged once at NewClient). Merging here
-// would re-resolve a config on every request, and a nil field handed
-// straight to this function means "no ceiling", not "inherit the baseline".
+// The limits are a PARTIAL OVERLAY: any nil field inherits the Safaricom
+// baseline (DefaultTransactionLimits), exactly like Config.Limits. Pass the
+// Client's resolved limits (idempotent: an already-resolved set keeps its
+// explicit 0/negative "unlimited" markers) or a partial TransactionLimits.
 func (r *STKPushRequest) ValidateWithLimits(limits TransactionLimits) error {
-	if err := requireNonEmpty("BusinessShortCode", r.BusinessShortCode); err != nil {
+	limits = resolveTransactionLimits(limits)
+	businessShortCode, err := requireShortcode("BusinessShortCode", r.BusinessShortCode)
+	if err != nil {
 		return err
 	}
-	if err := requireShortcode("BusinessShortCode", r.BusinessShortCode); err != nil {
+	r.BusinessShortCode = businessShortCode
+	partyB, err := requireShortcode("PartyB", r.PartyB)
+	if err != nil {
 		return err
 	}
-	if err := requireShortcode("PartyB", r.PartyB); err != nil {
-		return err
-	}
+	r.PartyB = partyB
 	if r.TransactionType == "" {
 		return fmt.Errorf("mpesa: TransactionType is required (CustomerPayBillOnline | CustomerBuyGoodsOnline)")
 	}
@@ -931,10 +970,20 @@ func (r *STKQueryRequest) Validate() error {
 	if err := requireNonEmpty("CheckoutRequestID", r.CheckoutRequestID); err != nil {
 		return err
 	}
+	// CheckoutRequestID is echoed into logs/join keys: printable + <=64
+	// chars (Python `_printable(..., 64)` / TS requirePrintableMaxLen parity).
+	if err := requirePrintable("CheckoutRequestID", r.CheckoutRequestID); err != nil {
+		return err
+	}
+	if err := requireMaxLen("CheckoutRequestID", r.CheckoutRequestID, 64); err != nil {
+		return err
+	}
 	if r.BusinessShortCode != "" {
-		if err := requireShortcode("BusinessShortCode", r.BusinessShortCode); err != nil {
+		shortcode, err := requireShortcode("BusinessShortCode", r.BusinessShortCode)
+		if err != nil {
 			return err
 		}
+		r.BusinessShortCode = shortcode
 	}
 	return nil
 }
@@ -960,8 +1009,11 @@ func (r *B2CPayoutRequest) Validate() error {
 
 // ValidateWithLimits is Validate with a configurable per-transaction ceiling
 // (B2C). The documented B2C MINIMUM of 10 KES is preserved verbatim; only the
-// maximum comes from Config. Limits are enforced as given, never merged here.
+// maximum comes from Config. The limits are a PARTIAL OVERLAY: any nil field
+// inherits the Safaricom baseline (DefaultTransactionLimits), exactly like
+// Config.Limits.
 func (r *B2CPayoutRequest) ValidateWithLimits(limits TransactionLimits) error {
+	limits = resolveTransactionLimits(limits)
 	// OriginatorConversationID is the async idempotency key: contract <20
 	// chars, generated IDs are 16 lowercase-hex chars (see newOriginatorID).
 	if err := requireNonEmpty("OriginatorConversationID", r.OriginatorConversationID); err != nil {
@@ -985,9 +1037,11 @@ func (r *B2CPayoutRequest) ValidateWithLimits(limits TransactionLimits) error {
 	if err := checkPerTransaction(ServiceB2C, r.Amount, limits.limitsFor(ServiceB2C)); err != nil {
 		return err
 	}
-	if err := requireShortcode("PartyA", r.PartyA); err != nil {
+	partyA, err := requireShortcode("PartyA", r.PartyA)
+	if err != nil {
 		return err
 	}
+	r.PartyA = partyA
 	partyB, err := requireMSISDN("PartyB", r.PartyB)
 	if err != nil {
 		return err
@@ -1013,14 +1067,16 @@ func (r *B2CPayoutRequest) ValidateWithLimits(limits TransactionLimits) error {
 // expectations — safe to call before hand-marshalling.
 //
 // Validate delegates to ValidateWithLimits with DefaultTransactionLimits;
-// TransactionStatus has no dedicated ceiling entry, so it is bounded by
-// TransactionLimits.Default.
+// TransactionStatus carries no Amount, so no ceiling gates it.
 func (r *TransactionStatusRequest) Validate() error {
 	return r.ValidateWithLimits(DefaultTransactionLimits())
 }
 
-// ValidateWithLimits is Validate with the Default ceiling applied to Amount.
-func (r *TransactionStatusRequest) ValidateWithLimits(limits TransactionLimits) error {
+// ValidateWithLimits is Validate. The limits argument is accepted for
+// symmetry with the amount-bearing requests but gates nothing here:
+// TransactionStatus carries no Amount, so there is no per-transaction
+// ceiling to apply.
+func (r *TransactionStatusRequest) ValidateWithLimits(_ TransactionLimits) error {
 	switch {
 	case r.TransactionID == "" && r.OriginalConversationID == "":
 		return fmt.Errorf("mpesa: exactly one of TransactionID or OriginalConversationID is required")
@@ -1036,9 +1092,11 @@ func (r *TransactionStatusRequest) ValidateWithLimits(limits TransactionLimits) 
 	if err := requireNonEmpty("SecurityCredential", r.SecurityCredential); err != nil {
 		return err
 	}
-	if err := requireShortcode("PartyA", r.PartyA); err != nil {
+	partyA, err := requireShortcode("PartyA", r.PartyA)
+	if err != nil {
 		return err
 	}
+	r.PartyA = partyA
 	if err := requireIdentifierType("IdentifierType", r.IdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
 		return err
 	}
@@ -1069,6 +1127,7 @@ func (r *ReversalRequest) Validate() error {
 
 // ValidateWithLimits is Validate with the Reversal ceiling applied to Amount.
 func (r *ReversalRequest) ValidateWithLimits(limits TransactionLimits) error {
+	limits = resolveTransactionLimits(limits)
 	if r.CommandID != "" && r.CommandID != CommandTransactionReversal {
 		return fmt.Errorf("mpesa: Reversal CommandID must be TransactionReversal")
 	}
@@ -1118,9 +1177,11 @@ func (r *AccountBalanceRequest) Validate() error {
 	if err := requireNonEmpty("SecurityCredential", r.SecurityCredential); err != nil {
 		return err
 	}
-	if err := requireShortcode("PartyA", r.PartyA); err != nil {
+	partyA, err := requireShortcode("PartyA", r.PartyA)
+	if err != nil {
 		return err
 	}
+	r.PartyA = partyA
 	if err := requireIdentifierType("IdentifierType", r.IdentifierType, orgShortcodeIdentifierTypes, IdentifierOrgShortcode); err != nil {
 		return err
 	}
@@ -1145,6 +1206,17 @@ func (r *C2BRegisterRequest) Validate() error {
 	if !c2bResponseTypes[r.ResponseType] {
 		return fmt.Errorf("mpesa: ResponseType must be Completed or Cancelled (got %d bytes)", len(r.ResponseType))
 	}
+	// ShortCode is optional at the model layer (the Client injects
+	// Config.Shortcode when empty), but a supplied value is trimmed and
+	// shape-checked like every other shortcode gate (Python _shortcode /
+	// TS requireShortcode parity; the trimmed value is what is sent).
+	if r.ShortCode != "" {
+		shortcode, err := requireShortcode("ShortCode", r.ShortCode)
+		if err != nil {
+			return err
+		}
+		r.ShortCode = shortcode
+	}
 	if err := requireURL("ConfirmationURL", r.ConfirmationURL); err != nil {
 		return err
 	}
@@ -1162,10 +1234,21 @@ func (r *C2BSimulateRequest) Validate() error {
 
 // ValidateWithLimits is Validate with the C2B ceiling applied to Amount.
 func (r *C2BSimulateRequest) ValidateWithLimits(limits TransactionLimits) error {
+	limits = resolveTransactionLimits(limits)
 	switch r.CommandID {
 	case TransactionTypePayBillOnline, TransactionTypeBuyGoodsOnline:
 	default:
 		return fmt.Errorf("mpesa: simulate CommandID not in {CustomerPayBillOnline, CustomerBuyGoodsOnline} (got %d bytes)", len(r.CommandID))
+	}
+	// ShortCode is optional at the model layer (the Client injects
+	// Config.Shortcode when empty), but a supplied value is trimmed and
+	// shape-checked (Python _shortcode parity).
+	if r.ShortCode != "" {
+		shortcode, err := requireShortcode("ShortCode", r.ShortCode)
+		if err != nil {
+			return err
+		}
+		r.ShortCode = shortcode
 	}
 	if r.Amount <= 0 {
 		return fmt.Errorf("mpesa: simulate Amount must be positive, got %d", r.Amount)
@@ -1178,7 +1261,22 @@ func (r *C2BSimulateRequest) ValidateWithLimits(limits TransactionLimits) error 
 		return err
 	}
 	r.Msisdn = msisdn
-	if r.CommandID == TransactionTypePayBillOnline && strings.TrimSpace(r.BillRefNumber) == "" {
+	// BillRefNumber is free text validated like the Bill Manager endpoints
+	// (trimmed, printable, <= 32 bytes) when supplied; Buy Goods may omit it
+	// and the omitempty tag then drops the key from the wire, while PayBill
+	// requires a non-blank value (Python _free_text(..., 32, minimum=0)
+	// parity: trim first, so surrounding whitespace/newlines never trip the
+	// printable or length gates).
+	r.BillRefNumber = strings.TrimSpace(r.BillRefNumber)
+	if r.BillRefNumber != "" {
+		if err := requirePrintable("BillRefNumber", r.BillRefNumber); err != nil {
+			return err
+		}
+		if err := requireMaxLen("BillRefNumber", r.BillRefNumber, 32); err != nil {
+			return err
+		}
+	}
+	if r.CommandID == TransactionTypePayBillOnline && r.BillRefNumber == "" {
 		return fmt.Errorf("mpesa: BillRefNumber is required for CustomerPayBillOnline simulation")
 	}
 	return nil
@@ -1197,10 +1295,23 @@ func (r *QRCodeRequest) Validate() error {
 
 // ValidateWithLimits is Validate with the QR ceiling applied to Amount.
 func (r *QRCodeRequest) ValidateWithLimits(limits TransactionLimits) error {
+	limits = resolveTransactionLimits(limits)
 	if err := requireNonEmpty("MerchantName", r.MerchantName); err != nil {
 		return err
 	}
+	if err := requirePrintable("MerchantName", r.MerchantName); err != nil {
+		return err
+	}
+	if err := requireMaxLen("MerchantName", r.MerchantName, 100); err != nil {
+		return err
+	}
 	if err := requireNonEmpty("RefNo", r.RefNo); err != nil {
+		return err
+	}
+	if err := requirePrintable("RefNo", r.RefNo); err != nil {
+		return err
+	}
+	if err := requireMaxLen("RefNo", r.RefNo, 64); err != nil {
 		return err
 	}
 	if r.Amount <= 0 {
@@ -1304,8 +1415,10 @@ func (r *B2BRequest) Validate() error {
 }
 
 // ValidateWithLimits is Validate with a configurable per-transaction ceiling
-// (B2B). Limits are enforced as given, never merged here.
+// (B2B). The limits are a PARTIAL OVERLAY: any nil field inherits the
+// Safaricom baseline (DefaultTransactionLimits), exactly like Config.Limits.
 func (r *B2BRequest) ValidateWithLimits(limits TransactionLimits) error {
+	limits = resolveTransactionLimits(limits)
 	// OriginatorConversationID is the async idempotency key: contract <20
 	// chars, generated IDs are 16 lowercase-hex chars (see newOriginatorID).
 	if err := requireNonEmpty("OriginatorConversationID", r.OriginatorConversationID); err != nil {
@@ -1330,12 +1443,16 @@ func (r *B2BRequest) ValidateWithLimits(limits TransactionLimits) error {
 		return err
 	}
 	// Both parties are organization shortcodes (5-10 digits), never MSISDNs.
-	if err := requireShortcode("PartyA", r.PartyA); err != nil {
+	partyA, err := requireShortcode("PartyA", r.PartyA)
+	if err != nil {
 		return err
 	}
-	if err := requireShortcode("PartyB", r.PartyB); err != nil {
+	r.PartyA = partyA
+	partyB, err := requireShortcode("PartyB", r.PartyB)
+	if err != nil {
 		return err
 	}
+	r.PartyB = partyB
 	if err := requireNonEmpty("AccountReference", r.AccountReference); err != nil {
 		return err
 	}
@@ -1440,8 +1557,10 @@ func (r *TaxRemittanceRequest) Validate() error {
 }
 
 // ValidateWithLimits is Validate with a configurable per-transaction ceiling
-// (Tax). Limits are enforced as given, never merged here.
+// (Tax). The limits are a PARTIAL OVERLAY: any nil field inherits the
+// Safaricom baseline (DefaultTransactionLimits), exactly like Config.Limits.
 func (r *TaxRemittanceRequest) ValidateWithLimits(limits TransactionLimits) error {
+	limits = resolveTransactionLimits(limits)
 	if err := requireNonEmpty("OriginatorConversationID", r.OriginatorConversationID); err != nil {
 		return err
 	}
@@ -1463,12 +1582,16 @@ func (r *TaxRemittanceRequest) ValidateWithLimits(limits TransactionLimits) erro
 	if err := checkPerTransaction(ServiceTax, r.Amount, limits.limitsFor(ServiceTax)); err != nil {
 		return err
 	}
-	if err := requireShortcode("PartyA", r.PartyA); err != nil {
+	partyA, err := requireShortcode("PartyA", r.PartyA)
+	if err != nil {
 		return err
 	}
-	if err := requireShortcode("PartyB", r.PartyB); err != nil {
+	r.PartyA = partyA
+	partyB, err := requireShortcode("PartyB", r.PartyB)
+	if err != nil {
 		return err
 	}
+	r.PartyB = partyB
 	if err := requireNonEmpty("AccountReference", r.AccountReference); err != nil {
 		return err
 	}
@@ -1587,14 +1710,21 @@ func (r *BillRegisterRequest) Validate() error {
 }
 
 // ValidateWithLimits is Validate with a configurable per-transaction ceiling
-// (Bill). Limits are enforced as given, never merged here.
+// (Bill). The limits are a PARTIAL OVERLAY: any nil field inherits the
+// Safaricom baseline (DefaultTransactionLimits), exactly like Config.Limits.
 func (r *BillRegisterRequest) ValidateWithLimits(limits TransactionLimits) error {
-	if err := requireShortcode("ShortCode", r.ShortCode); err != nil {
+	limits = resolveTransactionLimits(limits)
+	shortcode, err := requireShortcode("ShortCode", r.ShortCode)
+	if err != nil {
 		return err
 	}
+	r.ShortCode = shortcode
 	if err := requireNonEmpty("BillRefNumber", r.BillRefNumber); err != nil {
 		return err
 	}
+	// Python _bill_ref_number trims via _free_text and persists the trimmed
+	// value (same 32-cap; Go keeps byte units).
+	r.BillRefNumber = strings.TrimSpace(r.BillRefNumber)
 	if err := requirePrintable("BillRefNumber", r.BillRefNumber); err != nil {
 		return err
 	}
@@ -1668,12 +1798,17 @@ type BillQueryRequest struct {
 // safe to call before hand-marshalling. BillRefNumber is a logged identifier,
 // so control runes are refused (log-line forgery) just as on register/update.
 func (r *BillQueryRequest) Validate() error {
-	if err := requireShortcode("ShortCode", r.ShortCode); err != nil {
+	shortcode, err := requireShortcode("ShortCode", r.ShortCode)
+	if err != nil {
 		return err
 	}
+	r.ShortCode = shortcode
 	if err := requireNonEmpty("BillRefNumber", r.BillRefNumber); err != nil {
 		return err
 	}
+	// Python _bill_ref_number trims via _free_text and persists the trimmed
+	// value (same 32-cap; Go keeps byte units).
+	r.BillRefNumber = strings.TrimSpace(r.BillRefNumber)
 	if err := requirePrintable("BillRefNumber", r.BillRefNumber); err != nil {
 		return err
 	}
@@ -1725,12 +1860,18 @@ func (r *BillUpdateRequest) Validate() error {
 // not rejected for being non-positive — but a NEGATIVE amount is a mistake
 // and is refused.
 func (r *BillUpdateRequest) ValidateWithLimits(limits TransactionLimits) error {
-	if err := requireShortcode("ShortCode", r.ShortCode); err != nil {
+	limits = resolveTransactionLimits(limits)
+	shortcode, err := requireShortcode("ShortCode", r.ShortCode)
+	if err != nil {
 		return err
 	}
+	r.ShortCode = shortcode
 	if err := requireNonEmpty("BillRefNumber", r.BillRefNumber); err != nil {
 		return err
 	}
+	// Python _bill_ref_number trims via _free_text and persists the trimmed
+	// value (same 32-cap; Go keeps byte units).
+	r.BillRefNumber = strings.TrimSpace(r.BillRefNumber)
 	if err := requirePrintable("BillRefNumber", r.BillRefNumber); err != nil {
 		return err
 	}
@@ -1803,12 +1944,17 @@ type BillDeleteRequest struct {
 // safe to call before hand-marshalling. BillRefNumber is a logged identifier,
 // so control runes are refused (log-line forgery) just as on register/update.
 func (r *BillDeleteRequest) Validate() error {
-	if err := requireShortcode("ShortCode", r.ShortCode); err != nil {
+	shortcode, err := requireShortcode("ShortCode", r.ShortCode)
+	if err != nil {
 		return err
 	}
+	r.ShortCode = shortcode
 	if err := requireNonEmpty("BillRefNumber", r.BillRefNumber); err != nil {
 		return err
 	}
+	// Python _bill_ref_number trims via _free_text and persists the trimmed
+	// value (same 32-cap; Go keeps byte units).
+	r.BillRefNumber = strings.TrimSpace(r.BillRefNumber)
 	if err := requirePrintable("BillRefNumber", r.BillRefNumber); err != nil {
 		return err
 	}
