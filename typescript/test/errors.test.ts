@@ -351,10 +351,21 @@ describe("MpesaError.fromResponse — never throws on garbage", () => {
     });
   });
 
-  it("BOM-prefixed JSON fails parsing like python, yielding the generic message", () => {
-    const err = MpesaError.fromResponse(418, '\ufeff{"requestId":"bom-prefixed"}');
-    expect(err.requestId).toBeNull();
-    expect(err.errorMessage).toBe("unexpected error response from gateway");
+  it("strips a single leading BOM consistently for string and bytes bodies", () => {
+    const json = '{"requestId":"bom-prefixed","errorCode":"400.000.01","errorMessage":"bad"}';
+    for (const body of [
+      "\ufeff" + json,
+      new TextEncoder().encode("\ufeff" + json),
+    ]) {
+      const err = MpesaError.fromResponse(418, body);
+      expect(err.requestId).toBe("bom-prefixed");
+      expect(err.errorCode).toBe("400.000.01");
+      expect(err.errorMessage).toBe("bad");
+    }
+    // Only a SINGLE leading BOM is stripped; a second one still fails JSON.parse.
+    const doubled = MpesaError.fromResponse(418, "\ufeff\ufeff" + json);
+    expect(doubled.requestId).toBeNull();
+    expect(doubled.errorMessage).toBe("unexpected error response from gateway");
   });
 });
 

@@ -12,18 +12,8 @@
  */
 
 import { stripRenderControls } from "./errors.js";
+import { MPESA_ENUM_BRAND } from "./_enum-brand.js";
 
-/**
- * Base class for wire-safe string enums. Each instance carries a semantic
- * `value` and a `wireKey` emitted on the wire. `toString()`, `toJSON()` and
- * `Symbol.toPrimitive` all return `wireKey` so template literals, logging and
- * `JSON.stringify` emit the exact gateway string — matches Go/Python convention.
- *
- * Instances are deeply immutable: the constructor `Object.freeze(this)`es
- * each instance, and every subclass exposes its members via a frozen
- * `static readonly ALL` array (memoized — a single array per class, not a
- * fresh allocation per access).
- */
 /**
  * `JSON.stringify` that cannot itself throw: `JSON.stringify(BigInt)` and
  * circular structures throw while BUILDING the `coerce` error message —
@@ -43,6 +33,17 @@ function safeStringify(value: unknown): string {
   }
 }
 
+/**
+ * Base class for wire-safe string enums. Each instance carries a semantic
+ * `value` and a `wireKey` emitted on the wire. `toString()`, `toJSON()` and
+ * `Symbol.toPrimitive` all return `wireKey` so template literals, logging and
+ * `JSON.stringify` emit the exact gateway string — matches Go/Python convention.
+ *
+ * Instances are deeply immutable: the constructor `Object.freeze(this)`es
+ * each instance, and every subclass exposes its members via a frozen
+ * `static readonly ALL` array (memoized — a single array per class, not a
+ * fresh allocation per access).
+ */
 export class MpesaEnum<T extends string> {
   /** The semantic value (matches the wire key for standard enums). */
   readonly value: T;
@@ -52,6 +53,10 @@ export class MpesaEnum<T extends string> {
   constructor(value: T, wireKey: string = value) {
     this.value = value;
     this.wireKey = wireKey;
+    // Own non-enumerable brand + prototype brand (installed below) let any
+    // build validate canonical instances without `instanceof`, while
+    // Object.create(instance) forgeries lack the own marker.
+    Object.defineProperty(this, MPESA_ENUM_BRAND, { value: true });
     Object.freeze(this);
   }
 
@@ -87,6 +92,18 @@ export class MpesaEnum<T extends string> {
     );
   }
 }
+
+/**
+ * Cross-build prototype marker: both ESM and CJS copies install the same
+ * `Symbol.for` key on their own `MpesaEnum.prototype`, so a structural guard
+ * can recognise enum prototypes from either build.
+ */
+Object.defineProperty(MpesaEnum.prototype, MPESA_ENUM_BRAND, {
+  value: true,
+  enumerable: false,
+  writable: false,
+  configurable: false,
+});
 
 /**
  * STK Push `TransactionType` — REQUIRED, no default. Caller must pick

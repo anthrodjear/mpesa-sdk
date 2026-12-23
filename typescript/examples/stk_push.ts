@@ -5,7 +5,8 @@
  *
  *   export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... \
  *          MPESA_SHORTCODE=... MPESA_PASSKEY=... MPESA_CUSTOMER_MSISDN=2547XXXXXXXX
- *   npx tsx stk_push.ts
+ *          [MPESA_ENVIRONMENT=sandbox|production]
+ *   npx --yes tsx examples/stk_push.ts
  *
  * The payer MSISDN is PII: it is read from the environment at runtime and
  * is never hard-coded here or printed in a log line.
@@ -15,7 +16,7 @@ import {
   MpesaClient,
   TransactionType,
 } from "@mpesa-sdk/core";
-import { requiredEnv } from "./_env.js";
+import { environmentFromEnv, requiredEnv } from "./_env.js";
 import { reportAndExit } from "./_report_error.js";
 
 async function main(): Promise<void> {
@@ -26,6 +27,7 @@ async function main(): Promise<void> {
     consumerSecret: requiredEnv("MPESA_CONSUMER_SECRET"),
     shortcode:      requiredEnv("MPESA_SHORTCODE"),
     passkey:        requiredEnv("MPESA_PASSKEY"),
+    environment:    environmentFromEnv(),
   });
 
   // 2. Create a concurrency-safe client (share across calls).

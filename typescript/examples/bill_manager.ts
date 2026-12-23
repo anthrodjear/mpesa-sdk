@@ -6,14 +6,14 @@
  * Run:
  *
  *   export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=...
- *   npx tsx examples/bill_manager.ts
+ *   npx --yes tsx examples/bill_manager.ts
  */
 import {
   Config,
   MpesaClient,
   logSafeRequest,
 } from "@mpesa-sdk/core";
-import { requiredEnv } from "./_env.js";
+import { environmentFromEnv, requiredEnv } from "./_env.js";
 import { reportAndExit } from "./_report_error.js";
 
 async function main(): Promise<void> {
@@ -21,6 +21,7 @@ async function main(): Promise<void> {
     consumerKey: requiredEnv("MPESA_CONSUMER_KEY"),
     consumerSecret: requiredEnv("MPESA_CONSUMER_SECRET"),
     shortcode: requiredEnv("MPESA_SHORTCODE"),
+    environment: environmentFromEnv(),
   });
   const client = new MpesaClient({ config: cfg, timeoutMs: 15_000 });
   const shortcode = requiredEnv("MPESA_SHORTCODE");

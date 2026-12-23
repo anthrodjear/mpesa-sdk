@@ -26,6 +26,15 @@
 const MAX_FIELD_CHARS = 512;
 
 /**
+ * Strip a SINGLE leading U+FEFF (UTF-8 BOM) from decoded text. Applied
+ * uniformly to string and byte inputs in every JSON decoder so a BOM-prefixed
+ * body is accepted consistently (double BOM remains a parse failure).
+ */
+export function stripLeadingBom(text: string): string {
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
+/**
  * Byte cap for the body handed to the OPT-IN {@link ErrorLogger}, in UTF-8
  * BYTES (parity: go `maxSnippetBytes` = 200, py `_MAX_SNIPPET_CHARS` = 200).
  *
@@ -161,8 +170,8 @@ function sanitizeWireString(value: string, limit: number = MAX_FIELD_CHARS): str
  * through the error path, and only when the caller opted in.
  */
 function sanitizeLoggerBody(body: string | Uint8Array): string {
-  const text = typeof body === "string"
-    ? body : new TextDecoder("utf-8", { ignoreBOM: true }).decode(body);
+  const text = stripLeadingBom(typeof body === "string"
+    ? body : new TextDecoder("utf-8", { ignoreBOM: true }).decode(body));
   let stripped = "";
   for (const ch of text) {
     if (!isControlCodePoint(ch.codePointAt(0)!)) stripped += ch;
@@ -360,7 +369,7 @@ function renderMessage(
 export function tryDecodeJsonObject(body: string): Record<string, unknown> | null {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(body);
+    parsed = JSON.parse(stripLeadingBom(body));
   } catch {
     return null;
   }
@@ -398,7 +407,7 @@ export function tryDecodeJsonObject(body: string): Record<string, unknown> | nul
 export function decodeJsonObject<T>(body: string, label?: string): T {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(body);
+    parsed = JSON.parse(stripLeadingBom(body));
   } catch (err) {
     const reason = err instanceof Error ? err.name : "SyntaxError";
     throw new MpesaDecodeError(
@@ -498,8 +507,8 @@ export class MpesaError extends Error {
     contentType = "",
     errorLogger?: ErrorLogger,
   ): MpesaError {
-    const text = typeof body === "string"
-      ? body : new TextDecoder("utf-8", { ignoreBOM: true }).decode(body);
+    const text = stripLeadingBom(typeof body === "string"
+      ? body : new TextDecoder("utf-8", { ignoreBOM: true }).decode(body));
     let parsed: unknown = null;
     try { parsed = JSON.parse(text); } catch { parsed = null; } // deliberate fail-safe
     const env = parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
@@ -546,6 +555,55 @@ export class MpesaError extends Error {
     }
     return new MpesaError(statusCode, null, null, UNPARSEABLE_MESSAGE);
   }
+}
+
+/**
+ * Typed marker for an OAuth-leg request that never left this process — the
+ * TypeScript counterpart of Go's `notDispatchedError` and Python's
+ * `RequestException`. The transport failure is identified by this CLASS
+ * (via `instanceof`), not by matching a cross-file message prefix.
+ *
+ * The message text is unchanged (`mpesa: oauth request: <cause>`) so every
+ * caller, log assertion and refund semantic stays identical; only the type
+ * now carries the meaning the client's cold-start refund decision needs.
+ */
+export class NotDispatchedError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    // `{ cause }` is forwarded to `Error`, preserving the underlying
+    // transport error on `err.cause` while `message` stays stable.
+    // `undefined` options and an absent `cause` key are both fine.
+    super(message, options);
+    this.name = "NotDispatchedError";
+    // Restore the prototype chain when downlevelled to ES5 targets so
+    // `err instanceof NotDispatchedError` stays reliable.
+    Object.setPrototypeOf(this, NotDispatchedError.prototype);
+  }
+}
+
+/**
+ * Raised by client guards when a closed `MpesaClient` refuses to dispatch
+ * (Go `ErrClientClosed` / Python `ClientClosedError` analogue). Subclasses
+ * {@link NotDispatchedError} so every existing `instanceof NotDispatchedError`
+ * check and quota-refund classification keeps working; the specific type lets
+ * callers distinguish "client closed" from a transport failure.
+ */
+export class ClientClosedError extends NotDispatchedError {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = "ClientClosedError";
+    Object.setPrototypeOf(this, ClientClosedError.prototype);
+  }
+}
+
+/**
+ * Type guard for {@link NotDispatchedError}. The transport-failure marker
+ * used by `MpesaClient`'s daily-quota refund classification. Returns
+ * `true` ONLY for a `NotDispatchedError` instance — a plain `Error`
+ * carrying the same message, or any typed `MpesaError`, is NOT
+ * not-dispatched. `ClientClosedError` instances match via inheritance.
+ */
+export function isNotDispatchedError(err: unknown): boolean {
+  return err instanceof NotDispatchedError;
 }
 
 /**
