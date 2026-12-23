@@ -81,11 +81,59 @@ distinction:
 - a JSON **object** body is the raw JSON document — the engines receive the
   serialised object.
 
-The three harnesses implement this identically: Go takes the raw JSON bytes
-of the fixture file, Python re-serialises the decoded object (or encodes the
-string), TypeScript uses `JSON.stringify`. A body that is quoted JSON is a
-DIFFERENT wire body from the same JSON unquoted, and the corpus must be able
-to express both.
+A JSON **string** body is byte-for-byte identical in all three harnesses:
+Go decodes the fixture's JSON string to its UTF-8 bytes, Python encodes the
+string as UTF-8, TypeScript passes the string through. A body that is quoted
+JSON is therefore a DIFFERENT wire body from the same JSON unquoted, and the
+corpus can express both.
+
+A JSON **object** body is semantically the same JSON document in all three,
+but its WIRE BYTES ARE NOT IDENTICAL: Go passes the raw bytes of the body as
+written in the fixture file (preserving whitespace, key order and any
+duplicate object keys), Python decodes and re-serialises with `json.dumps`
+(default separators and ASCII escaping), and TypeScript uses compact
+`JSON.stringify`. Fixture authors must therefore keep object bodies
+semantic-only — do not rely on exact whitespace, key order, escaping, or
+duplicate keys of an object body — and use a JSON **string** body when a
+test needs exact raw bytes. A fixture whose expectation depends on raw-byte
+framing (or on the content type derived from the first byte) should encode
+that framing as a string body.
+
+**Raw-body fidelity limitation (known gap).** Because of the object-body
+serialisation difference above, the corpus does not guarantee byte-identical
+raw bodies across the three harnesses for OBJECT bodies. A JSON string body
+— including a BOM-prefixed or duplicate-JSON-key string body — is
+byte-identical in all three harnesses, because Go decodes the fixture's JSON
+string to its UTF-8 bytes, Python encodes the string as UTF-8 and TypeScript
+passes the string through. Any difference in how the engines' decoders treat
+such bytes (for example BOM handling) is an engine divergence tracked in
+`known-divergences.md`, not a harness-serialisation difference. The shared
+expectations are semantic JSON outcomes; a byte-exact wire test must use a
+string body so all three harnesses produce the identical bytes.
+
+### Supported kinds and corpus gaps
+
+Only three fixture `kind` values are supported by all three harnesses:
+`stk_callback`, `balance_segment`, and `error_envelope`. Each harness's
+dispatch table (`go/contract_test.go`, `python/tests/test_contract.py`,
+`typescript/test/contract.test.ts`) fails loudly on any other kind.
+
+Known gaps (follow-ups, out of scope for the contract-only change):
+- **No `async_result` kind** — async-result parsing (six-scalar envelope,
+  `ResultType`, parameters/reference data) is pinned only by the engines'
+  own tests. Adding a shared async-result fixture requires adding an
+  `async_result` branch to all three harnesses first.
+- **No parse-rejection fixtures** — the schema asserts parsed outcomes
+  (`class`, `resultCode`, metadata) and has no expected-error shape, so
+  malformed-input rejections (e.g. a callback missing `ResultDesc`, a
+  non-scalar envelope member, bad section shapes) cannot be expressed as
+  shared fixtures; they are pinned in engine tests and tracked in
+  `known-divergences.md`.
+- **No raw-byte-sensitive object bodies** — see the raw-body fidelity
+  limitation above; use string bodies for exact bytes.
+- Non-standard JSON literals (`NaN`, `Infinity`) cannot be stored in a
+  fixture JSON at all; the non-finite error-envelope divergence is tracked
+  in `known-divergences.md`.
 
 ## The content-type rule
 
@@ -175,7 +223,11 @@ duplicate-key fixture expects the FIRST value.
 | `stk-callback-amount-decimal-string` | `stk_callback` | Pins both the raw wire shape (`"100.00"` is the same whole KES as `100`) and typed `.00` acceptance through the strict amount accessor | green everywhere |
 | `stk-callback-amount-not-plain-decimal` | `stk_callback` | The metadata value stays the string `"1e3"` — a value the plain-decimal grammar rejects — and matches the expectation textually | green everywhere |
 | `balance-over-2p53` | `balance_segment` | A balance beyond 2**53 is SKIPPED and counted, never returned rounded | green everywhere |
+| `balance-valid-row` | `balance_segment` | A normal `\|`-separated balance row parses to one segment with no skips (the positive control beside `balance-over-2p53`) | green everywhere |
+| `stk-callback-failure` | `stk_callback` | A documented terminal failure `ResultCode` (`1032`, request cancelled) classifies as `failure` | green everywhere |
 | `error-envelope-numeric-code` | `error_envelope` | A numeric `errorCode` is coerced to its wire string form | green everywhere |
+| `error-envelope-boolean-code` | `error_envelope` | A boolean `errorCode` is rendered as its JSON text (`false`), pinning Go `FlexString`/Python `_envelope_value`/TS `coerceEnvelopeField` parity | green everywhere |
+| `error-envelope-empty-object` | `error_envelope` | A valid JSON object with no envelope members yields the generic message and NO error code | green everywhere |
 | `error-envelope-unparseable` | `error_envelope` | A non-JSON body yields the generic message and NO error code | green everywhere |
 
 ## Red state: none — and that is not the same as "never red"
@@ -229,6 +281,16 @@ reintroduce; a defect fixed WITH a fixture cannot be.
   joined by `&`.
 - TypeScript's `parseBalanceSegments` returns ONLY the kept rows — it has
   no skipped counter (Go and Python do) — so `expect.skipped` is asserted
-  by Go and Python alone.
+  by Go and Python alone. The TypeScript harness additionally sanity-checks
+  that the fixture blob carries a `|`-delimited row and that a known-good
+  row parses, so a parser that always returns `[]` cannot pass the segment
+  count silently.
 - Fixture ids must be unique: all three harnesses fail loudly on a
   duplicate.
+- Object bodies are re-serialised differently by the three harnesses (Go
+  keeps the fixture's raw JSON bytes; Python uses `json.dumps`; TypeScript
+  uses `JSON.stringify`) — use a JSON string body when exact byte fidelity
+  matters.
+- New `kind` values (e.g. an `async_result` kind) require a dispatch
+  branch in all three harnesses; the current corpus supports only the three
+  kinds listed under "Top-level fields" / "Supported kinds and corpus gaps".

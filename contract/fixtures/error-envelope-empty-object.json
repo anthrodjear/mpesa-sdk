@@ -1,0 +1,10 @@
+{
+  "id": "error-envelope-empty-object",
+  "kind": "error_envelope",
+  "statusCode": 500,
+  "body": {},
+  "expect": {
+    "errorCode": null,
+    "errorMessage": "unexpected error response from gateway"
+  }
+}
