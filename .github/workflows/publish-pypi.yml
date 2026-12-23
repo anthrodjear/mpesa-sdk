@@ -245,7 +245,13 @@ jobs:
           # The runner's ambient setuptools may be older or absent, so install
           # the exact pin `[build-system].requires` builds with, here too.
           # Keep this pin in sync with `python/pyproject.toml`.
-          python -m pip install --upgrade pip --quiet
+          #
+          # `pip` itself is deliberately NOT upgraded here: an unpinned pip
+          # self-upgrade resolves whatever pip is newest on PyPI at release
+          # time (an unpinned, unverified download in the publish path). The
+          # setup-python-bundled pip is NOT pinned by this workflow - it moves
+          # with the runner image/toolcache - and is assumed new enough for
+          # `setuptools==84.2.1` and `build==1.6.1`.
           python -m pip install --quiet "setuptools==84.2.1"
           actual="$(cd python && python setup.py --version)"
           if [ "$actual" != "$VERSION" ]; then
@@ -257,7 +263,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
+          # No unpinned pip self-upgrade: pip floats on PyPI and would be an
+          # unpinned download in the release path. The setup-python-bundled
+          # pip is not pinned here (it moves with the runner image/toolcache);
+          # that bundled pip installs the exact pins below, and both `build`
+          # (its own isolated env) and `twine` work with it.
           python -m pip install "build==1.6.1" "twine==7.0.0"
 
       - name: Build sdist and wheel
@@ -266,18 +276,22 @@ jobs:
           set -euo pipefail
           cd python
           # Deterministic metadata timestamps: use the tagged commit's time
-          # so rebuilding the same ref yields byte-identical artifacts.
+          # so rebuilding the same ref yields reproducible artifacts.
           # Deriving it from the tag (not `date +%s`) is what makes a rerun
           # rebuild the same wheel byte-for-byte, which the publish job's
-          # "skip only when PyPI artifacts are byte-identical" check relies on.
+          # idempotency check relies on for the wheel.
           # `set -euo pipefail` plus an empty/unparseable value would silently
           # fall back to wall clock, so fail the build instead.
           # Measured: with this set, the wheel rebuilds byte-for-byte (every
           # zip entry is stamped at the epoch). The sdist still carries the
           # wall clock in its gzip header and in generated PKG-INFO/egg-info
           # mtimes -- setuptools does not clamp those (upstream behaviour), so
-          # a sdist rebuilt from the same tag can differ in bytes even though
-          # its contents match. Do not "fix" that by post-processing here.
+          # a sdist rebuilt from the same tag can differ in BYTES even though
+          # its extracted contents match. The publish job therefore compares
+          # the wheel byte-for-byte and the sdist by a deterministic digest of
+          # its extracted file contents (names, sizes, per-file sha256; tar
+          # mtimes, uid/gid and gzip headers excluded). Do not "fix" the sdist
+          # non-reproducibility by post-processing here.
           epoch="$(git log -1 --format=%ct)"
           if [ -z "$epoch" ] || ! [[ "$epoch" =~ ^[0-9]+$ ]]; then
             echo "Could not read a numeric commit timestamp for the release tag" >&2
@@ -354,7 +368,31 @@ jobs:
           name: python-dist
           path: python/dist
 
-      - name: Skip upload only when PyPI artifacts are byte-identical
+      - name: Skip upload only when PyPI distributions match what was built
+        # Behaviour (mirrors publish-npm.yml's content comparison):
+        #   version absent                          -> exists=false -> publish
+        #   wheel byte-identical, sdist contents
+        #   identical                               -> exists=true  -> skip
+        #   wheel byte-identical, sdist bytes differ
+        #   but extracted CONTENTS identical        -> exists=true  -> skip
+        #                                              + warning (setuptools
+        #                                              does not clamp the sdist
+        #                                              gzip header / PKG-INFO
+        #                                              mtimes; container bytes
+        #                                              are not reproducible)
+        #   wheel bytes differ                      -> hard fail (the wheel IS
+        #                                              reproducible; a byte
+        #                                              difference means different
+        #                                              code)
+        #   sdist or wheel CONTENTS differ          -> hard fail (the published
+        #                                              archive is not what this
+        #                                              workflow built)
+        #   artifact present only one side, or the
+        #   remote sdist cannot be downloaded /
+        #   read, or a file is missing from
+        #   python/dist                             -> hard fail (never skip on
+        #                                              an unresolved comparison)
+        #   PyPI metadata lookup not 200/404        -> hard fail
         id: pypi_check
         shell: bash
         env:
@@ -377,41 +415,239 @@ jobs:
 
           python3 - "$metadata" <<'PY'
           import hashlib
+          import io
           import json
           import pathlib
           import sys
+          import tarfile
+          import urllib.request
 
-          metadata = json.loads(pathlib.Path(sys.argv[1]).read_text())
-          remote = {
-              item["filename"]: item["digests"]["sha256"]
-              for item in metadata["urls"]
-          }
-          dist = pathlib.Path("python/dist")
-          local = {
-              path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-              for path in sorted(dist.iterdir())
-              if path.is_file()
-          }
-          if not local:
+          MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
+          DIST = pathlib.Path("python/dist")
+          metadata = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+
+          remote_by_name = {}
+          for item in metadata.get("urls", []):
+              filename = item.get("filename")
+              if filename:
+                  remote_by_name[filename] = item
+
+          local_paths = sorted(p for p in DIST.iterdir() if p.is_file())
+          if not local_paths:
               sys.exit("No distributions found in python/dist; refusing to skip.")
+          local = {p.name: p for p in local_paths}
+
+          def sha256_bytes(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def local_sha256(path):
+              h = hashlib.sha256()
+              with path.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def download_bytes(item, filename):
+              """(bytes, error) for a PyPI artifact URL; https-only and size-capped."""
+              url = item.get("url")
+              if not isinstance(url, str) or not url:
+                  return None, "PyPI metadata has no download URL"
+              if not url.startswith("https://"):
+                  scheme = url.split(":", 1)[0] if ":" in url else "unknown"
+                  return None, f"PyPI download URL scheme '{scheme}' is not https; refusing to download"
+              try:
+                  with urllib.request.urlopen(url, timeout=60) as resp:
+                      final_url = resp.geturl() if hasattr(resp, "geturl") else url
+                      if not isinstance(final_url, str) or not final_url.startswith("https://"):
+                          return None, "PyPI download redirected to a non-https URL; refusing to use it"
+                      headers = getattr(resp, "headers", None)
+                      raw_len = headers.get("Content-Length") if headers is not None else None
+                      if raw_len is not None:
+                          try:
+                              declared = int(raw_len)
+                          except (TypeError, ValueError):
+                              return None, "PyPI download sent an unparseable Content-Length; refusing to compare contents"
+                          if declared > MAX_DOWNLOAD_BYTES:
+                              return None, f"PyPI artifact Content-Length {declared} exceeds the {MAX_DOWNLOAD_BYTES} byte cap"
+                      data = resp.read(MAX_DOWNLOAD_BYTES + 1)
+                      if len(data) > MAX_DOWNLOAD_BYTES:
+                          return None, f"downloaded PyPI artifact exceeds the {MAX_DOWNLOAD_BYTES} byte cap"
+                      return data, None
+              except Exception as exc:  # noqa: BLE001
+                  return None, f"could not download PyPI artifact: {type(exc).__name__}"
+
+          def canonical_digest(members):
+              canon = hashlib.sha256()
+              for name in sorted(members):
+                  size, digest = members[name]
+                  canon.update(f"{name}\0{size}\0{digest}\n".encode("utf-8"))
+              return canon.hexdigest()
+
+          def sdist_content_digest(data):
+              """(digest, {name: (size, sha256)}) for an sdist's extracted file contents.
+
+              Covers regular files only (sorted member name, size, per-file
+              sha256); directory entries are ignored because tar tools differ
+              on whether they emit them. tar metadata (mtime, uid/gid, mode,
+              member order) and gzip framing are deliberately excluded: those
+              are the fields setuptools/`tar` do not keep stable between
+              builds of the same tree.
+              """
+              members = {}
+              with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+                  for member in tf.getmembers():
+                      if member.isdir():
+                          continue
+                      if not member.isfile():
+                          # A symlink, device or other special entry is not
+                          # ordinary sdist content; fail closed rather than
+                          # silently ignoring an entry that differs.
+                          raise ValueError(f"unsupported non-regular member {member.name!r}")
+                      extracted = tf.extractfile(member)
+                      if extracted is None:
+                          raise ValueError(f"member {member.name!r} has no readable data")
+                      payload = extracted.read()
+                      if member.name in members:
+                          raise ValueError(f"duplicate sdist member {member.name!r}")
+                      members[member.name] = (len(payload), sha256_bytes(payload))
+              if not members:
+                  raise ValueError("sdist contains no regular files")
+              return canonical_digest(members), members
+
+          def wheel_entries_digest(data):
+              """Deterministic digest of a wheel's zip entries (name, size, sha256)."""
+              import zipfile
+              members = {}
+              with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                  for info in zf.infolist():
+                      if info.is_dir():
+                          continue
+                      members[info.filename] = (info.file_size, sha256_bytes(zf.read(info)))
+              if not members:
+                  raise ValueError("wheel contains no files")
+              return canonical_digest(members)
 
           problems = []
-          for filename in sorted(local):
-              if filename not in remote:
-                  problems.append(f"{filename}: absent from this PyPI release")
-              elif remote[filename] != local[filename]:
-                  problems.append(
-                      f"{filename}: local sha256 {local[filename]} != PyPI sha256 {remote[filename]}"
-                  )
-          for filename in sorted(set(remote) - set(local)):
+          warnings = []
+          local_names = set(local)
+          remote_names = set(remote_by_name)
+
+          for filename in sorted(local_names - remote_names):
+              problems.append(f"{filename}: absent from this PyPI release")
+          for filename in sorted(remote_names - local_names):
               problems.append(f"{filename}: on PyPI but missing locally")
+
+          for filename in sorted(local_names & remote_names):
+              item = remote_by_name[filename]
+              local_path = local[filename]
+              remote_digest = (item.get("digests") or {}).get("sha256")
+              local_digest = local_sha256(local_path)
+
+              if filename.endswith(".whl"):
+                  if not remote_digest:
+                      problems.append(f"{filename}: PyPI metadata carries no sha256 digest")
+                      continue
+                  if remote_digest == local_digest:
+                      continue
+                  # The wheel rebuilds byte-for-byte with SOURCE_DATE_EPOCH;
+                  # a byte difference is not benign. Still compare contents so
+                  # the failure says whether code differs or only framing.
+                  remote_bytes, download_error = download_bytes(item, filename)
+                  if download_error:
+                      problems.append(
+                          f"{filename}: local sha256 {local_digest} != PyPI sha256 {remote_digest}; {download_error}"
+                      )
+                      continue
+                  remote_sha = sha256_bytes(remote_bytes)
+                  if remote_sha != remote_digest:
+                      problems.append(
+                          f"{filename}: downloaded wheel sha256 {remote_sha} does not match PyPI metadata {remote_digest}"
+                      )
+                      continue
+                  try:
+                      remote_content = wheel_entries_digest(remote_bytes)
+                      local_content = wheel_entries_digest(local_path.read_bytes())
+                  except Exception as exc:  # noqa: BLE001
+                      problems.append(f"{filename}: could not compare wheel contents: {exc}")
+                      continue
+                  if remote_content == local_content:
+                      problems.append(
+                          f"{filename}: container bytes differ from PyPI (local {local_digest} != PyPI {remote_digest}) although wheel contents match; the wheel must be byte-reproducible, so this is treated as a mismatch"
+                      )
+                  else:
+                      problems.append(
+                          f"{filename}: wheel CONTENTS differ from PyPI (local sha256 {local_digest} != PyPI sha256 {remote_digest})"
+                      )
+                  continue
+
+              if filename.endswith(".tar.gz"):
+                  try:
+                      local_content, local_members = sdist_content_digest(local_path.read_bytes())
+                  except Exception as exc:  # noqa: BLE001
+                      problems.append(f"{filename}: local sdist could not be read: {exc}")
+                      continue
+                  if not remote_digest:
+                      problems.append(f"{filename}: PyPI metadata carries no sha256 digest")
+                      continue
+                  if remote_digest == local_digest:
+                      continue
+                  remote_bytes, download_error = download_bytes(item, filename)
+                  if download_error:
+                      problems.append(
+                          f"{filename}: could not download PyPI sdist for content comparison: {download_error}"
+                      )
+                      continue
+                  actual_remote_sha = sha256_bytes(remote_bytes)
+                  if actual_remote_sha != remote_digest:
+                      problems.append(
+                          f"{filename}: downloaded sdist sha256 {actual_remote_sha} does not match PyPI metadata {remote_digest}"
+                      )
+                      continue
+                  try:
+                      remote_content, remote_members = sdist_content_digest(remote_bytes)
+                  except Exception as exc:  # noqa: BLE001
+                      problems.append(f"{filename}: downloaded PyPI sdist could not be read: {exc}")
+                      continue
+                  if remote_content == local_content:
+                      warnings.append(
+                          f"{filename}: container bytes differ from PyPI (local {local_digest} != PyPI {actual_remote_sha}) but extracted CONTENTS are identical ({len(local_members)} files); skipping because the published code is what was built"
+                      )
+                  else:
+                      only_local = sorted(set(local_members) - set(remote_members))
+                      only_remote = sorted(set(remote_members) - set(local_members))
+                      changed = sorted(
+                          name for name in set(local_members) & set(remote_members)
+                          if local_members[name] != remote_members[name]
+                      )
+                      detail = []
+                      if only_local:
+                          detail.append("only locally: " + ", ".join(only_local[:10]))
+                      if only_remote:
+                          detail.append("only on PyPI: " + ", ".join(only_remote[:10]))
+                      if changed:
+                          detail.append("different bytes: " + ", ".join(changed[:10]))
+                      problems.append(
+                          f"{filename}: sdist CONTENTS differ from PyPI (local digest {local_content[:16]} != PyPI digest {remote_content[:16]})"
+                          + (" [" + "; ".join(detail) + "]" if detail else "")
+                      )
+                  continue
+
+              # Unknown artifact type: fall back to byte comparison only.
+              if not remote_digest:
+                  problems.append(f"{filename}: PyPI metadata carries no sha256 digest")
+              elif remote_digest != local_digest:
+                  problems.append(
+                      f"{filename}: local sha256 {local_digest} != PyPI sha256 {remote_digest}"
+                  )
 
           if problems:
               sys.exit(
                   "Artifacts differ from the immutable PyPI release; refusing to skip:\n  "
                   + "\n  ".join(problems)
               )
-          print("All distributions match PyPI byte-for-byte; skipping upload.")
+          for message in warnings:
+              print(f"::warning::{message}")
+          print("All distributions match PyPI (wheel byte-for-byte, sdist by content); skipping upload.")
           PY
 
           echo "exists=true" >> "$GITHUB_OUTPUT"

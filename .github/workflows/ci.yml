@@ -23,12 +23,14 @@ on:
 
 # Least privilege for GITHUB_TOKEN, applied to every job in this file.
 #
-# This is the load-bearing fix. ci.yml runs `npm ci`, which executes
-# devDependency install scripts, plus pytest, bandit, govulncheck and tsc over
-# whatever a pull request contains. Without this block every one of those steps
-# inherits the repository's default GITHUB_TOKEN scope, so a malicious or
-# compromised dependency in a PR gets a credential rather than just code
-# execution. `contents: read` is the only scope anything here needs:
+# This is the load-bearing fix. The `typescript` job runs plain `npm ci`,
+# which executes devDependency install scripts, and the `go` / `python` /
+# `typescript` jobs run vet, lint, pytest and tsc over whatever a pull request
+# contains; the `security` job runs `npm ci --ignore-scripts` (plus bandit,
+# govulncheck and pip-audit) after its CodeQL gate. Without this block every
+# one of those steps inherits the repository's default GITHUB_TOKEN scope, so a
+# malicious or compromised dependency in a PR gets a credential rather than
+# just code execution. `contents: read` is the only scope anything here needs:
 #
 #   actions/checkout ............... read (clone)
 #   actions/setup-go | setup-node .. cache writes go through ACTIONS_RUNTIME_TOKEN,
@@ -54,6 +56,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Keep the read-only GITHUB_TOKEN out of .git/config: this job later
+          # runs PR-controlled Go code (vet, lint, test), which must not find
+          # a credential in the checkout.
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # Exact patch, matching the `go` directive in go/go.mod and the
@@ -107,6 +114,11 @@ jobs:
         python-version: ['3.11', '3.12', '3.13']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Keep the read-only GITHUB_TOKEN out of .git/config: this job later
+          # runs PR-controlled install/test code (`pip install -e ".[dev]"`,
+          # pytest), which must not find a credential in the checkout.
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
@@ -235,6 +247,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Keep the read-only GITHUB_TOKEN out of .git/config: this job later
+          # runs PR-controlled install/build/test code (`npm ci`, `npm run
+          # typecheck`, vitest), which must not find a credential in the
+          # checkout.
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
@@ -249,6 +267,14 @@ jobs:
       - name: Typecheck examples
         run: npm run typecheck:examples
         working-directory: typescript
+      - name: Typecheck tests
+        run: npm run typecheck:tests
+        working-directory: typescript
+      - name: Build
+        # Compiles both the ESM and CJS outputs (and writes the CJS package
+        # marker) so dual-build drift is caught here, not only at publish.
+        run: npm run build
+        working-directory: typescript
       - name: Test
         # --coverage prints per-file statement coverage in the job log (the
         # 0.4.0 review's open item: TS coverage was unmeasurable). No
@@ -262,9 +288,9 @@ jobs:
       # linter). That duplicate is gone. The dead-code gate is real now: the
       # Typecheck steps run the tsconfig strictness flags
       # (noUnusedLocals/noUnusedParameters/noFallthroughCasesInSwitch) over
-      # both tsconfig.json (src) and tsconfig.examples.json (examples, via
-      # `extends`). If a real linter is adopted later, add its pinned install
-      # and step together in the same commit.
+      # tsconfig.json (src), tsconfig.examples.json (examples, via `extends`)
+      # and tsconfig.test.json (tests). If a real linter is adopted later, add
+      # its pinned install and step together in the same commit.
 
   security:
     runs-on: ubuntu-latest
@@ -296,6 +322,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # Keep the read-only GITHUB_TOKEN out of .git/config: steps below
+          # execute PR-controlled code (`pip install -e ".[dev]"`, `npm ci`),
+          # which must not find a credential in the checkout.
+          persist-credentials: false
 
       # -------------------------------------------------------------------
       # Secret scan: gitleaks CLI, pinned by release version AND by the SHA-256
@@ -445,7 +475,19 @@ jobs:
       # deliberately NOT uploaded to Code Scanning: that would need
       # `security-events: write` on a job that executes untrusted PR code, and
       # fork PRs hold a read-only token regardless. The SARIF is gated locally
-      # at the end of this job instead, keeping the token least-privilege.
+      # immediately below instead, keeping the token least-privilege.
+      #
+      # ORDERING (security review F4): init, autobuild, analyze and the SARIF
+      # gate ALL run before any step that executes PR-controlled install/test
+      # code (the `pip install -e ".[dev]"`, bandit, govulncheck and
+      # `npm ci --ignore-scripts` steps below). $RUNNER_TEMP is writable by
+      # anything that runs in this job, so a gate that read the SARIF after a
+      # PR install ran would be reading a file the PR could have replaced.
+      # Python and TypeScript analysis is extraction-only and needs no installed
+      # dependencies. Go autobuild compiles the PR Go module, but only with the
+      # trusted `setup-go` toolchain installed above: no `go test`, no dependency
+      # install scripts and no repo helper scripts run, so no PR install step is
+      # needed before the SARIF gate.
       # -------------------------------------------------------------------
       - name: Initialize CodeQL (Go, Python, TypeScript)
         uses: github/codeql-action/init@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
@@ -460,6 +502,203 @@ jobs:
         uses: github/codeql-action/autobuild@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           working-directory: go
+
+      - name: Analyze with CodeQL (SARIF only, no upload)
+        # `upload: never` + `upload-database: false` keep this job on the same
+        # read-only token as every other job: no SARIF/database upload, hence no
+        # `security-events: write`. Findings are enforced by the next step.
+        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          upload: never
+          upload-database: 'false'
+          output: ${{ runner.temp }}/codeql-results
+          post-processed-sarif-path: ${{ runner.temp }}/codeql-postprocessed
+
+      - name: Enforce CodeQL High/Critical findings (hard gate)
+        # CodeQL's `analyze` step does not fail on findings by itself when
+        # uploads are disabled, so the gate is explicit. Threshold matches the
+        # npm audit gate: >= 7.0 is High/Critical on the SARIF
+        # `security-severity` scale; lower severities are triage-only. Only IDs
+        # and locations are printed - never result snippets or secrets.
+        #
+        # FAIL-CLOSED ON RULE RESOLUTION (security review F3). The CodeQL CLI
+        # writes query-pack rules under run.tool.extensions[*].rules, not only
+        # run.tool.driver.rules. Indexing the driver alone left every
+        # extension rule unresolved, read its severity as 0.0, and passed a
+        # High/Critical finding. Rules from the driver AND every extension are
+        # indexed now, and a result whose rule cannot be resolved is itself
+        # BLOCKING (reported by rule id and location only) rather than scored
+        # 0.0. A non-empty `ruleId` that is not indexed is never rescued by a
+        # mismatched `rule.index` / `rule.toolComponent.index`; the index
+        # fallback is used only when the result carries no explicit rule id.
+        # A rule that resolves but carries no `security-severity` is a
+        # non-scored query and counts as 0.0 by design, not silently skipped.
+        #
+        # ORDERING (security review F4): this step runs immediately after
+        # analyze and BEFORE any step that executes PR-controlled code (see
+        # the ordering note above), so $RUNNER_TEMP still holds only the SARIF
+        # files CodeQL wrote.
+        run: |
+          python - <<'PY'
+          import glob, json, os, sys
+
+          THRESHOLD = 7.0
+
+          def parse_severity(rule):
+              """Numeric security-severity of a rule, or None when absent/unparseable."""
+              if not isinstance(rule, dict):
+                  return None
+              props = rule.get("properties")
+              if not isinstance(props, dict):
+                  return None
+              raw = props.get("security-severity")
+              if raw is None:
+                  return None
+              try:
+                  return float(raw)
+              except (TypeError, ValueError):
+                  return None
+
+          def components(run):
+              """tool.driver plus every tool.extensions[*] component that is a dict."""
+              tool = run.get("tool") or {}
+              out = []
+              driver = tool.get("driver")
+              if isinstance(driver, dict):
+                  out.append(driver)
+              for ext in tool.get("extensions") or []:
+                  if isinstance(ext, dict):
+                      out.append(ext)
+              return out
+
+          def index_rules(run):
+              """id -> rule across driver AND extensions; duplicates keep the higher severity."""
+              rules = {}
+              for comp in components(run):
+                  for rule in comp.get("rules") or []:
+                      if not isinstance(rule, dict):
+                          continue
+                      rule_id = rule.get("id")
+                      if not isinstance(rule_id, str) or not rule_id:
+                          continue
+                      prev = rules.get(rule_id)
+                      if prev is None:
+                          rules[rule_id] = rule
+                          continue
+                      # A later component repeating an id must not downgrade an
+                      # earlier High/Critical rule; keep the higher severity.
+                      prev_s = parse_severity(prev)
+                      new_s = parse_severity(rule)
+                      if (new_s if new_s is not None else -1.0) > (prev_s if prev_s is not None else -1.0):
+                          rules[rule_id] = rule
+              return rules
+
+          def resolve_rule(result, run, rules):
+              """(rule id, resolved) for a SARIF result; unresolved never scores 0.0."""
+              rule_id = result.get("ruleId")
+              if isinstance(rule_id, str) and rule_id:
+                  if rule_id in rules:
+                      return rule_id, True
+                  # A non-empty ruleId that is not in the indexed metadata is
+                  # unresolved. Never let rule.index / rule.toolComponent.index
+                  # (or a rule.id reference) silently substitute a different
+                  # indexed rule and score that rule's severity: fail closed.
+                  return rule_id, False
+              ref = result.get("rule")
+              if isinstance(ref, dict):
+                  ref_id = ref.get("id")
+                  if isinstance(ref_id, str) and ref_id:
+                      if ref_id in rules:
+                          return ref_id, True
+                      return ref_id, False
+                  # No explicit rule id anywhere: fall back to rule.index.
+                  # rule.index is relative to tool.driver unless rule.toolComponent.index
+                  # selects an extension (toolComponent index is 0-based into extensions).
+                  idx = ref.get("index")
+                  if isinstance(idx, int) and not isinstance(idx, bool):
+                      tool = run.get("tool") if isinstance(run, dict) else None
+                      tool = tool if isinstance(tool, dict) else {}
+                      driver = tool.get("driver")
+                      comp = driver if isinstance(driver, dict) else None
+                      tc = ref.get("toolComponent")
+                      if isinstance(tc, dict) and isinstance(tc.get("index"), int) and not isinstance(tc.get("index"), bool):
+                          exts = tool.get("extensions") or []
+                          ti = tc["index"]
+                          comp = exts[ti] if isinstance(exts, list) and isinstance(ti, int) and 0 <= ti < len(exts) and isinstance(exts[ti], dict) else None
+                      if isinstance(comp, dict):
+                          comp_rules = comp.get("rules") or []
+                          if 0 <= idx < len(comp_rules) and isinstance(comp_rules[idx], dict):
+                              indexed = comp_rules[idx].get("id")
+                              if isinstance(indexed, str) and indexed in rules:
+                                  return indexed, True
+                              if isinstance(indexed, str) and indexed:
+                                  return indexed, False
+              return "<missing ruleId>", False
+
+          roots = [os.path.join(os.environ["RUNNER_TEMP"], d)
+                   for d in ("codeql-results", "codeql-postprocessed")]
+          paths = sorted({p for root in roots
+                          for p in glob.glob(os.path.join(root, "**", "*.sarif"), recursive=True)})
+          if not paths:
+              print("::error::CodeQL produced no SARIF results - refusing to pass the gate")
+              sys.exit(1)
+
+          seen_blocking = set()
+          seen_unresolved = set()
+          blocking = []
+          unresolved = []
+          for path in paths:
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      doc = json.load(fh)
+              except (OSError, ValueError) as exc:
+                  print(f"::error::CodeQL SARIF {os.path.basename(path)} could not be read/parsed: {type(exc).__name__} - refusing to pass the gate")
+                  sys.exit(1)
+              runs = doc.get("runs")
+              if not isinstance(runs, list) or not runs:
+                  print(f"::error::CodeQL SARIF {os.path.basename(path)} has no runs - refusing to pass the gate")
+                  sys.exit(1)
+              for run in runs:
+                  if not isinstance(run, dict):
+                      print(f"::error::CodeQL SARIF {os.path.basename(path)} contains a non-object run - refusing to pass the gate")
+                      sys.exit(1)
+                  rules = index_rules(run)
+                  for result in run.get("results") or []:
+                      if not isinstance(result, dict):
+                          continue
+                      rule_id, resolved = resolve_rule(result, run, rules)
+                      location = ""
+                      try:
+                          location = result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+                      except (KeyError, IndexError, TypeError):
+                          pass
+                      key = (rule_id, location)
+                      if not resolved:
+                          if key not in seen_unresolved:
+                              seen_unresolved.add(key)
+                              unresolved.append(key)
+                          continue
+                      severity = parse_severity(rules[rule_id])
+                      if severity is None or severity < THRESHOLD:
+                          continue
+                      if key not in seen_blocking:
+                          seen_blocking.add(key)
+                          blocking.append(key)
+
+          if unresolved:
+              for rule_id, location in unresolved[:50]:
+                  print(f"::error::CodeQL result with UNRESOLVED rule {rule_id} at {location or 'unknown location'} - rule metadata is missing from the SARIF; refusing to pass the gate")
+              if len(unresolved) > 50:
+                  print(f"::error::... and {len(unresolved) - 50} more results with unresolved rules")
+          if blocking:
+              for rule_id, location in blocking[:50]:
+                  print(f"::error::CodeQL {rule_id} (High/Critical) at {location or 'unknown location'}")
+              if len(blocking) > 50:
+                  print(f"::error::... and {len(blocking) - 50} more High/Critical CodeQL findings")
+          if unresolved or blocking:
+              sys.exit(1)
+          print(f"CodeQL gate passed: {len(paths)} SARIF file(s), all result rules resolved, no High/Critical findings")
+          PY
 
       - name: Install govulncheck
         # Pinned, not `@latest`. `@latest` resolved mutable upstream content at
@@ -524,7 +763,15 @@ jobs:
         working-directory: python
 
       - name: Install dependencies (TypeScript)
-        run: npm ci
+        # --ignore-scripts: `npm ci` runs devDependency install scripts over
+        # whatever a pull request contains, in a job that has already finished
+        # its analysis gate. The TypeScript toolchain here (tsc, vitest,
+        # @vitest/coverage-v8) needs no native postinstall, and the one
+        # install-script package in the lockfile is an optional macOS-only
+        # binary (fsevents), so skipping lifecycle scripts loses nothing.
+        # It also removes one more PR-controlled execution path after the
+        # CodeQL gate (see the ordering note above).
+        run: npm ci --ignore-scripts
         working-directory: typescript
 
       - name: Run npm audit (TypeScript)
@@ -533,72 +780,6 @@ jobs:
         # the log for triage instead of blocking every PR.
         run: npm audit --audit-level=high
         working-directory: typescript
-
-      - name: Analyze with CodeQL (SARIF only, no upload)
-        # `upload: never` + `upload-database: false` keep this job on the same
-        # read-only token as every other job: no SARIF/database upload, hence no
-        # `security-events: write`. Findings are enforced by the next step.
-        uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
-        with:
-          upload: never
-          upload-database: 'false'
-          output: ${{ runner.temp }}/codeql-results
-          post-processed-sarif-path: ${{ runner.temp }}/codeql-postprocessed
-
-      - name: Enforce CodeQL High/Critical findings (hard gate)
-        # CodeQL's `analyze` step does not fail on findings by itself when
-        # uploads are disabled, so the gate is explicit. Threshold matches the
-        # npm audit gate: >= 7.0 is High/Critical on the SARIF
-        # `security-severity` scale; lower severities are triage-only. Only IDs
-        # and locations are printed - never result snippets or secrets.
-        run: |
-          python - <<'PY'
-          import glob, json, os, sys
-
-          roots = [os.path.join(os.environ["RUNNER_TEMP"], d)
-                   for d in ("codeql-results", "codeql-postprocessed")]
-          paths = sorted(p for root in roots for p in glob.glob(os.path.join(root, "*.sarif")))
-          if not paths:
-              print("::error::CodeQL produced no SARIF results - refusing to pass the gate")
-              sys.exit(1)
-
-          seen = set()
-          blocking = []
-          for path in paths:
-              with open(path, encoding="utf-8") as fh:
-                  doc = json.load(fh)
-              for run in doc.get("runs", []):
-                  rules = {r.get("id", ""): r
-                           for r in run.get("tool", {}).get("driver", {}).get("rules", [])}
-                  for result in run.get("results", []):
-                      rule_id = result.get("ruleId", "?")
-                      rule = rules.get(rule_id, {})
-                      raw = rule.get("properties", {}).get("security-severity")
-                      try:
-                          severity = float(raw) if raw is not None else 0.0
-                      except (TypeError, ValueError):
-                          severity = 0.0
-                      if severity < 7.0:
-                          continue
-                      location = ""
-                      try:
-                          location = result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
-                      except (KeyError, IndexError, TypeError):
-                          pass
-                      key = (rule_id, location)
-                      if key in seen:
-                          continue
-                      seen.add(key)
-                      blocking.append((rule_id, location))
-
-          if blocking:
-              for rule_id, location in blocking[:50]:
-                  print(f"::error::CodeQL {rule_id} (High/Critical) at {location or 'unknown location'}")
-              if len(blocking) > 50:
-                  print(f"::error::... and {len(blocking) - 50} more High/Critical CodeQL findings")
-              sys.exit(1)
-          print(f"CodeQL gate passed: {len(paths)} SARIF file(s), no High/Critical findings")
-          PY
 
       - name: Coverage baseline report (non-blocking)
         # Coverage IS measured by the three engine jobs (`go test -cover`,

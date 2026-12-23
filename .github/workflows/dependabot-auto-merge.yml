@@ -1,8 +1,15 @@
 name: Dependabot Auto-Merge
 
-# Auto-merges ONLY patch bumps of development dependencies into `develop`.
-# Everything else -- production dependency patches, all minors, all majors --
-# is left untouched for manual owner review.
+# Merges ONLY a semver-patch bump of a development dependency into `develop`,
+# and only when every changed declaration classifies as development-only.
+# Security review F7: in this repository that is now never true for the npm
+# ecosystem. Every devDependency in `typescript/package.json` (typescript,
+# vitest, @vitest/coverage-v8, @types/node) is build/test tooling that shapes
+# the published dist/ and runs in the release build (ci.yml runs vitest
+# --coverage, publish-npm.yml runs npm run build / npm test), so ANY
+# devDependency change there is skipped with a visible reason for manual owner
+# review. Production dependency patches, all minors, all majors and GitHub
+# Actions bumps remain manual as before.
 #
 # ===========================================================================
 # WHY THIS IS TRIGGERED BY `workflow_run` AND NOT BY `pull_request`
@@ -175,10 +182,27 @@ jobs:
           # Reports the skip in the job summary and then exits 0. It also sets
           # an output so the Summary step below knows the reason has already
           # been reported and does not print a second, vaguer version of it.
+          # Writes a single-line GITHUB_OUTPUT entry. Values derived from PR or
+          # API data are stripped of control characters first (security review
+          # F16): a newline in a value would start a new output key in
+          # $GITHUB_OUTPUT and let PR-controlled text rewrite other outputs.
+          write_output() {
+            local key="$1" value="$2" safe
+            # Validate for newlines BEFORE tr translates control characters,
+            # otherwise the post-tr check would be dead code.
+            case "$value" in
+              *$'\n'*|*$'\r'*) echo "::error::refusing to write a multi-line value for output '$key'" >&2; exit 1 ;;
+            esac
+            safe="$(printf '%s' "$value" | LC_ALL=C tr '[:cntrl:]' ' ')"
+            printf '%s=%s\n' "$key" "$safe" >> "$GITHUB_OUTPUT"
+          }
+
           skip() {
-            echo "::notice::Skipped: $1"
-            printf '### Dependabot auto-merge: SKIPPED\n\nPR #%s: %s\n\nNothing was merged.\n' "${PR_NUMBER:-unknown}" "$1" >> "$GITHUB_STEP_SUMMARY"
-            echo "out_of_scope=$1" >> "$GITHUB_OUTPUT"
+            local reason
+            reason="$(printf '%s' "$1" | LC_ALL=C tr '[:cntrl:]' ' ')"
+            echo "::notice::Skipped: $reason"
+            printf '### Dependabot auto-merge: SKIPPED\n\nPR #%s: %s\n\nNothing was merged.\n' "${PR_NUMBER:-unknown}" "$reason" >> "$GITHUB_STEP_SUMMARY"
+            write_output out_of_scope "$reason"
             exit 0
           }
 
@@ -257,10 +281,13 @@ jobs:
             exit 1
           fi
 
-          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
-          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
-          echo "pr_base_sha=$PR_BASE_SHA" >> "$GITHUB_OUTPUT"
-          echo "head_sha=$PR_HEAD_SHA" >> "$GITHUB_OUTPUT"
+          # Single-line values only: pr_url/pr_base_sha/head_sha come from the
+          # API, and write_output strips control characters before appending
+          # to $GITHUB_OUTPUT (security review F16).
+          write_output pr_number "$PR_NUMBER"
+          write_output pr_url "$PR_URL"
+          write_output pr_base_sha "$PR_BASE_SHA"
+          write_output head_sha "$PR_HEAD_SHA"
 
       # ---------------------------------------------------------------------
       # Step 2 - classify the update.
@@ -436,24 +463,29 @@ jobs:
             esac
           }
 
-          # --- toolchain carve-out: build/test tooling is never automatic ---
+          # --- npm devDependency carve-out: NO devDependency bump auto-merges ---
           #
-          # `typescript`, `vitest` and `@types/node` are the compiler, the test
-          # runner and the ambient Node typings that the release job actually
-          # runs (`npm run build`, `npm test`, `tsc --noEmit`). A patch bump of
-          # one of them recompiles the shipped dist/ and re-runs the suite that
-          # certifies it, so even though these are development dependencies in
-          # the manifest they must be human-reviewed before they can shape the
-          # published package. They are compared as a SET at the PR base versus
-          # the PR head: an unchanged set means the PR is not a toolchain bump
-          # and classification continues as before.
-          toolchain_declarations() {
+          # Security review F7. The previous version carved out only
+          # `typescript`, `vitest` and `@types/node`. Every devDependency in
+          # `typescript/package.json` is build/test tooling that executes in
+          # the npm release path (publish-npm.yml runs `npm run build` and
+          # `npm test`; ci.yml runs vitest --coverage), including
+          # `@vitest/coverage-v8` which was NOT in the old carve-out and could
+          # therefore auto-merge as a patch and run during coverage collection
+          # in a job that later publishes. `typescript/package.json` has no
+          # runtime `dependencies`/`optionalDependencies`/`peerDependencies`,
+          # so any npm change that is not production is a full devDependencies
+          # tree change. The WHOLE sorted `devDependencies` object is compared
+          # at the PR base versus the PR head: ANY difference (add, remove,
+          # version change) is classified fail-closed as unknown with a
+          # visible skip reason and left for manual owner review.
+          dev_declarations() {
             local path="$1" ref="$2"
             case "$path" in
               */package.json)
                 gh api "repos/$GH_REPO/contents/$path?ref=$ref" --jq '.content' \
                   | tr -d '\n' | base64 -d \
-                  | jq -S -c '.devDependencies // {} | {typescript: .typescript, vitest: .vitest, "@types/node": .["@types/node"]}'
+                  | jq -S -c '.devDependencies // {}'
                 ;;
               *)
                 echo "UNKNOWN"
@@ -480,21 +512,51 @@ jobs:
             esac
           }
 
-          CHANGED=$(gh api "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
+          # Security review F16: paginate. The old single `?per_page=100` call
+          # silently inspected only the first 100 files; a PR touching more
+          # could hide a declaration change beyond page 1. `gh api --paginate
+          # --slurp` returns an array of page arrays, and `--slurp` cannot be
+          # combined with `--jq` in gh, so local jq flattens the pages. The
+          # file count is capped so an unbounded (or API-abused) change set
+          # fails closed rather than truncating.
+          if ! FILES_PAGES=$(gh api --paginate --slurp \
+            "repos/$GH_REPO/pulls/$PR_NUMBER/files?per_page=100"); then
+            DEPENDENCY_TYPE="unknown"
+            SKIP_REASON="could not list changed files for the pull request (files API pagination failed), so no dependency classification is possible"
+            CHANGED=""
+          elif ! FILES_JSON=$(printf '%s' "$FILES_PAGES" | jq -c '[.[] | .[]]'); then
+            DEPENDENCY_TYPE="unknown"
+            SKIP_REASON="the pull request file list could not be parsed, so no dependency classification is possible"
+            CHANGED=""
+          else
+            FILE_COUNT=$(printf '%s' "$FILES_JSON" | jq 'length')
+            if [ "$FILE_COUNT" -gt 300 ]; then
+              DEPENDENCY_TYPE="unknown"
+              SKIP_REASON="the pull request changes ${FILE_COUNT} files (> 300); refusing to classify an unusually large change set automatically"
+              CHANGED=""
+            else
+              CHANGED=$(printf '%s' "$FILES_JSON" | jq -r '.[].filename')
+            fi
+          fi
           echo "Changed files:"
           printf '%s\n' "$CHANGED" | sed 's/^/    /'
 
-          if [ -z "$CHANGED" ]; then
+          if [ -z "$CHANGED" ] && [ -z "$SKIP_REASON" ]; then
             DEPENDENCY_TYPE="unknown"
             SKIP_REASON="the pull request reports no changed files, so no dependency classification is possible"
-          else
+          elif [ -z "$SKIP_REASON" ]; then
             SEEN_DECLARATION=0
             PROD_TOUCHED=0
-            TOOLCHAIN_TOUCHED=0
+            DEV_TOUCHED=0
             UNSEEN=""
+            DEV_TOUCH_FILES=""
+            UNCHANGED_DECL_FILES=""
             # Process substitution, not a pipe: `while ... | ...` would run the
             # body in a subshell and discard the counters set inside it.
             while IFS= read -r file; do
+              # Strip a trailing CR so a CRLF-emitting jq cannot defeat the
+              # filename case matches (harmless on ubuntu-latest, defensive).
+              file="${file%$'\r'}"
               [ -n "$file" ] || continue
               if is_derived_artifact "$file"; then
                 echo "    (ignoring derived artifact: $file)"
@@ -502,30 +564,47 @@ jobs:
               fi
               if is_declaration_file "$file"; then
                 SEEN_DECLARATION=1
+                FILE_PROD_OK=1
+                FILE_PROD_CHANGED=0
+                FILE_DEV_OK=1
+                FILE_DEV_CHANGED=0
                 BEFORE=$(prod_declarations "$file" "$PR_BASE_SHA")
                 AFTER=$(prod_declarations "$file" "$HEAD_SHA")
                 if [ "$BEFORE" = "UNKNOWN" ] || [ "$AFTER" = "UNKNOWN" ]; then
+                  FILE_PROD_OK=0
                   UNSEEN="${UNSEEN}${file} (unreadable) "
                 elif [ "$BEFORE" != "$AFTER" ]; then
                   echo "    PRODUCTION declaration changed in $file"
                   echo "      base: $BEFORE"
                   echo "      head: $AFTER"
                   PROD_TOUCHED=1
+                  FILE_PROD_CHANGED=1
                 else
                   echo "    production declarations unchanged in $file - change is confined to development dependencies"
                 fi
-                # A toolchain bump is a DEVELOPMENT dependency change, so the
-                # production comparison above never reports it. Check it
-                # separately and force the fail-closed classification.
-                TOOL_BEFORE=$(toolchain_declarations "$file" "$PR_BASE_SHA")
-                TOOL_AFTER=$(toolchain_declarations "$file" "$HEAD_SHA")
-                if [ "$TOOL_BEFORE" = "UNKNOWN" ] || [ "$TOOL_AFTER" = "UNKNOWN" ]; then
-                  TOOLCHAIN_TOUCHED=1
-                elif [ "$TOOL_BEFORE" != "$TOOL_AFTER" ]; then
-                  echo "    BUILD/TEST TOOLCHAIN declaration changed in $file"
-                  echo "      base: $TOOL_BEFORE"
-                  echo "      head: $TOOL_AFTER"
-                  TOOLCHAIN_TOUCHED=1
+                # Any devDependency change is a DEVELOPMENT dependency change,
+                # so the production comparison above never reports it. Check
+                # the full devDependencies object separately and force the
+                # fail-closed classification (security review F7). A
+                # declaration file whose dev-side comparison is impossible
+                # (e.g. pip's python/setup.py) is also fail-closed, with its
+                # actual filename recorded for the skip reason.
+                DEV_BEFORE=$(dev_declarations "$file" "$PR_BASE_SHA")
+                DEV_AFTER=$(dev_declarations "$file" "$HEAD_SHA")
+                if [ "$DEV_BEFORE" = "UNKNOWN" ] || [ "$DEV_AFTER" = "UNKNOWN" ]; then
+                  DEV_TOUCHED=1
+                  FILE_DEV_OK=0
+                  DEV_TOUCH_FILES="${DEV_TOUCH_FILES}${file} (dev declarations could not be compared); "
+                elif [ "$DEV_BEFORE" != "$DEV_AFTER" ]; then
+                  echo "    devDependencies declaration changed in $file"
+                  echo "      base: $DEV_BEFORE"
+                  echo "      head: $DEV_AFTER"
+                  DEV_TOUCHED=1
+                  FILE_DEV_CHANGED=1
+                  DEV_TOUCH_FILES="${DEV_TOUCH_FILES}${file} (devDependencies changed); "
+                fi
+                if [ "$FILE_PROD_OK" = "1" ] && [ "$FILE_PROD_CHANGED" = "0" ] && [ "$FILE_DEV_OK" = "1" ] && [ "$FILE_DEV_CHANGED" = "0" ]; then
+                  UNCHANGED_DECL_FILES="${UNCHANGED_DECL_FILES}${file} "
                 fi
                 continue
               fi
@@ -537,25 +616,48 @@ jobs:
               SKIP_REASON="these changed files are not dependency declarations this workflow can classify, so the change cannot be shown to be development-only: ${UNSEEN}"
             elif [ "$PROD_TOUCHED" = "1" ]; then
               DEPENDENCY_TYPE="direct:production"
-            elif [ "$TOOLCHAIN_TOUCHED" = "1" ]; then
+            elif [ "$DEV_TOUCHED" = "1" ]; then
               # Fail-closed, same convention as "unreadable": UNKNOWN is never
               # "development", so the merge gate cannot read this as eligible.
-              # A compiler/test-runner patch shapes the published dist and must
-              # be human-reviewed.
+              # Every devDependency in typescript/package.json (typescript,
+              # vitest, @vitest/coverage-v8, @types/node) executes in the
+              # release build/test path and shapes the published dist, so no
+              # npm devDependency bump auto-merges; pip extras/tooling
+              # declarations (python/setup.py and unclassified pyproject
+              # changes) are likewise left for manual review.
               DEPENDENCY_TYPE="unknown"
-              SKIP_REASON="this PR bumps the build/test toolchain (typescript/vitest/@types/node); a patch of the compiler or test runner is left for manual owner review"
+              SKIP_REASON="this PR changes development declarations or has uncomparable development declarations in: ${DEV_TOUCH_FILES}All npm devDependencies (typescript/package.json) execute in the release build/test path and shape the published dist, and pip extras/tooling declarations are not safe to auto-merge; every one of these dependency changes is left for manual owner review"
+            elif [ -n "$UNCHANGED_DECL_FILES" ]; then
+              DEPENDENCY_TYPE="unknown"
+              SKIP_REASON="dependency declaration file(s) changed without any production or development dependency declaration difference: ${UNCHANGED_DECL_FILES}Refusing to classify a non-dependency manifest change as development-only; left for manual owner review"
             elif [ "$SEEN_DECLARATION" = "0" ]; then
               DEPENDENCY_TYPE="unknown"
               SKIP_REASON="no dependency declaration file was changed, so there is nothing to classify as a development dependency"
             else
-              DEPENDENCY_TYPE="direct:development"
+              DEPENDENCY_TYPE="unknown"
+              SKIP_REASON="no classifiable dependency declaration change was found, so this PR is left for manual owner review"
             fi
           fi
           echo "dependency-type: $DEPENDENCY_TYPE"
 
-          echo "update_type=$UPDATE_TYPE" >> "$GITHUB_OUTPUT"
-          echo "dependency_type=$DEPENDENCY_TYPE" >> "$GITHUB_OUTPUT"
-          echo "skip_reason=$SKIP_REASON" >> "$GITHUB_OUTPUT"
+          # Security review F16: safe single-line writes. SKIP_REASON embeds
+          # PR-controlled filenames; CR/LF/control characters are stripped so
+          # they cannot forge extra $GITHUB_OUTPUT keys or a fake
+          # `skip_reason=` empty value. The merge job also requires
+          # skip_reason to be literally empty as a second guard.
+          write_output() {
+            local key="$1" value="$2" safe
+            # Validate for newlines BEFORE tr translates control characters,
+            # otherwise the post-tr check would be dead code.
+            case "$value" in
+              *$'\n'*|*$'\r'*) echo "::error::refusing to write a multi-line value for output '$key'" >&2; exit 1 ;;
+            esac
+            safe="$(printf '%s' "$value" | LC_ALL=C tr '[:cntrl:]' ' ')"
+            printf '%s=%s\n' "$key" "$safe" >> "$GITHUB_OUTPUT"
+          }
+          write_output update_type "$UPDATE_TYPE"
+          write_output dependency_type "$DEPENDENCY_TYPE"
+          write_output skip_reason "$SKIP_REASON"
 
       # ---------------------------------------------------------------------
       # Step 3 - report. Mirrors the gate in the `merge` job below so every
@@ -569,7 +671,10 @@ jobs:
           UPDATE_TYPE: ${{ steps.classify.outputs.update_type }}
           DEPENDENCY_TYPE: ${{ steps.classify.outputs.dependency_type }}
           SKIP_REASON: ${{ steps.classify.outputs.skip_reason }}
-          ENABLED: ${{ steps.classify.outputs.update_type == 'version-update:semver-patch' && contains(steps.classify.outputs.dependency_type, 'development') }}
+          # skip_reason == '' is required here as well as in the merge job:
+          # a populated skip reason always wins over a positive-looking
+          # update/dependency classification (security review F16).
+          ENABLED: ${{ steps.classify.outputs.update_type == 'version-update:semver-patch' && steps.classify.outputs.dependency_type == 'direct:development' && steps.classify.outputs.skip_reason == '' }}
         run: |
           set -euo pipefail
           if [ "$ENABLED" = "true" ]; then
@@ -602,11 +707,15 @@ jobs:
     # The same patch-and-development-only gate as the old in-job step. All
     # outputs come from the read job, which re-asserted the actor/repo/ref/SHA
     # guards against the PR object over the API before producing them.
+    # skip_reason == '' is a second fail-closed guard (security review F16):
+    # a missing or empty-safe output must never allow a merge, and any
+    # populated skip reason blocks even if update/dependency look eligible.
     if: >-
       needs.resolve.outputs.out_of_scope == '' &&
+      needs.resolve.outputs.skip_reason == '' &&
       needs.resolve.outputs.pr_number != '' &&
       needs.resolve.outputs.update_type == 'version-update:semver-patch' &&
-      contains(needs.resolve.outputs.dependency_type, 'development')
+      needs.resolve.outputs.dependency_type == 'direct:development'
     runs-on: ubuntu-latest
     # The automatic GITHUB_TOKEN is read-only here: the write credential is the
     # short-lived App installation token minted in `resolve` and scoped to the
