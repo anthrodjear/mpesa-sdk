@@ -21,8 +21,8 @@ export function reportAndExit(err: unknown): never {
     // src/errors.ts. name is redundant with the instanceof branch, so prefer
     // the human-readable sanitized field.
     const trace = err.requestId ? `, requestId ${scrub(err.requestId)}` : "";
+    // codeql[js/clear-text-logging] All fields are Cc/Cf-sanitized and length-capped in errors.ts.
     console.error(
-      // codeql[js/clear-text-logging] All fields are Cc/Cf-sanitized and length-capped in errors.ts.
       `\n✗ Daraja error: ${scrub(err.errorMessage ?? err.name)} ` +
         `(HTTP ${err.statusCode}, code ${scrub(err.errorCode ?? "n/a")}${trace})`,
     );
