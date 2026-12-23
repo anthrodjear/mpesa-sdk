@@ -479,7 +479,8 @@ func TestC2BWireKeys(t *testing.T) {
 // TestSTKQueryBusinessShortCodeValidation verifies Python parity:
 // BusinessShortCode is validated as 5-10 digits WHEN PRESENT (it's
 // optional in STKQueryRequest, defaulting to client's cfg.Shortcode).
-// Empty = skip (client will inject), non-empty = must match shortcodeRe.
+// Empty = skip (client will inject), non-empty = trimmed then must match
+// shortcodeRe (Python `_shortcode` / TS `requireShortcode` parity).
 func TestSTKQueryBusinessShortCodeValidation(t *testing.T) {
 	tests := []struct {
 		name      string

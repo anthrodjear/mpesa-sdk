@@ -285,20 +285,46 @@ type Client struct {
 	events securityEventEmitter
 }
 
+// Bounds for the security-event dispatcher. A blocking sink (or a flood on a
+// public callback endpoint) must never spawn an unbounded number of
+// goroutines: events are handed to a small fixed worker pool fed by a bounded
+// queue, and events that arrive when the queue is full are DROPPED (counted,
+// never queued or blocking the request path).
+const (
+	securityEventQueueSize  = 64
+	securityEventMaxWorkers = 4
+)
+
 // securityEventEmitter owns the sink and the atomic, per-client sequence. It
-// is deliberately tiny: the whole object is two words, copied never (Client
-// is always used through a pointer).
+// is copied never (Client is always used through a pointer).
+//
+// Dispatch model: emit appends to a bounded in-memory queue (size
+// securityEventQueueSize) and ensures workers are running, up to
+// securityEventMaxWorkers concurrent sink invocations. Workers exit when the
+// queue empties, so an idle client holds no goroutines. Concurrent sink calls
+// and total goroutines are therefore both bounded regardless of how many
+// events are emitted or how long the sink blocks. The panic is recovered
+// INSIDE the worker — an unrecovered panic in any goroutine kills the
+// process — and the panic value is discarded without formatting or logging:
+// it is arbitrary caller data and must never reach a log stream. Only the
+// value-typed SecurityEvent crosses the boundary.
 type securityEventEmitter struct {
 	sink SecurityEventSink
-	seq  uint64
+	// 64-bit atomic fields first (before the pointer/func fields): keeps
+	// them 8-byte aligned on 32-bit platforms (atomic.Uint64 is always
+	// aligned; this layout matches that guarantee without changing the
+	// package-internal test field access).
+	seq     uint64 // accessed atomically (first word: 8-byte aligned)
+	dropped uint64 // events dropped because the bounded queue was full (atomic)
+
+	mu      sync.Mutex
+	queue   []SecurityEvent
+	workers int
 }
 
-// emit publishes one fixed-field event. The sink is invoked on a separate
+// emit publishes one fixed-field event. The sink is invoked on a worker
 // goroutine so even a blocking sink cannot delay the request that detected
-// the condition. The panic is recovered INSIDE that goroutine — an unrecovered
-// panic in any goroutine kills the process — and the panic value is discarded
-// without formatting or logging: it is arbitrary caller data and must never
-// reach a log stream. Only the value-typed SecurityEvent crosses the boundary.
+// the condition, and the worker count plus queue length are both bounded.
 func (e *securityEventEmitter) emit(event, service, outcome string, statusCode int, gatewayErrorCode string, generation uint64, amount int64) {
 	sink := e.sink
 	if sink == nil {
@@ -317,10 +343,40 @@ func (e *securityEventEmitter) emit(event, service, outcome string, statusCode i
 		Generation:       generation,
 		AmountBucket:     amountBucket(amount),
 	}
-	go func() {
-		defer func() { _ = recover() }()
-		sink(ev)
-	}()
+	e.mu.Lock()
+	if len(e.queue) >= securityEventQueueSize {
+		e.mu.Unlock()
+		atomic.AddUint64(&e.dropped, 1)
+		return
+	}
+	e.queue = append(e.queue, ev)
+	if e.workers < securityEventMaxWorkers {
+		e.workers++
+		go e.worker(sink)
+	}
+	e.mu.Unlock()
+}
+
+// worker drains the bounded queue until it is empty, then exits. The number
+// of live workers never exceeds securityEventMaxWorkers, so sink concurrency
+// is bounded: a blocked sink can occupy at most that many goroutines while
+// further events wait in the bounded queue and are dropped when it is full.
+func (e *securityEventEmitter) worker(sink SecurityEventSink) {
+	for {
+		e.mu.Lock()
+		if len(e.queue) == 0 {
+			e.workers--
+			e.mu.Unlock()
+			return
+		}
+		ev := e.queue[0]
+		e.queue = e.queue[1:]
+		e.mu.Unlock()
+		func() {
+			defer func() { _ = recover() }()
+			sink(ev)
+		}()
+	}
 }
 
 // serviceForPath maps a documented endpoint path to a coarse service name.
@@ -683,8 +739,11 @@ func valueVerificationInspectable(v reflect.Value, depth int, visited map[transp
 		return true
 	}
 	// The walk reads TLS verification directly off a concrete *http.Transport.
+	// A custom DialTLS / DialTLSContext performs its own handshake, so
+	// TLSClientConfig (and its InsecureSkipVerify flag) may never be used:
+	// that transport is OPAQUE and requires Config.AllowOpaqueHTTPTransport.
 	if current.Type() == httpTransportType {
-		return true
+		return !transportHasCustomDialTLS(current)
 	}
 
 	// The same Unwrap() chain the walk follows must also be fully inspectable.
@@ -718,6 +777,21 @@ func valueVerificationInspectable(v reflect.Value, depth int, visited map[transp
 		}
 	}
 	return true
+}
+
+// transportHasCustomDialTLS reports whether a reflected *http.Transport value
+// sets DialTLS or DialTLSContext. Those hooks replace net/http's TLS dial
+// path entirely and can negotiate/verify certificates however they like, so
+// TLSClientConfig no longer describes the transport's verification behavior.
+// Only exported fields are read, so this works on read-only reflected values.
+func transportHasCustomDialTLS(v reflect.Value) bool {
+	for _, name := range []string{"DialTLS", "DialTLSContext"} {
+		f := v.FieldByName(name)
+		if f.IsValid() && f.Kind() == reflect.Func && !f.IsNil() {
+			return true
+		}
+	}
+	return false
 }
 
 // fieldTypeCannotHoldRoundTripper reports whether a declared field type is a
@@ -782,6 +856,12 @@ func tunedTransport() (*http.Transport, error) {
 	}
 	if transportDisablesVerification(tr) {
 		return nil, fmt.Errorf("mpesa: refusing to clone http.DefaultTransport with InsecureSkipVerify (would disable TLS verification)")
+	}
+	// A process-wide default transport carrying a custom DialTLS performs its
+	// own handshake and bypasses TLSClientConfig verification — fail closed
+	// rather than silently inherit an uninspectable default.
+	if tr.DialTLS != nil || tr.DialTLSContext != nil {
+		return nil, fmt.Errorf("mpesa: refusing to clone http.DefaultTransport with a custom DialTLS/DialTLSContext (TLS verification cannot be inspected)")
 	}
 	return tr, nil
 }
@@ -939,6 +1019,13 @@ func NewClient(cfg Config) (*Client, error) {
 			}
 			cloned.Transport = checked
 		case *http.Transport:
+			// A custom DialTLS / DialTLSContext performs its own handshake and
+			// bypasses TLSClientConfig verification entirely — the inspection
+			// cannot see whether certificates are checked. Treat it as opaque:
+			// refuse by default, opt in with AllowOpaqueHTTPTransport.
+			if (tr.DialTLS != nil || tr.DialTLSContext != nil) && !cfg.AllowOpaqueHTTPTransport {
+				return nil, fmt.Errorf("mpesa: refusing HTTPClient with a custom DialTLS/DialTLSContext whose TLS verification cannot be inspected (*http.Transport); set Config.AllowOpaqueHTTPTransport only if your DialTLS guarantees TLS verification itself (it does not permit disabling verification on an inspectable transport); with pinning enabled, install mpesa.SPKIVerifier(hostname, pins) on your own *http.Transport instead")
+			}
 			// The shallow http.Client copy would otherwise ALIAS the
 			// caller's transport (and its TLSClientConfig): the caller could
 			// flip InsecureSkipVerify after NewClient and silently turn the
@@ -1022,6 +1109,14 @@ func NewClient(cfg Config) (*Client, error) {
 			}
 			hc.Transport = applyPinning(tr)
 		case concrete != nil:
+			// A custom DialTLS performs its own handshake, so the pinning
+			// callback installed on TLSClientConfig may never run — that
+			// would silently skip pinning, so refuse and point at the
+			// caller-mounted verifier.
+			if concrete.DialTLS != nil || concrete.DialTLSContext != nil {
+				c.events.emit("tls_pin_failed", "TLS", "custom_transport", 0, "", 0, 0)
+				return nil, fmt.Errorf("mpesa: TLSPinningEnabled cannot be enforced on an *http.Transport with a custom DialTLS/DialTLSContext (%T): install mpesa.SPKIVerifier(hostname, pins) in your own DialTLS instead of letting the SDK silently skip pinning", hc.Transport)
+			}
 			// Exactly an *http.Transport: pin its clone, keeping every tuned
 			// field (Proxy, DialContext, MaxIdleConns, RootCAs...).
 			hc.Transport = applyPinning(concrete)
@@ -1177,12 +1272,42 @@ func (c *Client) zeroTokenLocked() {
 // Close also REFUSES any refresh that starts after it: a refresh attempt on
 // a closed client returns ErrClientClosed and issues NO OAuth request at
 // all — the Basic-auth credential is never put on the wire again.
+//
+// Close releases idle keep-alive connections on the transport it holds (via
+// the net/http CloseIdleConnections interface) so a long-lived but closed
+// client does not pin pooled sockets. The call runs AFTER releasing the
+// client mutex, so a transport whose CloseIdleConnections calls back into the
+// client can never deadlock.
 func (c *Client) Close() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.zeroTokenLocked()
 	c.tokenExpiry = time.Time{}
 	c.closed = true
+	hc := c.http
+	c.mu.Unlock()
+	if hc != nil {
+		closeIdleConnections(hc.Transport)
+	}
+}
+
+// closeIdleConnections calls CloseIdleConnections on rt or the first inner
+// transport reachable through Unwrap() http.RoundTripper that offers it. The
+// walk is bounded and panic-safe (a hostile wrapper cannot crash Close).
+func closeIdleConnections(rt http.RoundTripper) {
+	for depth := 0; rt != nil && depth <= maxTransportWalkDepth; depth++ {
+		if closer, ok := rt.(interface{ CloseIdleConnections() }); ok {
+			func() {
+				defer func() { _ = recover() }()
+				closer.CloseIdleConnections()
+			}()
+			return
+		}
+		next, called, panicked := callUnwrap(rt)
+		if panicked || !called {
+			return
+		}
+		rt = next
+	}
 }
 
 // waitCancelled wraps a single-flight waiter's context cancellation so it
@@ -1659,6 +1784,20 @@ func (c *Client) attempt(ctx context.Context, token, path string, payload any) (
 	return resp.StatusCode, ct, body, nil
 }
 
+// isJSONObjectBody reports whether body's first non-ASCII-space byte is '{'.
+// Used to reject null/empty/array/scalar 2xx ACK bodies before decoding.
+func isJSONObjectBody(body []byte) bool {
+	for _, b := range body {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		default:
+			return b == '{'
+		}
+	}
+	return false
+}
+
 // post performs an authenticated business call. On HTTP 401 carrying
 // errorCode 401.003.01 (invalid/expired token) it force-refreshes the token
 // once under the generation guard and retries the business call exactly once
@@ -1666,7 +1805,21 @@ func (c *Client) attempt(ctx context.Context, token, path string, payload any) (
 func (c *Client) post(ctx context.Context, path string, payload any, out any) error {
 	tok, gen, err := c.tokenWithGen(ctx)
 	if err != nil {
-		return err
+		// Anything that failed on the client-closed check or the OAuth token
+		// leg happened BEFORE the business request could leave the process:
+		// nothing was dispatched, so the daily ledger must refund the
+		// reservation exactly as it does for a business-leg transport error.
+		// Endpoints refund only errors.Is(err, ErrNotDispatched), and these
+		// pre-dispatch legs surface bare ErrClientClosed, ErrRefreshRateLimited,
+		// an OAuth *MpesaError, an OAuth *OversizeError or decode errors.
+		// Wrap any not-already-classified error so ErrNotDispatched joins the
+		// chain while the visible message and original cause are preserved
+		// (notDispatchedError implements Unwrap() []error, so errors.Is/As
+		// still match ErrClientClosed, ErrRefreshRateLimited, *MpesaError, ...).
+		if errors.Is(err, ErrNotDispatched) {
+			return err
+		}
+		return &notDispatchedError{msg: err.Error(), err: err}
 	}
 	status, contentType, body, err := c.attempt(ctx, tok, path, payload)
 	if err != nil {
@@ -1674,16 +1827,25 @@ func (c *Client) post(ctx context.Context, path string, payload any, out any) er
 	}
 
 	if status == http.StatusUnauthorized {
-		var probe errorEnvelope
-		if json.Unmarshal(body, &probe) == nil && probe.ErrorCode == errCodeInvalidToken && !c.cfg.DisableRetryOnUnauthorized {
-			c.events.emit("unauthorized_retry", serviceForPath(path), "retry", status, errCodeInvalidToken, gen, 0)
-			freshTok, ferr := c.refreshAfterInvalidToken(ctx, gen)
-			if ferr != nil {
-				return ferr
-			}
-			status, contentType, body, err = c.attempt(ctx, freshTok, path, payload)
-			if err != nil {
-				return err
+		// Probe errorCode ALONE via a raw map: a non-scalar sibling
+		// (requestId/errorMessage as an array/object) must not make the probe
+		// fail and suppress the retry-once. The full error-envelope parse
+		// (parseError below) is unchanged.
+		var probe map[string]json.RawMessage
+		if json.Unmarshal(body, &probe) == nil && probe != nil && !c.cfg.DisableRetryOnUnauthorized {
+			if rawCode, ok := probe["errorCode"]; ok {
+				var code FlexString
+				if json.Unmarshal(rawCode, &code) == nil && code == errCodeInvalidToken {
+					c.events.emit("unauthorized_retry", serviceForPath(path), "retry", status, errCodeInvalidToken, gen, 0)
+					freshTok, ferr := c.refreshAfterInvalidToken(ctx, gen)
+					if ferr != nil {
+						return ferr
+					}
+					status, contentType, body, err = c.attempt(ctx, freshTok, path, payload)
+					if err != nil {
+						return err
+					}
+				}
 			}
 		}
 	}
@@ -1693,6 +1855,13 @@ func (c *Client) post(ctx context.Context, path string, payload any, out any) er
 	}
 	if out == nil {
 		return nil
+	}
+	// A 2xx ACK must be a non-empty JSON OBJECT. json.Unmarshal alone accepts
+	// `null`, an array or a bare scalar into a struct without error, turning a
+	// garbage body into a zero-value success. Require the first non-ASCII-space
+	// byte to be '{'; trailing garbage is still rejected by json.Unmarshal.
+	if !isJSONObjectBody(body) {
+		return fmt.Errorf("mpesa: decode %s response: expected a JSON object", path)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("mpesa: decode %s response: %w", path, err)
@@ -1785,6 +1954,18 @@ func (c *Client) STKQuery(ctx context.Context, r STKQueryRequest) (*STKQueryResp
 	effectiveShortcode := r.BusinessShortCode
 	if effectiveShortcode == "" {
 		effectiveShortcode = c.cfg.Shortcode
+	}
+	// Validate the EFFECTIVE shortcode (override else cfg.Shortcode). The
+	// request-level Validate() treats an absent BusinessShortCode as
+	// "client will inject", but once the default is resolved an empty or
+	// malformed configured shortcode must fail locally: deriving the
+	// password from "" would ship an empty wire BusinessShortCode and a
+	// bogus password instead of a clear configuration error. requireShortcode
+	// trims first and returns the trimmed value (padded request or cfg
+	// shortcodes are accepted and bound/sent trimmed, Python/TS parity).
+	effectiveShortcode, err := requireShortcode("BusinessShortCode", effectiveShortcode)
+	if err != nil {
+		return nil, err
 	}
 	password, timestamp, err := GeneratePassword(effectiveShortcode, c.cfg.Passkey, c.cfg.Now())
 	if err != nil {

@@ -65,7 +65,7 @@ verdict arrives on your `CallBackURL` — or poll `STKQuery`. See
 
 `tokenOnFile`, `repo`, `events`, `enqueue`, `limiter`, `db`, `log`, `markPendingReconcile` and `client` are application code; credentials come from `mpesa.NewClientFromEnv()` — no key/secret/passkey literal anywhere.
 
-A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. Keep the established four-layer hierarchy intact — settle only via `STKQuery` bound to your stored `CheckoutRequestID`; gate the endpoint with `NewCallbackToken()` and the client-scoped `client.VerifyCallbackToken()` (the package-level `CallbackTokenEqual()` compares without emitting a security event); bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route per-IP **before** the token gate (`429` + `Retry-After`) and log **structured identifiers only** (`checkout_request_id`, result code, event key) — never full bodies, tokens or secrets.
+A valid token proves only that the caller knows the URL; it authenticates nothing about the body or the payment. Keep the established four-layer hierarchy intact — settle only via `STKQuery` bound to your stored `CheckoutRequestID`; gate the endpoint with `NewCallbackToken()` and the client-scoped `client.VerifyCallbackToken()` (the package-level `CallbackTokenEqual()` compares without emitting a security event); bind on the ID for **dedup only**, never as authentication; IP allowlists are defense-in-depth. Add a **fifth control**: rate-limit the route per-IP **before** the token gate (`429` + `Retry-After`) — key the limiter on the host from `net.SplitHostPort(r.RemoteAddr)`, never the raw `RemoteAddr` (which includes an ephemeral port and would let one client bypass the per-IP budget by reconnecting) — and log **structured identifiers only** (`checkout_request_id`, result code, event key) — never full bodies, tokens or secrets.
 
 **The handler never settles.** Delivery is at-least-once, so a duplicate POST must not double-credit. The handler method-gates, rate-limits per-IP **before** the token gate (cheap rejection first, so token probing is throttled too), token-gates via the client-scoped `client.VerifyCallbackToken` (so a mismatch emits a `callback_token_mismatch` security event), reads at most 1 MiB, parses via the client-scoped `client.ParseSTKCallback` (so a rejection emits `callback_parse_rejected`), persists the raw event under a unique key `(checkout_request_id, result_code, receipt)`, ACKs `200` immediately and enqueues. The SDK's query + amount helpers and the settlement run in an app-side worker; `settle()` does a conditional (CAS) transition from pending states plus an outbox write. **Dedup/CAS are application-side, not SDK behaviour (ADR-010)** — `client.ParseSTKCallback` only parses and validates. **Storage:** never persist outbound `Password`/`SecurityCredential` values, and minimise + encrypt-at-rest any persisted raw callback body (it carries MSISDNs and receipts) — see ADR-010, "Credential & callback storage".
 
@@ -78,7 +78,15 @@ func stkCallback(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !limiter.Allow(r.RemoteAddr) { // 5th control FIRST: per-IP rate limit before the token gate
+	// Key the limiter on the HOST only: r.RemoteAddr includes an ephemeral
+	// port, so using it verbatim would let one client bypass the per-IP budget
+	// by opening a new connection per request. Fall back to the full value if
+	// SplitHostPort fails (an unusual transport).
+	clientIP := r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		clientIP = host
+	}
+	if !limiter.Allow(clientIP) { // 5th control FIRST: per-IP rate limit before the token gate
 		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(http.StatusTooManyRequests) // 429: over budget, retry later
 		return
@@ -264,7 +272,23 @@ inspection guarantee:
 `Config.AllowOpaqueHTTPTransport` is the last resort: it relaxes only the
 inspection check, so you then own TLS verification, and it does not relax
 insecure TLS, the base-URL allowlist, `TLSPinningEnabled` or an insecure
-process-wide `http.DefaultTransport` (still refused, `go/config.go:44-45`).
+process-wide `http.DefaultTransport` (still refused — see the
+`Config.AllowOpaqueHTTPTransport` doc comment in `config.go`).
+
+**Custom `DialTLS` / `DialTLSContext`.** An injected `*http.Transport` that
+sets `DialTLS` or `DialTLSContext` performs its own handshake, so
+`TLSClientConfig` (and `InsecureSkipVerify`) no longer describes what the
+dialer verifies. `NewClient` therefore treats such a transport as opaque:
+it is refused by default and accepted only with
+`Config.AllowOpaqueHTTPTransport`, and `TLSPinningEnabled` still refuses it
+(install `mpesa.SPKIVerifier` inside your own `DialTLS` instead). The same
+applies to a wrapper `RoundTripper` that holds such a transport: the
+inspection walk sees the custom dialer and marks the chain opaque.
+
+**Timeout precedence.** An injected `Config.HTTPClient` with a positive
+`Timeout` wins over `Config.Timeout` (the injected client is cloned and its
+timeout preserved). Only a zero or negative injected timeout falls back to
+`Config.Timeout` (which itself defaults to 30 s).
 
 ```go
 // ErrorLogger is an interface — one small adapter is all it takes:

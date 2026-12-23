@@ -14,9 +14,11 @@ import (
 // Config configures a Client. Timeout defaults to 30s; Now may inject a clock
 // for tests (defaults to time.Now). HTTPClient optionally injects a custom
 // *http.Client (proxies, tracing, tests) — it is cloned, never mutated, and
-// always inherits the SDK's never-follow-redirects policy plus a timeout
-// default when zero. Config contains credentials — never log directly;
-// GoString/Format redact and ConsumerKey is masked to its first/last 4 runes.
+// always inherits the SDK's never-follow-redirects policy. Timeout precedence:
+// an injected HTTPClient with a positive Timeout overrides Config.Timeout;
+// a zero or negative injected timeout falls back to Config.Timeout.
+// Config contains credentials — never log directly; GoString/Format redact
+// and ConsumerKey is masked to its first/last 4 runes.
 type Config struct {
 	ConsumerKey    string
 	ConsumerSecret string
@@ -35,7 +37,10 @@ type Config struct {
 	TLSPinningEnabled bool
 	// AllowOpaqueHTTPTransport is a power-user escape hatch for a custom
 	// http.RoundTripper whose TLS configuration the SDK cannot inspect (for
-	// example, one that keeps its inner transport behind a func/closure).
+	// example, one that keeps its inner transport behind a func/closure), and
+	// for an injected *http.Transport that sets DialTLS or DialTLSContext
+	// (a custom TLS dialer performs its own handshake, so TLSClientConfig no
+	// longer describes what is verified).
 	// Default false: NewClient refuses such transports fail-closed, because
 	// it cannot prove TLS verification is enabled and an insecure one would
 	// MITM the OAuth credential, bearer tokens and PII.
@@ -44,10 +49,11 @@ type Config struct {
 	// transport: an injected *http.Transport (or wrapper chain) with
 	// InsecureSkipVerify is still refused. Nor does it opt out of the
 	// checked default transport — an insecure process-wide
-	// http.DefaultTransport is still refused. Setting this flag means the
-	// CALLER guarantees their RoundTripper verifies TLS certificates; the
-	// SDK is delegating that decision to you. When TLSPinningEnabled is set,
-	// custom transports are still refused (install SPKIVerifier yourself).
+	// http.DefaultTransport is still refused (including one carrying a
+	// custom DialTLS/DialTLSContext). Setting this flag means the CALLER
+	// guarantees their RoundTripper verifies TLS certificates; the SDK is
+	// delegating that decision to you. When TLSPinningEnabled is set, custom
+	// transports are still refused (install SPKIVerifier yourself).
 	AllowOpaqueHTTPTransport bool
 	// Limits bounds per-transaction and per-day amounts per service.
 	//
@@ -97,9 +103,11 @@ type Config struct {
 	// The sink receives a SecurityEvent whose field set is CLOSED and contains
 	// no body, URL (with or without query), token, key, MSISDN, receipt or
 	// exact amount. Implementations must be safe for concurrent use; the SDK
-	// calls them on a separate goroutine and recovers their panics, so a
-	// broken sink can never fail a request or crash the process. It is a func
-	// field and is excluded from GoString/Format/MarshalJSON by construction.
+	// dispatches events through a bounded worker pool with a bounded queue
+	// (events are DROPPED when the queue is full, never blocking the request
+	// path) and recovers sink panics, so a broken or slow sink can never fail
+	// a request or crash the process. It is a func field and is excluded from
+	// GoString/Format/MarshalJSON by construction.
 	SecurityEventSink SecurityEventSink
 }
 
@@ -158,30 +166,20 @@ func untrustedBaseURL(cfg Config) bool {
 }
 
 // resolvedLimits merges Config.Limits over the Safaricom baseline and returns
-// a FULLY MATERIALIZED set (every field non-nil), so the enforcement helpers
-// never have to resolve anything and never see an unmerged config.
+// a FULLY MATERIALIZED set (every field non-nil), so the Client's enforcement
+// paths and daily ledger never have to resolve anything.
 //
-// This is the single place the merge happens — NewClient calls it once, which
-// is what makes the result immutable and lock-free to read afterwards.
-// Nil-pointee safety matters here: a zero-value *TransactionLimits field
-// (all-nil ServiceLimits) must inherit every baseline, not disable it.
+// NewClient calls it once, which is what makes the result immutable and
+// lock-free to read afterwards. It delegates to resolveTransactionLimits so
+// Config.Limits and direct ValidateWithLimits callers share ONE overlay
+// implementation. Nil-pointee safety matters here: a zero-value
+// *TransactionLimits field (all-nil ServiceLimits) must inherit every
+// baseline, not disable it.
 func (c Config) resolvedLimits() TransactionLimits {
-	base := DefaultTransactionLimits()
 	if c.Limits == nil {
-		return base
+		return DefaultTransactionLimits()
 	}
-	over := *c.Limits
-	return TransactionLimits{
-		STK:      overlay(base.STK, over.STK),
-		C2B:      overlay(base.C2B, over.C2B),
-		B2C:      overlay(base.B2C, over.B2C),
-		Reversal: overlay(base.Reversal, over.Reversal),
-		QR:       overlay(base.QR, over.QR),
-		B2B:      overlay(base.B2B, over.B2B),
-		Tax:      overlay(base.Tax, over.Tax),
-		Bill:     overlay(base.Bill, over.Bill),
-		Default:  overlay(base.Default, over.Default),
-	}
+	return resolveTransactionLimits(*c.Limits)
 }
 
 // maskCredential renders a value with only its first and last four runes

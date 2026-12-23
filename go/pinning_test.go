@@ -388,8 +388,8 @@ func TestPinSPKIDeepCopiesCallerBytes(t *testing.T) {
 		t.Fatal("snapshot mutation moved the live pin set; snapshots must deep-clone each entry")
 	}
 
-// Mutating the pins handed to SPKIVerifier must not move the verifier —
-// neither through the inner arrays nor by replacing the outer entries.
+	// Mutating the pins handed to SPKIVerifier must not move the verifier —
+	// neither through the inner arrays nor by replacing the outer entries.
 	pins := [][]byte{bytes.Clone(want)}
 	verify := SPKIVerifier(hostname, pins)
 	pins[0][0] ^= 0xFF

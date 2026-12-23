@@ -20,13 +20,13 @@ import (
 
 func main() {
 	// 1. Config from environment. A passkey is NOT needed for B2C.
-	cfg := mpesa.Config{
-		ConsumerKey:    os.Getenv("MPESA_CONSUMER_KEY"),
-		ConsumerSecret: os.Getenv("MPESA_CONSUMER_SECRET"),
-		Shortcode:      os.Getenv("MPESA_SHORTCODE"),
-		Environment:    mpesa.Sandbox, // switch to mpesa.Production for live
-		Timeout:        15 * time.Second,
+	//    MPESA_ENVIRONMENT selects sandbox (default) or production/prod;
+	//    set MPESA_ENVIRONMENT=production for live traffic.
+	cfg, err := mpesa.ConfigFromEnv()
+	if err != nil {
+		log.Fatalf("bad config (check the MPESA_* env vars): %v", err)
 	}
+	cfg.Timeout = 15 * time.Second
 	client, err := mpesa.NewClient(cfg)
 	if err != nil {
 		log.Fatalf("bad config (check the MPESA_* env vars): %v", err)

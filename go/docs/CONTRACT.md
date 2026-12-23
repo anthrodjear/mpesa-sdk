@@ -134,18 +134,26 @@ them:
   events (refusals and recoveries). Nil — the default — builds no event and
   starts no goroutine. A sink is `func(SecurityEvent)`; the `SecurityEvent`
   field set is closed and carries no body, URL, token, key, MSISDN, receipt or
-  exact amount (amounts are a coarse power-of-ten bucket). The SDK invokes it
-  on a separate goroutine and recovers its panics, so a blocking or panicking
-  sink cannot delay or crash the request path; implementations must be safe for
-  concurrent use.
+  exact amount (amounts are a coarse power-of-ten bucket). The SDK dispatches
+  events through a bounded worker pool and bounded queue and recovers sink
+  panics, so a blocking or panicking sink cannot delay or crash the request
+  path; when the queue is full, new events are dropped (never queued without
+  bound). Implementations must be safe for concurrent use.
 - **`Config.AllowOpaqueHTTPTransport`** — default `false`. `NewClient` refuses
   a custom `http.RoundTripper` whose TLS configuration it cannot inspect (for
-  example one hiding its inner transport behind a func/closure). Setting this
-  to `true` accepts such a transport, delegating TLS verification to the
+  example one hiding its inner transport behind a func/closure), and treats
+  an injected `*http.Transport` with a custom `DialTLS`/`DialTLSContext` as
+  opaque (a custom TLS dialer performs its own handshake, so
+  `TLSClientConfig` no longer describes verification). Setting this to
+  `true` accepts such a transport, delegating TLS verification to the
   caller. It relaxes only that inspection check: it does **not** permit
   `InsecureSkipVerify` on an inspectable transport, nor relax the base-URL
-  allowlist, `TLSPinningEnabled`, or an insecure process-wide
+  allowlist, `TLSPinningEnabled` (which still refuses a custom-dialer
+  transport — install `SPKIVerifier` yourself), or an insecure process-wide
   `http.DefaultTransport` — each of those is still refused independently.
+- **Timeout precedence** — an injected `Config.HTTPClient` with a positive
+  `Timeout` overrides `Config.Timeout`; a zero/negative injected timeout
+  falls back to `Config.Timeout` (default 30 s).
 
 See the "Observability" section of [../README.md](../README.md) for an
 `ErrorLogger` adapter example and the transport-inspection rules.
@@ -208,6 +216,21 @@ Three further parsing rules belong to this table:
 
 - A padded or quoted result code (`' "0" '`) classifies correctly: trim order
   is spaces → quotes → spaces.
+- Synchronous ACK `ResponseCode`/`ResultCode` are trimmed at decode (so
+  `" 0 "` is accepted by `IsAccepted()` and classifies as success, Python/TS
+  `coerce_str` parity), as are the callback/async identity scalars
+  (`ResultCode`, `ResultDesc`, `OriginatorConversationID`, `ConversationID`,
+  `TransactionID`, `MerchantRequestID`, `CheckoutRequestID`). Metadata /
+  parameter **values** are NOT trimmed — a padded `Amount` stays refused by
+  the strict amount gate.
+- Metadata / parameter sections are matched by **EXACT-CASE** keys only
+  (`CallbackMetadata` / `Item` / `Name` / `Value`,
+  `ResultParameters` / `ResultParameter` / `Key` / `Value`,
+  `ReferenceData` / `ReferenceItem` / `Key` / `Value`). A case-variant
+  section key is treated as absent (empty list/params), matching Python/TS
+  exact dict lookups; a malformed exact-case section (non-object
+  `CallbackMetadata`/`ResultParameters`, non-list `Item`/`ResultParameter`)
+  is a loud shape error.
 - Duplicate metadata / parameter names resolve **first-wins**
   (`MetadataMap()`, `AsyncResultBody.Parameters()`), and a callback with
   duplicate keys is refused by `Amount()` — first-wins metadata is ambiguous,
