@@ -533,6 +533,18 @@ jobs:
         # A rule that resolves but carries no `security-severity` is a
         # non-scored query and counts as 0.0 by design, not silently skipped.
         #
+        # SUPPRESSED RESULTS ARE SKIPPED. The gate reads both the raw and
+        # post-processed SARIF, and CodeQL keeps source-suppressed results
+        # (`// codeql[rule] ...` comments, SARIF suppressions kind=inSource,
+        # or externally recorded suppressions kind=external) in the raw SARIF
+        # even after review. A result carrying an accepted suppression
+        # (status accepted or underReview; a missing status counts as
+        # accepted, as CodeQL emits for comment suppressions) is a reviewed
+        # false positive and must not block, whereas a REJECTED suppression
+        # still blocks exactly like an unsuppressed result. Each result copy
+        # is judged on its own suppressions, so one suppressed copy in one
+        # SARIF file never masks an unsuppressed copy of the same finding.
+        #
         # ORDERING (security review F4): this step runs immediately after
         # analyze and BEFORE any step that executes PR-controlled code (see
         # the ordering note above), so $RUNNER_TEMP still holds only the SARIF
@@ -542,6 +554,31 @@ jobs:
           import glob, json, os, sys
 
           THRESHOLD = 7.0
+          # SARIF 2.1 suppression kinds are inSource/external; `inReview` is
+          # accepted defensively as an alias some producers use for under-review.
+          ACCEPTED_SUPPRESSION_KINDS = {"inSource", "external", "inReview"}
+
+          def is_suppressed(result):
+              """True when a result carries a non-rejected accepted suppression.
+
+              Suppression kinds inSource (source `// codeql[...]` comments) and
+              external (recorded externally) count, as does `inReview` as a
+              defensive alias. A missing status is treated as accepted, which
+              matches CodeQL comment suppressions; status `rejected` never
+              suppresses and still blocks like an unsuppressed result.
+              """
+              suppressions = result.get("suppressions")
+              if not isinstance(suppressions, list):
+                  return False
+              for suppression in suppressions:
+                  if not isinstance(suppression, dict):
+                      continue
+                  if suppression.get("kind") not in ACCEPTED_SUPPRESSION_KINDS:
+                      continue
+                  if suppression.get("status") == "rejected":
+                      continue
+                  return True
+              return False
 
           def parse_severity(rule):
               """Numeric security-severity of a rule, or None when absent/unparseable."""
@@ -664,6 +701,15 @@ jobs:
                   rules = index_rules(run)
                   for result in run.get("results") or []:
                       if not isinstance(result, dict):
+                          continue
+                      # Per-result suppression check FIRST (see header): an
+                      # accepted suppression is a reviewed source-level false
+                      # positive and never blocks, whatever this copy's rule
+                      # metadata says. Rejected suppressions fall through and
+                      # block normally. Skipping individually (never recording
+                      # the key) means a suppressed copy cannot mask an
+                      # unsuppressed copy of the same finding in another SARIF.
+                      if is_suppressed(result):
                           continue
                       rule_id, resolved = resolve_rule(result, run, rules)
                       location = ""
