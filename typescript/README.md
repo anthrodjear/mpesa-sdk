@@ -126,6 +126,32 @@ function settle(order: Order, receipt: string | null, amount: number | null): bo
 
 > **Money is whole KES.** Amounts are integers, never floats; inbound callback amounts are validated against a canonical grammar with no rounding or fractional KES. A callback amount is advisory until checked against your stored order.
 
+## Examples
+
+Runnable examples live in [`examples/`](./examples). The `tsx` runner is
+**not** a dependency of this package — invoke it with `npx`, which fetches
+it on first use (network required):
+
+```sh
+export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... \
+       MPESA_SHORTCODE=... MPESA_PASSKEY=... MPESA_CUSTOMER_MSISDN=2547XXXXXXXX
+export MPESA_ENVIRONMENT=sandbox   # or production / prod; default is sandbox
+npx --yes tsx examples/stk_push.ts
+```
+
+Every example reads `MPESA_ENVIRONMENT` (same normalization as
+`MpesaClient.fromEnv()` — unset/blank defaults to sandbox, unrecognised
+values fail loudly) and builds its `Config` with the resolved environment,
+so the same script can target sandbox or production without editing source.
+
+## Module formats
+
+The package ships both ESM (`dist/index.js`) and CommonJS
+(`dist/cjs/index.js`) builds behind the `exports` map, each with its own
+type declarations, so `import` from ESM/TypeScript and `require()` from
+CommonJS consumers both work. The source is TypeScript targeting Node
+`>= 20.19`.
+
 ## Endpoints
 
 `stkPush` · `stkQuery` · `b2cPayout` · `c2bRegisterURL` · `c2bSimulate` ·

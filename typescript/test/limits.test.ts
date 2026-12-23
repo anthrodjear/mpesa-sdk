@@ -859,11 +859,11 @@ describe("daily limits (trackDaily)", () => {
     expect(businessHits).toBe(1);
   });
 
-  it("REFUNDS the accrual when the 401-refresh leg transport-fails", async () => {
-    // M1 (Go/Python parity): the forced-refresh leg is an OAuth-leg
-    // transport failure — Go refunds here (`ErrNotDispatched` →
-    // `rollbackDaily`), Python marks the OAuth GET not-dispatched — so TS
-    // must call onTransportError and refund the reservation too.
+  it("KEEPS the accrual when the 401-refresh leg transport-fails (first business attempt dispatched)", async () => {
+    // The first business attempt already reached the gateway (401.003.01),
+    // so the reservation STICKS. A forced-refresh transport failure must
+    // never refund a reservation taken for a dispatched business attempt —
+    // otherwise retrying under a failure hands free daily budget.
     const client = makeClient({
       limits: { stk: { maxPerTransaction: 0, maxPerDay: 400_000 } },
       trackDaily: true,
@@ -884,12 +884,42 @@ describe("daily limits (trackDaily)", () => {
     expect(oauthCalls).toBe(2);
     expect(businessHits).toBe(1); // first attempt DID reach the gateway
 
-    // Refunded: the reservation is back to 0, so a fresh 300_000 push fits
-    // (300_000 + 300_000 would exceed the 400_000 ceiling — a second
-    // successful push proves the refund).
+    // NOT refunded: 300_000 still stands, so a second 300_000 push exceeds
+    // the 400_000 ceiling; 100_000 still fits (300_000 + 100_000 = 400_000).
     mockTransport();
-    await client.stkPush(stkReq(300_000));
+    await expect(client.stkPush(stkReq(300_000))).rejects.toThrow(/daily limit reached/);
+    await client.stkPush(stkReq(100_000));
     expect(businessHits).toBe(2);
+  });
+
+  it("KEEPS the accrual when the 401 retry business attempt transport-fails", async () => {
+    const client = makeClient({
+      limits: { stk: { maxPerTransaction: 0, maxPerDay: 400_000 } },
+      trackDaily: true,
+    });
+    let oauthCalls = 0;
+    let businessCalls = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      const path = new URL(url).pathname;
+      if (path === "/oauth/v1/generate") {
+        oauthCalls++;
+        return jsonResponse(VALID_TOKEN_RESPONSE);
+      }
+      businessCalls++;
+      if (businessCalls === 1) {
+        return jsonResponse({ errorCode: "401.003.01", errorMessage: "expired token" }, 401);
+      }
+      throw new TypeError("retry transport failed");
+    });
+
+    await expect(client.stkPush(stkReq(300_000))).rejects.toThrow(/retry transport failed/);
+    expect(oauthCalls).toBe(2);
+    expect(businessCalls).toBe(2);
+
+    mockTransport();
+    await expect(client.stkPush(stkReq(300_000))).rejects.toThrow(/daily limit reached/);
+    await client.stkPush(stkReq(100_000));
+    expect(businessHits).toBe(1);
   });
 
   it("KEEPS the accrual when the cold-start OAuth leg fails with a typed gateway error", async () => {

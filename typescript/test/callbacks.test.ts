@@ -6,10 +6,18 @@
  * metadata tolerance, first-wins duplicates, hostile shapes/types, the
  * 1 MiB cap, and classification wiring.
  */
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { StkCallback, parseSTKCallback } from "../src/callbacks.js";
 import { MpesaDecodeError, MpesaError } from "../src/errors.js";
 import { ResultClass } from "../src/classification.js";
+import {
+  configureSecurityEventSink,
+  type SecurityEvent,
+} from "../src/types.js";
+
+afterEach(() => {
+  configureSecurityEventSink(null);
+});
 
 const SUCCESS_RAW = `{
     "Body": {"stkCallback": {
@@ -306,5 +314,57 @@ describe("StkCallback classification wiring", () => {
 
   it("bare objects without any identifying key are rejected", () => {
     expect(() => parseSTKCallback('{"unrelated":true}')).toThrow(MpesaDecodeError);
+  });
+});
+
+describe("StkCallback BOM, events and scalar cap", () => {
+  it("accepts a single leading UTF-8 BOM for both string and bytes", () => {
+    const json = JSON.stringify({
+      Body: { stkCallback: {
+        MerchantRequestID: "m", CheckoutRequestID: "ws_CO_1",
+        ResultCode: 0, ResultDesc: "ok",
+      } },
+    });
+    const text = parseSTKCallback("\ufeff" + json);
+    expect(text.CheckoutRequestID).toBe("ws_CO_1");
+    const bytes = parseSTKCallback(new TextEncoder().encode("\ufeff" + json));
+    expect(bytes.CheckoutRequestID).toBe("ws_CO_1");
+    // A second BOM is not stripped: still a decode failure, never a raw SyntaxError.
+    expect(() => parseSTKCallback("\ufeff\ufeff" + json)).toThrow(MpesaDecodeError);
+  });
+
+  it("emits oversize_rejected on the 1 MiB cap", async () => {
+    const events: SecurityEvent[] = [];
+    configureSecurityEventSink((e) => { events.push(e); });
+    expect(() => parseSTKCallback(new Uint8Array(1_048_577))).toThrow(MpesaError);
+    await Promise.resolve();
+    expect(events.map((e) => e.event)).toEqual(["oversize_rejected"]);
+    expect(events[0]!.statusCode).toBe(413);
+    expect(events[0]!.service).toBe("callback");
+  });
+
+  it("emits callback_parse_rejected on JSON and shape rejection", async () => {
+    const events: SecurityEvent[] = [];
+    configureSecurityEventSink((e) => { events.push(e); });
+    expect(() => parseSTKCallback("{oops")).toThrow(MpesaDecodeError);
+    expect(() => parseSTKCallback('{"Body":[]}')).toThrow(MpesaDecodeError);
+    await Promise.resolve();
+    expect(events.map((e) => e.event)).toEqual([
+      "callback_parse_rejected", "callback_parse_rejected",
+    ]);
+    expect(events[0]!.service).toBe("callback");
+  });
+
+  it("caps oversized string metadata Name/Value at 4096 chars", () => {
+    const huge = "X".repeat(10_000);
+    const res = parseSTKCallback(
+      '{"Body":{"stkCallback":{"MerchantRequestID":"m","CheckoutRequestID":"c","ResultCode":0,"ResultDesc":"ok",' +
+        '"CallbackMetadata":{"Item":[{"Name":"' + huge + '","Value":"' + huge + '"}]}}}}',
+    );
+    const items = res.items();
+    expect(items).toHaveLength(1);
+    expect(items[0]!.Name).toHaveLength(4096);
+    expect(items[0]!.Value).toBe(huge.slice(0, 4096));
+    expect(res.metadata().get(huge.slice(0, 4096))).toBe(huge.slice(0, 4096));
   });
 });

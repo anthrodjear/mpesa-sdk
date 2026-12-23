@@ -32,7 +32,11 @@ import {
   coerceWireString,
 } from "./coercion.js";
 import { ResultClass, classifyResultCode } from "./classification.js";
-import { MpesaDecodeError, decodeJsonObject, scrubRenderText } from "./errors.js";
+import {
+  MpesaDecodeError,
+  decodeJsonObject,
+  scrubRenderText,
+} from "./errors.js";
 import { bodyTooLargeError } from "./_bounded-read.js";
 
 // ─── Section 1b: opt-in security event sink ──────────────────────────────────
@@ -184,7 +188,18 @@ export function emitSecurityEvent(event: SecurityEventName, fields: SecurityEven
   try {
     scheduleMicrotask(() => {
       try {
-        sink(record);
+        const outcome: unknown = sink(record);
+        // A sink typed `=> void` may still be an async function. A rejected
+        // promise would become an unhandled rejection (fatal on Node >= 15),
+        // so attach a no-op rejection handler exactly like ErrorLogger.
+        if (
+          outcome !== null && outcome !== undefined &&
+          typeof (outcome as { then?: unknown }).then === "function"
+        ) {
+          Promise.resolve(outcome).catch(() => {
+            // Telemetry must never change the caller's control flow.
+          });
+        }
       } catch {
         // Telemetry must never change the caller's control flow.
       }
@@ -477,13 +492,13 @@ export interface STKQueryResponse {
    * {@link StkCallbackResult.ResultCode}; Go `FlexString` / Python
    * `str`-normalization parity).
    *
-   * The type is `string | number` for back-compat; `MpesaClient.stkQuery`
-   * normalizes it to `string` via `String()` before returning, so callers
-   * normally observe a string. When reading raw JSON (fixtures, replays),
-   * ALWAYS normalize with `String()` before numeric comparison — never
-   * `===` against a single-type literal.
+   * Normalized to `string` at the client boundary (`MpesaClient.stkQuery` /
+   * `decodeSTKQueryResponse` run every present field through
+   * `coerceWireString`), so callers always observe a string. When reading raw
+   * JSON (fixtures, replays) with your own decoder, normalize before numeric
+   * comparison.
    */
-  readonly ResultCode: string | number;
+  readonly ResultCode: string;
   readonly ResultDesc: string;
 }
 
@@ -707,6 +722,34 @@ export interface StkCallbackResult {
 // ─── MetadataMap helper ──────────────────────────────────────────────────────
 
 /**
+ * Private storage for {@link MetadataMap}. Held in a module-level WeakMap
+ * (the Config secret pattern) rather than as own properties, so
+ * `{ ...map }`, `JSON.stringify(map)` and
+ * `util.inspect(map, { customInspect: false, showHidden: true })` can never
+ * reach the raw metadata (MSISDN, receipt). Prototype accessors below keep
+ * the public API unchanged.
+ */
+interface MetadataMapStore {
+  items: MetadataItem[];
+  index: Map<string, unknown>;
+  duplicates: number;
+  /** Frozen after construction: parsed maps are immutable views. */
+  frozen: boolean;
+}
+
+const METADATA_STORE = new WeakMap<MetadataMap, MetadataMapStore>();
+
+function metadataStoreOf(map: MetadataMap): MetadataMapStore {
+  const store = METADATA_STORE.get(map);
+  if (store === undefined) {
+    throw new Error(
+      "mpesa: internal error: MetadataMap storage not initialized",
+    );
+  }
+  return store;
+}
+
+/**
  * Map-like wrapper over `MetadataItem[]` with **first-wins** semantics.
  *
  * If the callback contains duplicate keys (malformed or gateway retries),
@@ -717,35 +760,31 @@ export interface StkCallbackResult {
  * `DuplicateKeys` / Python `duplicate_keys` parity).
  */
 export class MetadataMap {
-  private readonly items: MetadataItem[];
-  private readonly index: Map<string, unknown>;
   /**
-   * Count of wire items shadowed by an earlier same-named item.
-   *
-   * Counts EXTRA occurrences, not distinct keys: `[A, A, A]` reports `2`.
-   * Fixed at construction from the wire items — later {@link MetadataMap.set}
-   * calls never change it (Go `DuplicateKeys` / Python `duplicate_keys`
-   * parity: Safaricom duplicates have been observed on retries).
+   * @param items - Metadata items; first occurrence of a name wins.
+   * @param opts.frozen - Internal: mark the map immutable (parsed results).
    */
-  private readonly duplicates: number;
-
-  constructor(items: readonly MetadataItem[]) {
-    this.items = [...items];
-    this.index = new Map();
+  constructor(items: readonly MetadataItem[], opts?: { frozen?: boolean }) {
+    const index = new Map<string, unknown>();
     let dupes = 0;
     for (const item of items) {
-      if (!this.index.has(item.Name)) {
-        this.index.set(item.Name, item.Value);
+      if (!index.has(item.Name)) {
+        index.set(item.Name, item.Value);
       } else {
         dupes++;
       }
     }
-    this.duplicates = dupes;
+    METADATA_STORE.set(this, {
+      items: [...items],
+      index,
+      duplicates: dupes,
+      frozen: opts?.frozen === true,
+    });
   }
 
   /** Get a value by key. Returns `undefined` if not present. */
   get(key: string): unknown {
-    return this.index.get(key);
+    return metadataStoreOf(this).index.get(key);
   }
 
   /**
@@ -756,22 +795,26 @@ export class MetadataMap {
    *   item list instead — `set()` exists only for back-compat. First-wins
    *   still applies: existing keys are never overwritten, and `set()` calls
    *   never affect {@link MetadataMap.duplicateKeys} (which counts wire
-   *   duplicates fixed at construction).
+   *   duplicates fixed at construction). On a map returned by
+   *   {@link StkCallback.metadata} / {@link ParsedAsyncResult.parameters}
+   *   (parsed-result views) `set()` is always a no-op.
    *
    * @security PII warning — values may contain MSISDN, receipt numbers, or
    * account references. Never log raw MetadataMap contents in production;
    * redact or hash before writing to structured logs.
    */
   set(key: string, value: unknown): void {
-    if (!this.index.has(key)) {
-      this.index.set(key, value);
-      this.items.push({ Name: key, Value: value });
+    const store = metadataStoreOf(this);
+    if (store.frozen) return;
+    if (!store.index.has(key)) {
+      store.index.set(key, value);
+      store.items.push({ Name: key, Value: value });
     }
   }
 
   /** Check whether a key exists. */
   has(key: string): boolean {
-    return this.index.has(key);
+    return metadataStoreOf(this).index.has(key);
   }
 
   /**
@@ -799,17 +842,17 @@ export class MetadataMap {
    * ```
    */
   duplicateKeys(): number {
-    return this.duplicates;
+    return metadataStoreOf(this).duplicates;
   }
 
   /** Iterate all key-value pairs in insertion order. */
   entries(): IterableIterator<[string, unknown]> {
-    return this.index.entries();
+    return metadataStoreOf(this).index.entries();
   }
 
   /** Number of metadata items. */
   get size(): number {
-    return this.index.size;
+    return metadataStoreOf(this).index.size;
   }
 
   // ── PII-safe rendering ──────────────────────────────────────────────────
@@ -824,10 +867,11 @@ export class MetadataMap {
    *  log line into a rendering merely by being a key. Typed `get()` access
    *  by the real key is unchanged. */
   toJSON(): { keys: string[]; count: number; duplicates: number } {
+    const store = metadataStoreOf(this);
     return {
-      keys: [...this.index.keys()].map((key) => scrubRenderText(key)),
-      count: this.index.size,
-      duplicates: this.duplicates,
+      keys: [...store.index.keys()].map((key) => scrubRenderText(key)),
+      count: store.index.size,
+      duplicates: store.duplicates,
     };
   }
 
@@ -838,7 +882,8 @@ export class MetadataMap {
 
   /** Value-free single-line rendering. */
   toString(): string {
-    return `MetadataMap(count=${this.index.size}, duplicates=${this.duplicates})`;
+    const store = metadataStoreOf(this);
+    return `MetadataMap(count=${store.index.size}, duplicates=${store.duplicates})`;
   }
 }
 
@@ -1087,6 +1132,31 @@ const ASYNC_RESULT_REQUIRED_KEYS = [
 ] as const;
 
 /**
+ * Shared 4096-char scalar cap (Python `_MAX_SCALAR_CHARS` / Go `maxScalarLen`
+ * parity): string values longer than the cap are truncated; every non-string
+ * decoded JSON value passes through unchanged. Exported for callbacks.ts so
+ * both callback and async-result parameter values share one rule.
+ */
+export const MAX_CALLBACK_SCALAR_CHARS = 4096;
+
+export function capScalarValue(value: unknown): unknown {
+  return typeof value === "string" && value.length > MAX_CALLBACK_SCALAR_CHARS
+    ? value.slice(0, MAX_CALLBACK_SCALAR_CHARS)
+    : value;
+}
+
+/**
+ * Wire scalar accepted for ResultCode/ResultDesc in BOTH async-result
+ * parsers: strings and numbers arrive interchangeably depending on gateway
+ * version, booleans coerce to their JSON text via `coerceWireString` (Go
+ * FlexString parity). Null, arrays and objects are refused consistently by
+ * `parseAsyncResult` and `ParsedAsyncResult.parse`.
+ */
+function isWireScalar(value: unknown): boolean {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean";
+}
+
+/**
  * Parse and validate the raw async result callback body.
  *
  * Requires the Daraja wire wrapper:
@@ -1098,14 +1168,16 @@ const ASYNC_RESULT_REQUIRED_KEYS = [
  * envelope (parameters, receipt, bind ID), use {@link ParsedAsyncResult.parse}
  * / {@link parseAsyncResultBody} — it enforces the same wrapper.
  *
- * `ResultCode`/`ResultDesc` accept `string` OR `number` and are
- * coerced via `String()` — the gateway emits both shapes depending on
- * endpoint/version. `ResultCode` is always `string` after coercion for
- * cross-language parity (Go `FlexString`, Python normalizes to `str`).
+ * `ResultCode`/`ResultDesc` accept a wire scalar — `string`, `number`, or
+ * `boolean` — and are coerced via `coerceWireString` (numbers/booleans use
+ * their JSON text). The gateway emits string and number shapes depending on
+ * endpoint/version; boolean tolerance matches Go `FlexString`. `ResultCode`
+ * is always `string` after coercion for cross-language parity (Python
+ * normalizes to `str`).
  *
  * @throws {MpesaDecodeError} If the body is not an object, the `Result`
  *   wrapper is missing/malformed, or `ResultCode`/`ResultDesc` are absent or
- *   not string/number (message text unchanged).
+ *   not a scalar (string, number, or boolean; message text unchanged).
  */
 export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
   // Same plain-object gate {@link ParsedAsyncResult.parse} uses below (shared
@@ -1135,10 +1207,7 @@ export function parseAsyncResult(body: unknown): AsyncResultEnvelope {
   }
   const rawCode = inner.ResultCode;
   const rawDesc = inner.ResultDesc;
-  if (
-    (typeof rawCode !== "string" && typeof rawCode !== "number") ||
-    (typeof rawDesc !== "string" && typeof rawDesc !== "number")
-  ) {
+  if (!isWireScalar(rawCode) || !isWireScalar(rawDesc)) {
     throw new MpesaDecodeError("mpesa: invalid async result envelope");
   }
   // Callback scalars are caller-supplied text from an UNSIGNED body. Route
@@ -1209,6 +1278,7 @@ function decodeAsyncResultBody<T>(
     typeof raw === "string"
       ? raw
       : new TextDecoder("utf-8", { ignoreBOM: true }).decode(raw);
+  // decodeJsonObject strips a SINGLE leading BOM (string and byte paths alike).
   try {
     return parse(decodeJsonObject<Record<string, unknown>>(text, "async result"));
   } catch (err) {
@@ -1276,6 +1346,36 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * Private parameter-map storage for {@link ParsedAsyncResult}. Module-level
+ * WeakMap (Config secret pattern) so `{ ...result }`, `JSON.stringify` and
+ * `util.inspect(customInspect: false, showHidden: true)` never see the map
+ * holding receipt/MSISDN parameter values.
+ */
+interface ParsedAsyncStore {
+  transactionID: string;
+  merchantRequestID: string | undefined;
+  checkoutRequestID: string | undefined;
+  referenceData: readonly ReferenceItem[] | undefined;
+  parameters: MetadataMap;
+}
+
+const PARSED_STORE = new WeakMap<ParsedAsyncResult, ParsedAsyncStore>();
+
+function parsedStoreOf(result: ParsedAsyncResult): ParsedAsyncStore {
+  const store = PARSED_STORE.get(result);
+  if (store === undefined) {
+    throw new Error(
+      "mpesa: internal error: ParsedAsyncResult storage not initialized",
+    );
+  }
+  return store;
+}
+
+function parsedParametersOf(result: ParsedAsyncResult): MetadataMap {
+  return parsedStoreOf(result).parameters;
+}
+
+/**
  * The full async-result envelope POSTed to `ResultURL` — Go
  * `AsyncResultBody` / Python `AsyncResult` parity: every documented
  * scalar plus the first-wins `ResultParameters` map and the
@@ -1285,6 +1385,12 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  *
  * Built via {@link ParsedAsyncResult.parse} (already-decoded JSON) or
  * {@link parseAsyncResultBody} (raw POST body with the 1 MiB cap).
+ *
+ * The receipt/parameter fields (`TransactionID`, `MerchantRequestID`,
+ * `CheckoutRequestID`, `ReferenceData`, `parameters()`) are prototype getters
+ * backed by a module-level WeakMap and are therefore non-enumerable.
+ * `structuredClone(result)` copies only own scalar fields and drops them —
+ * a deliberate PII trade-off; re-parse the raw body instead of cloning.
  *
  * @example
  * ```ts
@@ -1317,15 +1423,24 @@ export class ParsedAsyncResult {
   readonly ResultDesc: string;
   readonly OriginatorConversationID: string;
   readonly ConversationID: string;
-  readonly TransactionID: string;
-  /** Present when the gateway echoes it. */
-  readonly MerchantRequestID: string | undefined;
-  /** Present when the gateway echoes it. */
-  readonly CheckoutRequestID: string | undefined;
+  /**
+   * TransactionID echo — receipt-shaped on many result callbacks. Held in
+   * the module-level WeakMap behind a prototype getter (like Config
+   * secrets) so a spread / inspect walk of the instance never prints it.
+   */
+  get TransactionID(): string { return parsedStoreOf(this).transactionID; }
+  /** Present when the gateway echoes it (prototype getter, raw API unchanged). */
+  get MerchantRequestID(): string | undefined {
+    return parsedStoreOf(this).merchantRequestID;
+  }
+  /** Present when the gateway echoes it (prototype getter, raw API unchanged). */
+  get CheckoutRequestID(): string | undefined {
+    return parsedStoreOf(this).checkoutRequestID;
+  }
   /** Optional ReferenceData echo; both wire shapes normalized to an array. */
-  readonly ReferenceData: readonly ReferenceItem[] | undefined;
-  /** First-wins parameter map (reuses {@link MetadataMap} semantics). */
-  private readonly _parameters: MetadataMap;
+  get ReferenceData(): readonly ReferenceItem[] | undefined {
+    return parsedStoreOf(this).referenceData;
+  }
 
   /**
    * @param init - Pre-normalized fields (see {@link ParsedAsyncResult.parse}).
@@ -1347,11 +1462,13 @@ export class ParsedAsyncResult {
     this.ResultDesc = init.resultDesc;
     this.OriginatorConversationID = init.originatorConversationID;
     this.ConversationID = init.conversationID;
-    this.TransactionID = init.transactionID;
-    this.MerchantRequestID = init.merchantRequestID;
-    this.CheckoutRequestID = init.checkoutRequestID;
-    this.ReferenceData = init.referenceData;
-    this._parameters = init.parameters;
+    PARSED_STORE.set(this, {
+      transactionID: init.transactionID,
+      merchantRequestID: init.merchantRequestID,
+      checkoutRequestID: init.checkoutRequestID,
+      referenceData: init.referenceData,
+      parameters: init.parameters,
+    });
   }
 
   /**
@@ -1392,6 +1509,12 @@ export class ParsedAsyncResult {
         `mpesa: unexpected AsyncResult shape: missing ${missing.join(", ")}`,
       );
     }
+    // Parity with parseAsyncResult: scalar ResultCode/ResultDesc only.
+    if (!isWireScalar(inner["ResultCode"]) || !isWireScalar(inner["ResultDesc"])) {
+      throw new MpesaDecodeError(
+        "mpesa: unexpected AsyncResult shape: ResultCode/ResultDesc must be scalar",
+      );
+    }
 
     // ResultParameters / ReferenceData walk. Every "is this a JSON object"
     // test below routes through the SAME {@link isPlainObject} guard used for
@@ -1407,7 +1530,7 @@ export class ParsedAsyncResult {
           const e: Record<string, unknown> = entry;
           items.push({
             Name: coerceWireString(e["Key"]) ?? "",
-            Value: e["Value"],
+            Value: capScalarValue(e["Value"]),
           });
         }
       }
@@ -1440,8 +1563,10 @@ export class ParsedAsyncResult {
       transactionID: coerceWireString(inner["TransactionID"]) ?? "",
       merchantRequestID: coerceWireString(inner["MerchantRequestID"]) ?? undefined,
       checkoutRequestID: coerceWireString(inner["CheckoutRequestID"]) ?? undefined,
-      referenceData: referenceItems.length > 0 ? referenceItems : undefined,
-      parameters: new MetadataMap(items),
+      referenceData: referenceItems.length > 0
+        ? Object.freeze(referenceItems.map((item) => Object.freeze({ ...item })))
+        : undefined,
+      parameters: new MetadataMap(items, { frozen: true }),
     });
   }
 
@@ -1454,14 +1579,14 @@ export class ParsedAsyncResult {
    * @returns The flattened parameter map.
    */
   parameters(): MetadataMap {
-    return this._parameters;
+    return parsedParametersOf(this);
   }
 
   /**
    * @returns Count of parameter items shadowed by an earlier same-key item.
    */
   duplicateKeys(): number {
-    return this._parameters.duplicateKeys();
+    return parsedParametersOf(this).duplicateKeys();
   }
 
   /**
@@ -1485,7 +1610,7 @@ export class ParsedAsyncResult {
    * @returns `TransactionReceipt` parameter, or null when absent.
    */
   transactionReceipt(): string | null {
-    const raw = this._parameters.get("TransactionReceipt");
+    const raw = parsedParametersOf(this).get("TransactionReceipt");
     const s = coerceWireString(raw);
     return s !== null && s !== "" ? s : null;
   }
@@ -1494,7 +1619,7 @@ export class ParsedAsyncResult {
    * @returns `TransactionStatus` parameter (status APIs), or null.
    */
   transactionStatus(): string | null {
-    const raw = this._parameters.get("TransactionStatus");
+    const raw = parsedParametersOf(this).get("TransactionStatus");
     const s = coerceWireString(raw);
     return s !== null && s !== "" ? s : null;
   }
@@ -1504,7 +1629,7 @@ export class ParsedAsyncResult {
    *   absent/hostile (governed by the shared amount coercion).
    */
   amount(): number | null {
-    return coerceAmount(this._parameters.get("TransactionAmount"));
+    return coerceAmount(parsedParametersOf(this).get("TransactionAmount"));
   }
 
   /**

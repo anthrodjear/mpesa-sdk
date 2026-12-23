@@ -12,7 +12,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"time"
 
 	mpesa "github.com/anthrodjear/mpesa-sdk/go"
@@ -34,14 +33,12 @@ const asyncResult = `{"Result":{"ResultType":0,"ResultCode":0,` +
 	`{"Key":"TransactionReceipt","Value":"RECEIPT_EXAMPLE"}]}}}`
 
 func main() {
-	cfg := mpesa.Config{
-		ConsumerKey:    os.Getenv("MPESA_CONSUMER_KEY"),
-		ConsumerSecret: os.Getenv("MPESA_CONSUMER_SECRET"),
-		Shortcode:      os.Getenv("MPESA_SHORTCODE"),
-		Passkey:        os.Getenv("MPESA_PASSKEY"), // needed by STKQuery
-		Environment:    mpesa.Sandbox,              // switch to mpesa.Production for live
-		Timeout:        15 * time.Second,
+	// MPESA_ENVIRONMENT selects sandbox (default) or production/prod.
+	cfg, err := mpesa.ConfigFromEnv()
+	if err != nil {
+		log.Fatalf("bad config (check the MPESA_* env vars): %v", err)
 	}
+	cfg.Timeout = 15 * time.Second
 	client, err := mpesa.NewClient(cfg)
 	if err != nil {
 		log.Fatalf("bad config (check the MPESA_* env vars): %v", err)

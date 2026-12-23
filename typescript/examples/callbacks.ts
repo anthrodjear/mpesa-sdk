@@ -7,7 +7,7 @@
  *   export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=... \
  *          MPESA_PASSKEY=... MPESA_INITIATOR_NAME=... \
  *          MPESA_INITIATOR_PASSWORD=... MPESA_CERT_PATH=/path/to/public.cer
- *   npx tsx examples/callbacks.ts
+ *   npx --yes tsx examples/callbacks.ts
  */
 import { readFileSync } from "node:fs";
 import {
@@ -20,7 +20,7 @@ import {
   parseAsyncResultBody,
   parseSTKCallback,
 } from "@mpesa-sdk/core";
-import { requiredEnv } from "./_env.js";
+import { environmentFromEnv, requiredEnv } from "./_env.js";
 import { reportAndExit } from "./_report_error.js";
 
 // SYNTHETIC illustrative captures — receipts and MSISDNs below are masked,
@@ -124,6 +124,7 @@ async function main(): Promise<void> {
     consumerSecret: requiredEnv("MPESA_CONSUMER_SECRET"),
     shortcode,
     passkey: requiredEnv("MPESA_PASSKEY"), // required by stkQuery
+    environment: environmentFromEnv(),
   });
   const client = new MpesaClient({ config: cfg, timeoutMs: 15_000 });
 

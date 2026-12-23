@@ -1,0 +1,14 @@
+{
+  "id": "error-envelope-boolean-code",
+  "kind": "error_envelope",
+  "statusCode": 400,
+  "body": {
+    "requestId": "r-1",
+    "errorCode": false,
+    "errorMessage": "Invalid request"
+  },
+  "expect": {
+    "errorCode": "false",
+    "errorMessage": "Invalid request"
+  }
+}

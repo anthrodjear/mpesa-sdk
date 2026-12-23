@@ -7,7 +7,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { inspect } from "node:util";
-import { NotDispatchedError, TokenManager, getAccessToken } from "../src/auth.js";
+import { ClientClosedError, NotDispatchedError, TokenManager, getAccessToken } from "../src/auth.js";
 import { ConfigError } from "../src/config.js";
 import { MpesaError } from "../src/errors.js";
 
@@ -724,6 +724,28 @@ describe("TokenManager peer adoption", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2); // no cascade
   });
 
+  it("ignores a malformed Content-Length header (1e9, negative) and relies on the streaming cap", async () => {
+    fetchMock.mockImplementation(async () => new Response(
+      JSON.stringify(VALID_TOKEN_RESPONSE),
+      {
+        status: 200,
+        headers: { "Content-Type": "application/json", "Content-Length": "1e9" },
+      },
+    ));
+    const tm = makeManager();
+    await expect(tm.getToken()).resolves.toBe("tok-abc123");
+
+    fetchMock.mockImplementation(async () => new Response(
+      JSON.stringify(VALID_TOKEN_RESPONSE),
+      {
+        status: 200,
+        headers: { "Content-Type": "application/json", "Content-Length": "-1" },
+      },
+    ));
+    const tm2 = makeManager();
+    await expect(tm2.getToken()).resolves.toBe("tok-abc123");
+  });
+
   it("rejects an OAuth response with oversize Content-Length as typed MpesaError (HTTP 413)", async () => {
     fetchMock.mockResolvedValue(
       new Response("tiny", {
@@ -823,6 +845,27 @@ describe("TokenManager HTTP errors", () => {
     await expect(tm.getToken()).rejects.toThrow("mpesa: decode oauth response");
   });
 
+  it("accepts single-BOM bytes but rejects double-BOM bytes via injected fetch", async () => {
+    const json = JSON.stringify(VALID_TOKEN_RESPONSE);
+    const managerFor = (bomPrefix: string): TokenManager => new TokenManager({
+      baseUrl: BASE_URL,
+      consumerKey: CONSUMER_KEY,
+      consumerSecret: CONSUMER_SECRET,
+      timeoutMs: 5000,
+      now: () => nowMs,
+      monotonicNow: () => monoMs,
+      fetch: async () => new Response(
+        new TextEncoder().encode(bomPrefix + json),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      ),
+    });
+
+    await expect(managerFor("\ufeff").getToken()).resolves.toBe("tok-abc123");
+    await expect(managerFor("\ufeff\ufeff").getToken()).rejects.toThrow(
+      "mpesa: decode oauth response",
+    );
+  });
+
   it("throws on network error", async () => {
     fetchMock.mockRejectedValue(new TypeError("fetch failed"));
     const tm = makeManager();
@@ -904,6 +947,45 @@ describe("NotDispatchedError", () => {
     const tm = makeManager();
     await expect(tm.getToken()).rejects.toBeInstanceOf(NotDispatchedError);
     await expect(tm.getToken()).rejects.toThrow("mpesa: oauth request: fetch failed");
+  });
+});
+
+describe("ClientClosedError", () => {
+  it("extends NotDispatchedError with a stable name and preserved message", () => {
+    const err = new ClientClosedError("mpesa: MpesaClient is closed; no further requests are accepted");
+    expect(err).toBeInstanceOf(Error);
+    expect(err).toBeInstanceOf(NotDispatchedError);
+    expect(err).toBeInstanceOf(ClientClosedError);
+    expect(err.name).toBe("ClientClosedError");
+    expect(err.message).toBe("mpesa: MpesaClient is closed; no further requests are accepted");
+  });
+});
+
+describe("TokenManager timeoutMs validation", () => {
+  function managerWithTimeout(timeoutMs: number): TokenManager {
+    return new TokenManager({
+      baseUrl: BASE_URL,
+      consumerKey: CONSUMER_KEY,
+      consumerSecret: CONSUMER_SECRET,
+      timeoutMs,
+      now: () => nowMs,
+    });
+  }
+
+  it("rejects a finite timeout above the Node setTimeout 32-bit ceiling", () => {
+    expect(() => managerWithTimeout(2_147_483_648)).toThrow(/2147483647/);
+  });
+
+  it("accepts the 32-bit ceiling and keeps the default fallback for <=0 / non-finite", () => {
+    expect(() => managerWithTimeout(2_147_483_647)).not.toThrow();
+    for (const value of [undefined, 0, -1, NaN, Infinity]) {
+      expect(() => new TokenManager({
+        baseUrl: BASE_URL,
+        consumerKey: CONSUMER_KEY,
+        consumerSecret: CONSUMER_SECRET,
+        ...(value !== undefined && { timeoutMs: value }),
+      })).not.toThrow();
+    }
   });
 });
 

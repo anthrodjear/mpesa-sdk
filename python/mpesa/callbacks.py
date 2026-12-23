@@ -165,11 +165,33 @@ class StkCallbackResult:
         if missing:
             raise ValueError(f"mpesa: unexpected STK callback shape: "
                              f"missing {', '.join(missing)}")
-        meta = inner.get("CallbackMetadata") or {}
-        item_list = meta.get("Item") if isinstance(meta, dict) else None
+        meta = inner.get("CallbackMetadata")
+        if meta is None:
+            meta = {}
+        if not isinstance(meta, dict):
+            # Non-object CallbackMetadata (scalar/list/str) is a malformed
+            # shape: raising ValueError keeps the documented "loud about
+            # SHAPE" contract instead of silently dropping metadata.
+            raise ValueError("mpesa: unexpected STK callback shape: "
+                             "CallbackMetadata must be an object")
+        item_list = meta.get("Item")
+        if item_list is None:
+            item_list = []
+        if not isinstance(item_list, (list, tuple)):
+            # Never iterate a scalar/str/dict here: a JSON ``"Item": 5``
+            # raised TypeError from ``for e in 5`` instead of the
+            # documented ValueError. A dict is also not the documented
+            # list shape (only ReferenceItem on results has a single-object
+            # alias), so it is rejected too.
+            raise ValueError("mpesa: unexpected STK callback shape: "
+                             "CallbackMetadata.Item must be a list")
+        # Element-level tolerance (pinned behavior): a non-dict ENTRY in
+        # an otherwise well-shaped Item LIST is skipped, never fatal --
+        # the section shape above is strict, individual junk elements
+        # are not. See test_scalar_and_nondict_items_dropped.
         items = tuple(MetadataItem(name=_item_name(e),
                                    value_raw=_scalar(e.get("Value")))
-                      for e in (item_list or []) if isinstance(e, dict))
+                      for e in item_list if isinstance(e, dict))
         return cls(_items=items,
                    **{attr: coerce_str(inner[key]) or ""
                       for attr, key in wire_keys})
@@ -233,7 +255,10 @@ class StkCallbackResult:
 
             md = result.metadata()   # {'Amount': 1.0, ...}
         """
-        return self._metadata_map
+        # Return a COPY: the cache stays private and the internal accessors
+        # (amount/verify_amount/receipt/...) keep reading it, so a caller
+        # mutating the returned dict cannot flip settlement decisions.
+        return dict(self._metadata_map)
 
     def classify(self) -> ResultClass:
         """ADR-010 bucket for ``result_code`` (never auto-fail unknowns)."""

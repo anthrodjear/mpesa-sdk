@@ -27,13 +27,12 @@ func report(name string, ack *mpesa.ConversationResponse, err error) {
 }
 
 func main() {
-	cfg := mpesa.Config{
-		ConsumerKey:    os.Getenv("MPESA_CONSUMER_KEY"),
-		ConsumerSecret: os.Getenv("MPESA_CONSUMER_SECRET"),
-		Shortcode:      os.Getenv("MPESA_SHORTCODE"),
-		Environment:    mpesa.Sandbox, // switch to mpesa.Production for live
-		Timeout:        15 * time.Second,
+	// MPESA_ENVIRONMENT selects sandbox (default) or production/prod.
+	cfg, err := mpesa.ConfigFromEnv()
+	if err != nil {
+		log.Fatalf("bad config (check the MPESA_* env vars): %v", err)
 	}
+	cfg.Timeout = 15 * time.Second
 	client, err := mpesa.NewClient(cfg)
 	if err != nil {
 		log.Fatalf("bad config (check the MPESA_* env vars): %v", err)

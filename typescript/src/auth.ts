@@ -31,9 +31,18 @@
  * @packageDocumentation
  */
 
-import { MpesaDecodeError, MpesaError, decodeJsonObject } from "./errors.js";
+import {
+  ClientClosedError,
+  MpesaDecodeError,
+  MpesaError,
+  NotDispatchedError,
+  decodeJsonObject,
+  isNotDispatchedError,
+} from "./errors.js";
+export { ClientClosedError, NotDispatchedError, isNotDispatchedError };
 import { ConfigError, TRUSTED_BASE_URLS, normalizeBaseUrl } from "./config.js";
 import { readBodyBounded, bodyTooLargeError } from "./_bounded-read.js";
+import { MAX_TIMEOUT_MS, parseStrictContentLength } from "./_http-shared.js";
 import { emitSecurityEvent } from "./types.js";
 import { assertTLSVerificationEnabled } from "./tls-guard.js";
 
@@ -119,40 +128,11 @@ type TokenSnapshot = [token: string, generation: number];
  */
 
 // ─── Errors ───────────────────────────────────────────────────────────────────
-
-/**
- * Typed marker for an OAuth-leg request that never left this process — the
- * TypeScript counterpart of Go's `notDispatchedError` and Python's
- * `RequestException`. The transport failure is identified by this CLASS
- * (via `instanceof`), not by matching a cross-file message prefix.
- *
- * The message text is unchanged (`mpesa: oauth request: <cause>`) so every
- * caller, log assertion and refund semantic stays identical; only the type
- * now carries the meaning the client's cold-start refund decision needs.
- */
-export class NotDispatchedError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
-    // `{ cause }` is forwarded to `Error`, preserving the underlying
-    // transport error on `err.cause` while `message` stays stable.
-    // `undefined` options and an absent `cause` key are both fine.
-    super(message, options);
-    this.name = "NotDispatchedError";
-    // Restore the prototype chain when downlevelled to ES5 targets so
-    // `err instanceof NotDispatchedError` stays reliable.
-    Object.setPrototypeOf(this, NotDispatchedError.prototype);
-  }
-}
-
-/**
- * Type guard for {@link NotDispatchedError}. The transport-failure marker
- * used by `MpesaClient`'s daily-quota refund classification. Returns
- * `true` ONLY for a `NotDispatchedError` instance — a plain `Error`
- * carrying the same message, or any typed `MpesaError`, is NOT
- * not-dispatched.
- */
-export function isNotDispatchedError(err: unknown): boolean {
-  return err instanceof NotDispatchedError;
-}
+//
+// `NotDispatchedError`, `ClientClosedError` and `isNotDispatchedError` live in
+// `errors.ts` (cycle-free) and are re-exported above so `auth.js` consumers
+// keep the same import surface. `ClientClosedError extends NotDispatchedError`
+// so closed-client guards stay `instanceof NotDispatchedError`.
 
 // ─── Refresh cadence ──────────────────────────────────────────────────────────
 
@@ -305,6 +285,8 @@ export class TokenManager {
   private _clearEpoch: number = 0;
   /** In-flight refresh promise for single-flight dedup. Carries the coherent (token, gen) pair. */
   private _refreshPromise: Promise<TokenSnapshot> | null = null;
+  /** Clear epoch captured when `_refreshPromise` was started (epoch-aware dedup). */
+  private _refreshEpoch: number = 0;
   /** Consecutive refresh failures; reset on success (Go `refreshFailures` parity). */
   private _failures: number = 0;
   /** Monotonic ms of the last refresh attempt (Go `lastRefreshFailureMono` parity, `go/client.go`: "monotonic reading; never cfg.Now()"; 0 = never). Measured with {@link _monotonicNow}, never the injectable wall clock, so an NTP step cannot re-arm or disarm the gate. */
@@ -357,6 +339,14 @@ export class TokenManager {
     // in the branch condition: absent / non-finite / non-positive values fall
     // back to DEFAULT_TIMEOUT_MS exactly as before.
     const timeoutMs = opts.timeoutMs;
+    if (
+      timeoutMs !== undefined && Number.isFinite(timeoutMs) &&
+      timeoutMs > MAX_TIMEOUT_MS
+    ) {
+      throw new Error(
+        `mpesa: timeoutMs must not exceed ${MAX_TIMEOUT_MS} (got ${timeoutMs})`,
+      );
+    }
     this._timeoutMs = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
       ? timeoutMs
       : DEFAULT_TIMEOUT_MS;
@@ -567,18 +557,29 @@ export class TokenManager {
    */
   private _doRefresh(force = false): Promise<TokenSnapshot> {
     const inFlight = this._refreshPromise;
-    if (inFlight !== null) {
+    // Epoch-aware single-flight: a refresh started BEFORE `clear()` belongs to
+    // an older epoch and its result will be refused at commit. A caller
+    // arriving after `clear()` must NOT join that stale promise (it would
+    // receive the pre-clear token); it starts a fresh refresh for the current
+    // epoch instead. The stale promise still settles its pre-clear waiters.
+    const sameEpoch = inFlight !== null && this._refreshEpoch === this._clearEpoch;
+    if (inFlight !== null && sameEpoch) {
       if (!force) return inFlight;
       return inFlight.then(
         (snapshot) => snapshot,
         () => this._doRefresh(true),
       );
     }
-    this._refreshPromise = this._refresh(force)
+    const epoch = this._clearEpoch;
+    const promise = this._refresh(force)
       .finally(() => {
-        this._refreshPromise = null;
+        if (this._refreshPromise === promise) {
+          this._refreshPromise = null;
+        }
       });
-    return this._refreshPromise;
+    this._refreshPromise = promise;
+    this._refreshEpoch = epoch;
+    return promise;
   }
 
   /**
@@ -712,20 +713,19 @@ export class TokenManager {
       }
 
       // First guard: honest Content-Length over the cap → cancel without
-      // consuming the body.
-      const contentLength = resp.headers.get("content-length");
-      if (contentLength !== null) {
-        const claimed = parseInt(contentLength, 10);
-        if (Number.isFinite(claimed) && claimed > MAX_BODY_BYTES) {
-          // A body whose stream already errored rejects cancel(); that
-          // rejection must not become an unhandled rejection after the
-          // typed 413 is delivered (same guard as _bounded-read.ts).
-          void resp.body?.cancel().catch(() => { /* already errored/closed */ });
-          emitSecurityEvent("oversize_rejected", {
-            service: "oauth", outcome: "rejected", statusCode: 413,
-          });
-          throw bodyTooLargeError(OAUTH_PATH, MAX_BODY_BYTES, claimed);
-        }
+      // consuming the body. Invalid headers (non-decimal, negative, unsafe)
+      // parse to null and are ignored; the streaming cap below still
+      // enforces the limit.
+      const claimed = parseStrictContentLength(resp.headers.get("content-length"));
+      if (claimed !== null && claimed > MAX_BODY_BYTES) {
+        // A body whose stream already errored rejects cancel(); that
+        // rejection must not become an unhandled rejection after the
+        // typed 413 is delivered (same guard as _bounded-read.ts).
+        void resp.body?.cancel().catch(() => { /* already errored/closed */ });
+        emitSecurityEvent("oversize_rejected", {
+          service: "oauth", outcome: "rejected", statusCode: 413,
+        });
+        throw bodyTooLargeError(OAUTH_PATH, MAX_BODY_BYTES, claimed);
       }
 
       const contentType = resp.headers.get("content-type") ?? "";

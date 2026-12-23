@@ -28,6 +28,31 @@ __all__ = [
     "RECEIVER_IDENTIFIER_ORG",
 ]
 
+#: Bound for a caller-supplied value preview in validation errors: callers
+#: echo these errors into logs, so an arbitrary-length (or control-rune
+#: laden) input must not travel through the message verbatim.
+_PREVIEW_CHARS = 32
+
+
+def _safe_preview(value: str) -> str:
+    """Bounded, single-line preview of an invalid string input.
+
+    Keeps only printable (non-control, non-format, non-line-separator)
+    characters and caps the length, so a multi-megabyte or ANSI/newline
+    payload cannot flood or forge a log line through a validation error.
+    """
+    kept = []
+    for ch in value:
+        if len(kept) >= _PREVIEW_CHARS:
+            break
+        try:
+            printable = ch.isprintable()
+        except Exception:
+            printable = False
+        if printable:
+            kept.append(ch)
+    return "".join(kept)
+
 
 class Environment(enum.Enum):
     """Selects the Daraja deployment a Client talks to.
@@ -57,13 +82,17 @@ class Environment(enum.Enum):
         if raw is None:
             return cls.SANDBOX
         if not isinstance(raw, str):
-            raise ValueError(f"unknown environment: {raw!r}")
+            # Value-free: never render the object (a mapping repr could echo
+            # a caller's credentials). Report only the type name.
+            raise ValueError(
+                "unknown environment: expected a string or None, got "
+                f"{type(raw).__name__}")
         key = raw.strip().lower()
         if key == "sandbox":
             return cls.SANDBOX
         if key in ("production", "prod"):
             return cls.PRODUCTION
-        raise ValueError(f"unknown environment: {raw!r}")
+        raise ValueError(f"unknown environment: {_safe_preview(raw)!r}")
 
 
 class _WireEnum(str, enum.Enum):
@@ -92,7 +121,15 @@ class _WireEnum(str, enum.Enum):
         try:
             return cls(raw)  # type: ignore[return-value]
         except ValueError:
-            raise ValueError(f"invalid {cls.__name__}: {raw!r}") from None
+            if isinstance(raw, str):
+                # Bounded printable preview: an invalid wire value can be
+                # arbitrary caller/log-sourced text.
+                detail = repr(_safe_preview(raw))
+            else:
+                # Non-str input: type name only. A repr of a hostile object
+                # could run arbitrary __repr__ code or echo caller data.
+                detail = f"expected str, got {type(raw).__name__}"
+            raise ValueError(f"invalid {cls.__name__}: {detail}") from None
 
 
 class TransactionType(_WireEnum):

@@ -38,8 +38,8 @@ The intended flow is **PR → `develop` → CI → promote to `main`**. Promotio
 - **Owner approves into `develop`.** Nothing merges to `develop` without either an owner review or the single narrow automated exception below (Dependabot patch bumps of development dependencies only). Read the next sentence together with the *Dependency update automation* section: "nothing merges without owner review" means no **human-authored** change and no **production/GitHub Actions** change bypasses review — the only self-merging class is the development-dependency patch bump described there. Everything else, including every `.github/` change, requires an owner review.
 - **A `flow` check enforces the direction into `main`.** `.github/workflows/branch-policy.yml` runs on `pull_request` into `main` only and reports the bare check context `flow`. It passes only when the PR head is `develop` (the normal promotion path) or matches `hotfix/*`. It never checks out or executes PR code and uses a read-only token. **This check only blocks merges once the owner adds `flow` as a required status check in the `Protect main` ruleset** — see *Required checks and gate integrity* below.
 - **Hotfix escape hatch.** A genuine emergency may merge a `hotfix/<description>` branch directly into `main`; that is the one head-ref pattern `flow` permits besides `develop`. It still needs normal review and all required checks. Because a hotfix lands on `main` without first going through `develop`, follow up by merging `main` back into `develop` (or let the reverse-sync safety net below do it when safe) so the integration branch does not fall behind.
-- **Green CI auto-promotes `develop` to `main`.** When the `go`, `python`, `typescript` and `security` jobs pass on `develop`, `.github/workflows/promote.yml` opens (or reuses) a `develop` → `main` pull request and enables auto-merge, which merges once the required checks are green. The `security` job (full-history gitleaks secret scan, govulncheck, bandit, Python pip-audit, npm audit and CodeQL) is a hard gate, not advisory — a real vulnerability finding blocks the promotion. `ci.yml` now also runs on pushes to `main`, so a commit that reaches `main` directly gets its own four check runs; the reverse-sync gate below checks those runs on that exact SHA.
-- **Reverse-sync safety net heals `main` → `develop` drift.** `promote.yml` also triggers on a `push` to `main`. Its `reverse-sync` job first verifies that `go`, `python`, `typescript` and `security` are **all `success` for that exact pushed SHA** (using a read-only token); only then may it move a ref. When `develop` is an ancestor of `main` it fast-forwards `develop` to `main` with `force=false`, using the same short-lived App token pattern below. If `develop` has commits that are not on `main` (diverged), it does **not** force-push: it opens a `sync: main -> develop` pull request with the tree-diff details for human review, or emits a notice and opens nothing if such a PR is already open. A timer never moves a ref — the pre-existing hourly `schedule` path in `promote.yml` remains report-only. Fast-forwarding `develop` fires CI on `develop`, which re-enters `promote.yml`, but identical `develop`/`main` trees are an explicit no-op there, so this cannot loop.
+- **Green CI auto-promotes `develop` to `main`.** When the `go`, `python`, `typescript` and `security` jobs pass on `develop` (six check contexts: `go`, `python (3.11)`, `python (3.12)`, `python (3.13)`, `typescript`, `security`), `.github/workflows/promote.yml` opens (or reuses) a `develop` → `main` pull request and enables auto-merge, which merges once the required checks are green. The `security` job (full-history gitleaks secret scan, CodeQL across Go/Python/TypeScript with a local SARIF gate, govulncheck, bandit, Python pip-audit, npm audit) is a hard gate, not advisory — a real vulnerability finding blocks the promotion. The CodeQL gate runs before any PR-controlled install and fails closed on unresolved rules (rules are indexed from both `tool.driver` and `tool.extensions`), unparseable/missing SARIF, and High/Critical findings; SARIF is not uploaded to Code Scanning, keeping the job on a read-only token. All CI checkouts set `persist-credentials: false`. `ci.yml` also runs on pushes to `main`, so a commit that reaches `main` directly gets its own check runs; the reverse-sync gate below checks those runs on that exact SHA.
+- **Reverse-sync safety net heals `main` → `develop` drift.** `promote.yml` also triggers on a `push` to `main`. Its `reverse-sync` job first verifies that `go`, `python (3.11)`, `python (3.12)`, `python (3.13)`, `typescript` and `security` are **all `success` for that exact pushed SHA** (using a read-only token); only then may it move a ref. When `develop` is an ancestor of `main` it fast-forwards `develop` to `main` with `force=false`, using the same short-lived App token pattern below. If `develop` has commits that are not on `main` (diverged), it does **not** force-push: it opens a `sync: main -> develop` pull request with the tree-diff details for human review, or emits a notice and opens nothing if such a PR is already open. A timer never moves a ref — the pre-existing hourly `schedule` path in `promote.yml` remains report-only. Fast-forwarding `develop` fires CI on `develop`, which re-enters `promote.yml`, but identical `develop`/`main` trees are an explicit no-op there, so this cannot loop.
 - **A short-lived GitHub App installation token performs the writes, not a long-lived token.** Both `.github/workflows/promote.yml` and `.github/workflows/dependabot-auto-merge.yml` mint the token with the pinned first-party `actions/create-github-app-token` action from two config entries: the App client ID in the repository variable **`PROMOTE_APP_CLIENT_ID`** (public config — *Settings → Secrets and variables → Actions → Variables*) and the App private key in the repository secret **`PROMOTE_APP_PRIVATE_KEY`** (*Settings → Secrets and variables → Actions → Secrets*). The token is short-lived and scoped to **this repository only**, limited to `contents:write` and `pull-requests:write` (read-only on `promote.yml`'s scheduled, report-only path). The preferred path stores no long-lived token; the temporary PAT exception is documented below.
 - **Owner and rotation.** The **repository maintainer** owns the GitHub App registration and both config entries (shared by the two workflows). To rotate: generate a new private key in the App's GitHub settings, update the `PROMOTE_APP_PRIVATE_KEY` repository secret with the new key, then **revoke the old key** in the App settings. Rotate immediately if the key may have leaked. Because a GitHub App installation token creates events that **do** trigger workflow runs, the promotion pull request receives its `required` check and auto-merge does not stall.
 - **TEMPORARY PAT fallback in `promote.yml` only.** Until the App variables above are configured, the write-capable credential is the existing `PROMOTE_PAT` repository secret, injected **directly** into the write step's `env` (never via a job output — GitHub skips outputs containing secret values, which previously produced an empty token and a 401). The App token wins whenever configured; the scheduled/report-only path uses a read-only App token or the read-only `GITHUB_TOKEN`, never a write PAT. This is a deliberate, time-boxed exception to the "no long-lived token" rule — **owner action:** create/install the GitHub App, set `PROMOTE_APP_CLIENT_ID` and `PROMOTE_APP_PRIVATE_KEY`, rotate/revoke the PAT, then remove the fallback expressions. `dependabot-auto-merge.yml` remains App-only.
@@ -59,8 +59,9 @@ The intended flow is **PR → `develop` → CI → promote to `main`**. Promotio
 The substance gate is the check context `required` that the `Protect main`
 ruleset (ruleset ID 23525701) requires. It is produced by
 `.github/workflows/required-checks.yml`, which runs on `pull_request` only and
-reports success after the `go`, `python`, `typescript` and `security` check
-runs from `ci.yml` have all concluded `success` for the PR head SHA. It never
+reports success after the six check contexts from `ci.yml` — `go`,
+`python (3.11)`, `python (3.12)`, `python (3.13)`, `typescript` and `security`
+— have all concluded `success` for the PR head SHA. It never
 checks out or executes PR code and uses a read-only `GITHUB_TOKEN`.
 
 A second context, `flow`, is produced by `.github/workflows/branch-policy.yml`
@@ -74,8 +75,8 @@ compared its own file hash at the PR head with `origin/main` and failed when
 they differed. That caught a naive `echo pass` rewrite, but it also made every
 legitimate PR that edits the gate go RED — including the PR that hardens it —
 and a PR replacing the whole file could remove the check anyway. The gate now
-reports only on the substance of ci.yml's four jobs, so workflow-edit PRs are
-not judged by a misleading "gate was edited" failure. The job keeps the bare
+reports only on the substance of ci.yml's four jobs (six check contexts), so
+workflow-edit PRs are not judged by a misleading "gate was edited" failure. The job keeps the bare
 id `required` (no `name:` override) so branch protection still sees the same
 context. `workflow_run` and `push` triggers remain forbidden: each would create
 a second `required` check on refs the PR never evaluated.
@@ -133,24 +134,38 @@ auto-merged (see above).
 - **A tag publishes only when it is a CI-green ancestor of `main`.**
   `publish-pypi.yml` and `publish-npm.yml` both run a `release-gate` job
   before anything is built or published: it requires the tagged commit to be
-  an ancestor of (or equal to) `main`, and requires the `go`, `python`,
-  `typescript` and `security` check runs to all report `success` for that
-  exact SHA. `ci.yml` also runs on `v*` tag pushes, so those four check runs
-  exist for the tag itself. A tag on an unreviewed commit, or one with any of
-  the four checks not green, blocks the release with nothing built or
-  published.
+  an ancestor of (or equal to) `main`, and requires the `go`,
+  `python (3.11)`, `python (3.12)`, `python (3.13)`, `typescript` and
+  `security` check runs to all report `success` for that exact SHA. `ci.yml`
+  also runs on `v*` tag pushes, so those six check runs exist for the tag
+  itself. A tag on an unreviewed commit, or one with any of those checks not
+  green, blocks the release with nothing built or published.
 - A tag alone is **not** a publication: PyPI and npm publishing are separate,
   explicitly authorised owner actions. `publish-npm.yml` uses npm trusted
   publishing (OIDC, `npm publish --provenance`, environment `npm`); no
-  `NPM_TOKEN` is stored in the repository. Both publish workflows require an
-  existing `vX.Y.Z` tag and a version equal to the checked-in literals, and
-  skip only when the registry artifact's packaged contents match the built
-  tarball: a byte-digest difference alone — caused by the npm CLI that packed
-  the tarball, which is not byte-reproducible across versions — is surfaced as
-  a warning and skipped, while genuinely different published content blocks
-  the release. `go/vX.Y.Z` is created
-  automatically by the `go-tag` job from the same commit as `vX.Y.Z`; CI
-  reports registry lag informationally.
+  `NPM_TOKEN` is stored in the repository, and both npm jobs pin the npm CLI to
+  exactly `npm@11.5.1` (no range, no `latest`). Both publish workflows require
+  an existing `vX.Y.Z` tag and a version equal to the checked-in literals, and
+  compare **packaged contents**, not only container bytes:
+  - **npm**: an identical tarball digest skips; a byte-digest difference alone —
+    caused by npm-CLI tarball generation, which is not byte-reproducible across
+    CLI versions — is compared file-by-file, and when the packaged contents are
+    identical it is surfaced as a warning and skipped. Genuinely different
+    published content, or an uninspectable/remote-unreachable comparison,
+    blocks the release.
+  - **PyPI**: the wheel is built byte-reproducibly with `SOURCE_DATE_EPOCH` and
+    must match PyPI byte-for-byte (a wheel byte difference is a hard failure,
+    even when its contents match). The sdist is **not** byte-reproducible
+    (setuptools does not clamp its gzip header / `PKG-INFO` mtimes), so a
+    byte-different sdist is compared by a deterministic digest of its extracted
+    regular-file contents (names, sizes, per-file SHA-256; tar mtimes, uid/gid,
+    mode, member order and gzip framing excluded). A byte-different sdist with
+    identical contents skips with a warning (byte-identical sdist and wheel
+    skip silently); differing sdist contents, a missing one-sided artifact, a
+    metadata digest mismatch, or an unreadable remote comparison fails closed
+    and refuses the upload.
+  `go/vX.Y.Z` is created automatically by the `go-tag` job from the same commit
+  as `vX.Y.Z`; CI reports registry lag informationally.
 
 ## Engine scope of the security controls
 
@@ -169,11 +184,11 @@ from this document should treat the table below as the authoritative scope — a
 | 1 MiB body cap enforced before parsing — STK callback | ✅ `ParseSTKCallback` | ✅ `StkCallbackResult.from_json` | ✅ `parseSTKCallback` |
 | 1 MiB body cap enforced before parsing — async `Result` envelope | ✅ `ParseAsyncResultBody` (package-level and `Client`-scoped) | ✅ `AsyncResult.from_json` | ✅ `parseAsyncResultJson` / `parseAsyncResultBody` |
 | TLS-downgrade guard before credential-bearing dispatch | ✅ injected transports with `InsecureSkipVerify` are refused | ✅ effective `verify` re-checked immediately before the OAuth GET and before each Bearer POST | ✅ re-checked at construction, before each Bearer POST and before the Basic-auth GET, including hand-built `TokenManager`s |
-| Injected transport/session isolation | ✅ deep-cloned `*http.Transport`, opaque opt-in only | ⚠️ clone drops caller `hooks`/`params` alongside `auth`/`trust_env` and (standard `HTTPAdapter` only) forces `Retry(total=0, redirect=0)` on the clone; **non-standard adapters pass by reference — a documented trust transfer** (see below) | ⚠️ any injected `fetch`/`now`/`timeoutMs` keeps a private `TokenManager`; an injected `fetch` itself is a trust transfer — it sees every credential-bearing request |
+| Injected transport/session isolation | ✅ deep-cloned `*http.Transport`, opaque opt-in only (custom `DialTLS`/`DialTLSContext` treated as opaque) | ⚠️ clone strips credential-bearing default headers, does not forward cookies (fresh jar), snapshot-copies non-sensitive headers, drops `hooks`/`params`/`auth`/`trust_env`, and (standard `HTTPAdapter` only) forces `Retry(total=0, redirect=0)`; **non-standard adapters pass by reference — a documented trust transfer** (see below) | ⚠️ any injected `fetch`/`now`/`timeoutMs` keeps a private `TokenManager`; an injected `fetch` itself is a trust transfer — it sees every credential-bearing request |
 
-**On injected Go transports:** the OAuth leg sends the Consumer Key and Secret as HTTP Basic credentials and every business call sends a bearer token, so an injected `Config.HTTPClient` is part of the trust boundary. By default `NewClient` fails closed: it deep-clones an injected `*http.Transport` (including a separate clone of its `TLSClientConfig`), refuses any reachable transport with `InsecureSkipVerify` set — including one reached through `Unwrap()` or a struct field, and failing closed on a panicking or over-deep chain — and refuses a custom `RoundTripper` whose TLS settings cannot be inspected (for example a wrapper hiding an inner transport behind a func/closure field). The supported approach for proxies, tracing and tests is to configure the underlying `*http.Transport` (`Proxy`, `DialContext`, `RootCAs`, etc.) directly, or expose it through `Unwrap()`/a field so the check can see it; a default refusal names the concrete transport type. For genuinely opaque custom `RoundTripper`s — tracing or service-mesh wrappers and test doubles that cannot expose their inner transport — `Config.AllowOpaqueHTTPTransport` (default `false`) is an explicit power-user escape hatch: setting it lets `NewClient` accept an uninspectable transport, and the caller then guarantees that the wrapper performs proper TLS verification. That guarantee matters because an unverified TLS peer can take the Basic credential or a live bearer and act as the merchant. The flag relaxes **nothing else**: an inspectable transport with `InsecureSkipVerify` is still refused, an insecure process-wide `http.DefaultTransport` is still refused (a nil injected `Transport` uses the SDK's checked transport), the trusted base-URL allowlist still applies, and `Config.TLSPinningEnabled` still refuses custom/wrapped `RoundTripper`s (install `VerifyPeerCertificate` via `mpesa.SPKIVerifier` yourself if you pin your own transport). Prefer an inspectable transport whenever you can — the flag is a last resort, not a configuration shortcut. Mutating the caller's original transport after `NewClient` also cannot weaken TLS on the live client, which uses the SDK's clones.
+**On injected Go transports:** the OAuth leg sends the Consumer Key and Secret as HTTP Basic credentials and every business call sends a bearer token, so an injected `Config.HTTPClient` is part of the trust boundary. By default `NewClient` fails closed: it deep-clones an injected `*http.Transport` (including a separate clone of its `TLSClientConfig`), refuses any reachable transport with `InsecureSkipVerify` set — including one reached through `Unwrap()` or a struct field, and failing closed on a panicking or over-deep chain — and refuses a custom `RoundTripper` whose TLS settings cannot be inspected (for example a wrapper hiding an inner transport behind a func/closure field). An injected `*http.Transport` that sets `DialTLS` or `DialTLSContext` performs its own handshake, so it is treated as opaque and refused unless `Config.AllowOpaqueHTTPTransport` is set (and still refused under `TLSPinningEnabled`). The supported approach for proxies, tracing and tests is to configure the underlying `*http.Transport` (`Proxy`, `DialContext`, `RootCAs`, etc.) directly, or expose it through `Unwrap()`/a field so the check can see it; a default refusal names the concrete transport type. For genuinely opaque custom `RoundTripper`s — tracing or service-mesh wrappers and test doubles that cannot expose their inner transport — `Config.AllowOpaqueHTTPTransport` (default `false`) is an explicit power-user escape hatch: setting it lets `NewClient` accept an uninspectable transport, and the caller then guarantees that the wrapper performs proper TLS verification. That guarantee matters because an unverified TLS peer can take the Basic credential or a live bearer and act as the merchant. The flag relaxes **nothing else**: an inspectable transport with `InsecureSkipVerify` is still refused, an insecure process-wide `http.DefaultTransport` is still refused (a nil injected `Transport` uses the SDK's checked transport), the trusted base-URL allowlist still applies, and `Config.TLSPinningEnabled` still refuses custom/wrapped `RoundTripper`s (install `VerifyPeerCertificate` via `mpesa.SPKIVerifier` yourself if you pin your own transport). Prefer an inspectable transport whenever you can — the flag is a last resort, not a configuration shortcut. Mutating the caller's original `*http.Transport` after `NewClient` also cannot weaken TLS on the live client, which uses its own clones (including a cloned `TLSClientConfig`); a custom wrapper `RoundTripper` (exposed for inspection via `Unwrap()`/a field, or accepted through `AllowOpaqueHTTPTransport`) is inspected only at construction and held by reference afterwards, so the caller must not mutate it after `NewClient`.
 
-**On injected Python/TypeScript transports (trust transfers, not isolation):** Python's clone of a *standard* `HTTPAdapter` is pool-isolated, drops the caller's `hooks`/`params`/`auth`/`trust_env`, and now forces `Retry(total=0, redirect=0)` so a cloned adapter cannot silently retry or redirect credential-bearing traffic — but a **non-standard adapter (subclass or exotic) is passed through by reference**, because rebuilding it as a plain `HTTPAdapter` would silently drop the behaviour the caller mounted it for (tracing middleware included). That adapter therefore remains inside the trust boundary and can observe or alter requests; refusing exotic adapters outright was rejected for exactly that tracing use-case. TypeScript is analogous: an injected `fetch` is caller code in the request path and sees the same headers and bodies. Inject transports only from code you trust, in every engine.
+**On injected Python/TypeScript transports (trust transfers, not isolation):** Python's clone of a *standard* `HTTPAdapter` is pool-isolated, drops the caller's `hooks`/`params`/`auth`/`trust_env`, and forces `Retry(total=0, redirect=0)` so a cloned adapter cannot silently retry or redirect credential-bearing traffic. The cloned session also strips credential-bearing default headers (Authorization, Cookie, API-key/token headers), snapshot-copies non-sensitive custom headers, and starts with a fresh empty cookie jar rather than forwarding the caller's cookies — but a **non-standard adapter (subclass or exotic) is passed through by reference**, because rebuilding it as a plain `HTTPAdapter` would silently drop the behaviour the caller mounted it for (tracing middleware included). That adapter therefore remains inside the trust boundary and can observe or alter requests; refusing exotic adapters outright was rejected for exactly that tracing use-case. TypeScript is analogous: an injected `fetch` is caller code in the request path and sees the same headers and bodies. Inject transports only from code you trust, in every engine.
 
 **On `close()` semantics (not at parity):** Python's `MpesaClient.close()` clears the cached bearer
 via `TokenManager.clear()` and then closes its session; Go's `Client.Close()` clears the cached
@@ -210,18 +225,31 @@ passes in all three. It is not a DNS-rebinding filter, and should not be audited
 authority, and an amount above your tier still fails there. All three engines check the
 per-transaction ceiling before any network I/O and resolve the configured overrides exactly once, at
 client construction (`NewClient` / `MpesaClient.__init__` / `Config`), so a live client's ceilings
-cannot move under it. Daily accumulation is opt-in and off by default (`Config.TrackDaily` /
+cannot move under it. Python validates limit field types at construction (`ServiceLimits` accepts
+only `int`/`None`; `bool`, `float`, `str` raise `ValueError`; each `TransactionLimits` bucket must
+be a `ServiceLimits`), and TypeScript `Config` rejects non-number and fractional/unsafe positive
+ceilings with `ConfigError`. Daily accumulation is opt-in and off by default (`Config.TrackDaily` /
 `Config(track_daily=True)` / `Config.trackDaily`): one process cannot observe the replicas sharing
 its shortcode, so a per-process total under-counts a platform-wide cap. Treat it as a circuit breaker
 for the single worst-case process, not as an enforced quota. The day rolls at Africa/Nairobi (UTC+3,
-no DST) midnight in all three engines, and a reservation is refunded **only when the request
-provably never reached a gateway answer** — a transport failure or a failed token acquisition (Go:
-`ErrNotDispatched`; Python: `requests.exceptions.RequestException`; TypeScript: the
-`onTransportError` hook — fired on the cold-start OAuth leg and, since the M1 review finding, on
-the 401-refresh-leg OAuth transport failure, matching Go/Python). A gateway rejection, an oversize
-response or an undecodable 2xx all prove
-the gateway answered, so they keep the spend: refunding those let real day-spend exceed `MaxPerDay`
-without bound (fixed in Go for 0.6.0; the three engines now share one rule).
+no DST) midnight in all three engines, and reservation accounting is **consumed on attempt**: a
+request rejected before dispatch consumes nothing, and a dispatched attempt keeps its reservation
+once the gateway may have answered. A 401.003.01 retry is post-dispatch — the first business
+attempt already reached the gateway — so a failure on the forced-refresh or retry leg keeps the
+reservation in **all three engines** (enforced in TypeScript by the `businessAttemptDispatched`
+gate, and fixed to match in Go and Python). Cold-start (first-attempt) pre-business failures are
+refunded per engine: Go and Python use an **answer-based** rule — Go refunds when the error joins
+`ErrNotDispatched`; Python refunds failures tagged by the `_mark_not_dispatched` marker (not just
+`RequestException`), including a closed/rate-limited client, OAuth non-2xx, OAuth decode and failed
+verify gates, transport errors and body-read failures — so an ambiguous timeout still refunds in
+Go and Python. TypeScript refunds genuine transport failures through the `onTransportError` hook
+on the first business attempt and the cold-start OAuth leg, but not for aborts (including its
+internal timeout) or injected-fetch errors, and it keeps typed cold-start OAuth gateway errors.
+That remaining split
+between the answer-based rule (Go/Python) and the dispatch/content-based rule (TypeScript) is an
+intentional divergence recorded in `contract/known-divergences.md` (F-04). A gateway rejection, an
+oversize response or an undecodable 2xx all prove the gateway answered, so they keep the spend:
+refunding those let real day-spend exceed `MaxPerDay` without bound.
 
 **On the body caps:** the bound is 1 MiB measured in BYTES (UTF-8), applied before any decode, so a
 multi-byte payload cannot slip past a character count. Every engine caps the STK callback body inside

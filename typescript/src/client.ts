@@ -60,8 +60,10 @@ import {
   normalizePhone,
   newOriginatorID,
 } from "./helpers.js";
-import { NotDispatchedError, TokenManager, isNotDispatchedError } from "./auth.js";
+import { ClientClosedError, NotDispatchedError, TokenManager, isNotDispatchedError } from "./auth.js";
 import { readBodyBounded, bodyTooLargeError } from "./_bounded-read.js";
+import { MAX_TIMEOUT_MS, parseStrictContentLength } from "./_http-shared.js";
+import { MPESA_ENUM_BRAND } from "./_enum-brand.js";
 import { assertTLSVerificationEnabled } from "./tls-guard.js";
 import {
   type SecurityEventSink,
@@ -276,21 +278,42 @@ function isAbortFailure(err: unknown): boolean {
  * 20.3); falls back to a tiny manual merge if the runtime/type lacks it
  * (no new dependency). An already-aborted input yields an already-aborted
  * result.
+ *
+ * For the manual fallback, `registerCleanup` receives an idempotent
+ * cleanup that removes listeners from every input signal. The caller MUST
+ * invoke it in a `finally` on normal completion too: otherwise listeners
+ * registered on a long-lived caller signal outlive the request (until the
+ * caller aborts or the signal is GC'd).
  */
-function combineAbortSignals(signals: readonly AbortSignal[]): AbortSignal {
+function combineAbortSignals(
+  signals: readonly AbortSignal[],
+  registerCleanup?: (cleanup: () => void) => void,
+): AbortSignal {
   const list = signals.filter((s): s is AbortSignal => s !== null && s !== undefined);
   // `AbortSignal.any([...])` — present on Node >= 20.3 and in current
   // type defs; checked at runtime so an older engine falls back cleanly.
   if (typeof AbortSignal.any === "function") return AbortSignal.any(list);
-  // Minimal fallback (defensive; no new dependency).
+  // Fallback with listener cleanup: each listener is removed when the
+  // combined signal aborts OR when the request finishes without aborting.
   const controller = new AbortController();
+  const listeners: Array<{ signal: AbortSignal; handler: () => void }> = [];
+  const cleanup = (): void => {
+    for (const { signal, handler } of listeners) {
+      signal.removeEventListener("abort", handler);
+    }
+    listeners.length = 0;
+  };
   const onAbort = (signal: AbortSignal): void => {
+    cleanup();
     if (!controller.signal.aborted) controller.abort(signal.reason);
   };
   for (const signal of list) {
     if (signal.aborted) { onAbort(signal); break; }
-    signal.addEventListener("abort", () => onAbort(signal), { once: true });
+    const handler = (): void => onAbort(signal);
+    listeners.push({ signal, handler });
+    signal.addEventListener("abort", handler, { once: true });
   }
+  registerCleanup?.(cleanup);
   return controller.signal;
 }
 
@@ -373,6 +396,36 @@ function requirePrintableMaxLen(field: string, value: string, max: number): void
       `mpesa: ${field} exceeds ${max} characters (got ${[...value].length})`,
     );
   }
+}
+
+/**
+ * Normalize `BillRefNumber` (C2B Simulate + all four Bill Manager
+ * endpoints): trim first, then apply the printable gate and the 32-char cap
+ * to the trimmed value. Mirrors Python `_free_text(..., 32, minimum=0)` and
+ * Go's trim-first validation. Returns the trimmed value, or `undefined` when
+ * the trimmed value is empty and the field is optional (C2B Buy Goods).
+ * A non-string is a field-named Error (never a raw TypeError from `.trim()`);
+ * an empty required value raises `mpesa: ${field} is required`.
+ */
+function normalizeBillRefNumber(
+  field: string,
+  value: unknown,
+  required: boolean,
+): string | undefined {
+  if (value === undefined) {
+    if (required) throw new Error(`mpesa: ${field} is required`);
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw new Error(`mpesa: ${field} must be a string`);
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    if (required) throw new Error(`mpesa: ${field} is required`);
+    return undefined;
+  }
+  requirePrintableMaxLen(field, trimmed, 32);
+  return trimmed;
 }
 
 /**
@@ -804,10 +857,92 @@ function assertCanonicalAmountPayload(payload: unknown): void {
 }
 
 function requireLengthRange(field: string, value: string, min: number, max: number): void {
-  const n = typeof value === "string" ? [...value.trim()].length : 0;
+  if (typeof value !== "string") {
+    throw new Error(`mpesa: ${field} must be a string`);
+  }
+  const n = [...value.trim()].length;
   if (n < min || n > max) {
     throw new Error(`mpesa: ${field} must be ${min}-${max} characters, got ${n}`);
   }
+}
+
+/**
+ * Printable, trimmed, length-capped idempotency key (B2C/B2B/Tax
+ * OriginatorConversationID). Returns the TRIMMED value so the wire payload
+ * carries exactly the value that was validated (Remarks pattern).
+ */
+function requireOriginatorConversationID(field: string, value: unknown): string {
+  if (typeof value !== "string") {
+    throw new Error(`mpesa: ${field} is required`);
+  }
+  const trimmed = value.trim();
+  if (!isPrintableUnicode(trimmed)) {
+    throw new Error(`mpesa: ${field} contains non-printable characters`);
+  }
+  requireLengthRange(field, trimmed, 1, 19);
+  return trimmed;
+}
+
+/**
+ * Validate an optional string field supplied by an untyped-JS caller: absent
+ * passes, a non-string raises a field-named Error instead of a raw TypeError
+ * from `.trim()`. Returns the string or undefined.
+ */
+function optionalStringField(field: string, value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new Error(`mpesa: ${field} must be a string`);
+  }
+  return value;
+}
+
+/** Read a frozen own data property as a string, or null when absent/getter/non-string. */
+function ownStringDataProperty(obj: object, key: string): string | null {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (desc === undefined || !("value" in desc) || typeof desc.value !== "string") return null;
+  return desc.value;
+}
+
+/**
+ * Validate an enum argument structurally (cross-build safe):
+ *  - frozen instance carrying the constructor-written own brand (rejects
+ *    plain `{value}` and `Object.create(instance)` forgeries, whose brand is
+ *    only inherited),
+ *  - a prototype carrying the `Symbol.for` brand (ESM/CJS builds share the
+ *    global symbol registry, so an enum from either build is accepted
+ *    without `instanceof` against a build-local class object),
+ *  - own data-property `value` and `wireKey` strings that agree
+ *    (`value === wireKey`): rejects crafted `new CommandID("BusinessPayment",
+ *    "WIRE-INJECTED")` wireKey injection.
+ */
+function isCanonicalMpesaEnum(
+  value: unknown,
+): value is { readonly value: string; readonly wireKey: string } {
+  if (typeof value !== "object" || value === null || !Object.isFrozen(value)) return false;
+  if (Object.getOwnPropertyDescriptor(value, MPESA_ENUM_BRAND)?.value !== true) return false;
+  let proto: object | null = Object.getPrototypeOf(value) as object | null;
+  let protoBranded = false;
+  for (let depth = 0; proto !== null && proto !== Object.prototype && depth < 8; depth++) {
+    if (Object.getOwnPropertyDescriptor(proto, MPESA_ENUM_BRAND)?.value === true) {
+      protoBranded = true;
+      break;
+    }
+    proto = Object.getPrototypeOf(proto) as object | null;
+  }
+  if (!protoBranded) return false;
+  const semantic = ownStringDataProperty(value, "value");
+  const wire = ownStringDataProperty(value, "wireKey");
+  return semantic !== null && wire !== null && semantic === wire;
+}
+
+/** Validate and return the validated wire string for an enum argument. */
+function requireEnumInstance(field: string, value: unknown): string {
+  if (!isCanonicalMpesaEnum(value)) {
+    throw new Error(`mpesa: ${field} must be a MpesaEnum instance with matching value and wireKey`);
+  }
+  // Guard ensured value === wireKey; return the canonical string so payloads
+  // never hand the enum object to JSON.stringify/toJSON.
+  return value.wireKey;
 }
 
 /**
@@ -923,6 +1058,20 @@ function sharedTokenManager(
 }
 
 /**
+ * Shared base for every public endpoint's per-call options object.
+ *
+ * `signal` is an OPTIONAL `AbortSignal`, combined with the per-request
+ * internal timeout via `AbortSignal.any([...])`. A pre-aborted caller
+ * signal fails fast with `NotDispatchedError` and refunds the daily
+ * reservation (no fetch); a caller abort mid-flight is classified as an
+ * abort (no quota refund) and wrapped `NotDispatchedError` with `{ cause }`.
+ * Never serialized onto the wire.
+ */
+export interface CallOptions {
+  readonly signal?: AbortSignal | undefined;
+}
+
+/**
  * Options for constructing a {@link MpesaClient}.
  *
  * @property config      - Validated configuration with credentials.
@@ -966,20 +1115,6 @@ function sharedTokenManager(
    *     (src/auth.ts), which has no sink, so ONLY the business leg reaches
    *     this option.
    */
-/**
- * Shared base for every public endpoint's per-call options object.
- *
- * `signal` is an OPTIONAL `AbortSignal`, combined with the per-request
- * internal timeout via `AbortSignal.any([...])`. A pre-aborted caller
- * signal fails fast with `NotDispatchedError` and refunds the daily
- * reservation (no fetch); a caller abort mid-flight is classified as an
- * abort (no quota refund) and wrapped `NotDispatchedError` with `{ cause }`.
- * Never serialized onto the wire.
- */
-export interface CallOptions {
-  readonly signal?: AbortSignal | undefined;
-}
-
 export interface MpesaClientOptions {
   readonly config: Config;
   readonly timeoutMs?: number;
@@ -1095,8 +1230,15 @@ export class MpesaClient {
     this._baseUrl = normalizeBaseUrl(opts.config.environment.baseUrl);
     // Explicit narrowing instead of a non-null assertion on the SAME optional
     // in the branch condition: absent / non-finite / non-positive values fall
-    // back to DEFAULT_TIMEOUT_MS exactly as before.
+    // back to DEFAULT_TIMEOUT_MS exactly as before. A finite value above the
+    // Node setTimeout 32-bit ceiling would silently clamp to 1ms and abort
+    // immediately, so reject it.
     const timeoutMs = opts.timeoutMs;
+    if (timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > MAX_TIMEOUT_MS) {
+      throw new Error(
+        `mpesa: timeoutMs must not exceed ${MAX_TIMEOUT_MS} (got ${timeoutMs})`,
+      );
+    }
     this._timeoutMs = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
       ? timeoutMs
       : DEFAULT_TIMEOUT_MS;
@@ -1270,14 +1412,12 @@ export class MpesaClient {
    *
    * Fails closed after {@link MpesaClient.close}: a closed client mints no
    * new bearer and dispatches no OAuth round-trip — it throws a
-   * `NotDispatchedError` with the same message the endpoint `_post` guard
-   * uses, so the Basic credential never goes back on the wire. Go parity
-   * (`ErrClientClosed` on every path after `Close()`); Python parity is
-   * separate names — Python has no `MpesaClient.token()`: a closed
-   * `MpesaClient` endpoint raises `ClientClosedError`, and a closed
-   * `TokenManager` raises `mpesa.auth.TokenManagerClosedError`.
+   * `ClientClosedError` (a `NotDispatchedError` subclass) with the same
+   * message the endpoint `_post` guard uses, so the Basic credential never
+   * goes back on the wire. Go parity (`ErrClientClosed` on every path
+   * after `Close()`).
    *
-   * @throws {NotDispatchedError} When the client has been closed.
+   * @throws {ClientClosedError} When the client has been closed.
    *
    * @example
    * ```ts
@@ -1291,7 +1431,7 @@ export class MpesaClient {
     // falling through would mint a fresh bearer and put the Basic
     // credential back on the wire.
     if (this._closed) {
-      throw new NotDispatchedError("mpesa: MpesaClient is closed; no further requests are accepted");
+      throw new ClientClosedError("mpesa: MpesaClient is closed; no further requests are accepted");
     }
     return this._tokens.getToken();
   }
@@ -1300,8 +1440,9 @@ export class MpesaClient {
    * Release resources owned by THIS client. Idempotent.
    *
    * - Marks the client closed (`_closed`): every subsequent endpoint call
-   *   fails fast in `_post` with a `NotDispatchedError` instead of
-   *   dispatching a request; a closed client dispatches nothing.
+   *   fails fast in `_post` with a `ClientClosedError` (a `NotDispatchedError`
+   *   subclass, so existing `instanceof NotDispatchedError` checks hold)
+   *   instead of dispatching a request; a closed client dispatches nothing.
    * - Aborts all in-flight requests dispatched by this client (their
    *   timeout timers are cleared on the normal exit path as before);
    *   `_activeControllers` is emptied. Aborted in-flight calls are
@@ -1387,8 +1528,10 @@ export class MpesaClient {
     // under a different name) and still gets the production HTTPS rule. The
     // singleton identity check would silently skip it.
     const env = this._config.environment;
+    // normalizeBaseUrl so a trailing-slash production base URL (e.g.
+    // "https://api.safaricom.co.ke/") still triggers the HTTPS rule.
     const isProduction = env.name === Environment.PRODUCTION.name
-      || env.baseUrl === Environment.PRODUCTION.baseUrl;
+      || normalizeBaseUrl(env.baseUrl) === Environment.PRODUCTION.baseUrl;
     requireURL(field, value, isProduction);
   }
 
@@ -1457,10 +1600,10 @@ export class MpesaClient {
   }
 
   /**
-   * Whether a transport failure refunds the daily quota. Applies to BOTH
-   * legs symmetrically — the business-leg fetch and the OAuth token legs
-   * (the cold-start `getTokenWithGen` leg and the forced-refresh leg on
-   * the 401 retry path).
+   * Whether a transport failure refunds the daily quota. Applies to the
+   * first-attempt business-leg fetch and the cold-start OAuth token leg
+   * (`getTokenWithGen`). The 401 retry path (forced refresh + retry
+   * attempt) is post-dispatch and NEVER refunds, regardless of this rule.
    *
    * Transport-only rollback is preserved EXCEPT: an **abort** (internal
    * timeout `controller.abort()`, `close()` abort, caller `signal`
@@ -1509,15 +1652,14 @@ export class MpesaClient {
    * Response bodies are capped at 1 MiB — oversized payloads are
    * rejected with a typed error before any parsing attempt.
    *
-   * DAILY-LEDGER REFUND RULE (Go `ErrNotDispatched` / Python
-   * `RequestException` parity): the refund hook fires when a request
+   * DAILY-LEDGER REFUND RULE: the refund hook fires when a request
    * provably never got a gateway answer. That covers (a) a transport
-   * failure in the business-leg fetch, (b) a transport failure in the
-   * OAuth token leg when NO business attempt has been dispatched yet in
-   * this call (a cold start), and (c) a transport failure of the forced
-   * refresh leg on the 401 retry path — Go refunds it (the OAuth GET
-   * raises `ErrNotDispatched`, so `STKPush` matches it) and Python marks
-   * the OAuth GET not-dispatched. Typed failures (gateway non-2xx,
+   * failure in the business-leg fetch of the FIRST attempt, and (b) a
+   * transport failure in the OAuth token leg when NO business attempt has
+   * been dispatched yet in this call (a cold start). The 401 retry leg is
+   * POST-DISPATCH by construction — the first business attempt already
+   * reached the gateway — so a forced-refresh failure OR a retry-attempt
+   * transport failure NEVER refunds. Typed failures (gateway non-2xx,
    * oversize, decode, rate limit) always keep the reservation.
    *
    * PRE-DISPATCH REFUND (docs/apis/limits.md — "a request rejected before
@@ -1558,7 +1700,7 @@ export class MpesaClient {
     // nothing was dispatched, so nothing may be charged.
     if (this._closed) {
       this._refundNotDispatched(opts);
-      throw new NotDispatchedError("mpesa: MpesaClient is closed; no further requests are accepted");
+      throw new ClientClosedError("mpesa: MpesaClient is closed; no further requests are accepted");
     }
 
     // A pre-aborted CALLER signal fails fast: no fetch, no OAuth. Nothing is
@@ -1595,9 +1737,10 @@ export class MpesaClient {
     try {
       [tok, gen] = await this._tokens.getTokenWithGen();
     } catch (err) {
-      // Cold start / forced refresh: no business request has left this
-      // process, so an OAuth transport failure means nothing was
-      // dispatched and the daily reservation is refunded. Typed failures
+      // Cold start: no business request has left this process yet, so an
+      // OAuth transport failure means nothing was dispatched and the daily
+      // reservation is refunded (unless `businessAttemptDispatched`, which
+      // is always false here on the first token leg). Typed failures
       // (gateway answer / local gate) keep it. A `NotDispatchedError`
       // from TokenManager is rethrown AS-IS; any non-NotDispatchedError
       // OAuth transport failure is wrapped with `{ cause }`. ABORTS are
@@ -1613,6 +1756,8 @@ export class MpesaClient {
       if (!businessAttemptDispatched
           && isOAuthTransportFailure(normalizedFailure)
           && this._shouldRefundOnTransport(normalizedFailure)) {
+        // Cold-start OAuth transport failure (no business attempt yet):
+        // refund the reservation.
         opts?.onTransportError?.();
       }
       throw normalizedFailure;
@@ -1626,7 +1771,7 @@ export class MpesaClient {
       // the reservation sticks (see `businessAttemptDispatched` above).
       if (this._closed) {
         if (!businessAttemptDispatched) this._refundNotDispatched(opts);
-        throw new NotDispatchedError("mpesa: MpesaClient is closed; request aborted before dispatch");
+        throw new ClientClosedError("mpesa: MpesaClient is closed; request aborted before dispatch");
       }
       // Caller signal may have aborted while awaiting the token — re-check
       // before dispatching. On the first attempt nothing is sent, so the
@@ -1649,12 +1794,19 @@ export class MpesaClient {
         controller.abort();
         this._activeControllers.delete(controller);
         if (!businessAttemptDispatched) this._refundNotDispatched(opts);
-        throw new NotDispatchedError("mpesa: MpesaClient is closed; request aborted before dispatch");
+        throw new ClientClosedError("mpesa: MpesaClient is closed; request aborted before dispatch");
       }
       const timer = setTimeout(() => controller.abort(), this._timeoutMs);
       // Combine caller signal + internal timeout. `AbortSignal.any([...])`.
+      // The fallback registers a cleanup that MUST run on every exit path
+      // (normal completion included) so a long-lived caller signal is not
+      // left holding this request's abort listener.
+      let cleanupCombined: (() => void) | undefined;
       const signal = callerSignal !== undefined
-        ? combineAbortSignals([controller.signal, callerSignal])
+        ? combineAbortSignals(
+            [controller.signal, callerSignal],
+            (cleanup) => { cleanupCombined = cleanup; },
+          )
         : controller.signal;
 
       // One clear, on EVERY exit path: the timeout must cover the BODY read
@@ -1686,8 +1838,9 @@ export class MpesaClient {
           // a dispatched request: NOT for an ABORT (internal timeout,
           // `close()` abort, caller `signal` abort) and NOT for an
           // INJECTED-FETCH error (`this._fetch` rejects before dispatch /
-          // not-dispatched).
-          if (this._shouldRefundOnTransport(err)) {
+          // not-dispatched). NEVER on the 401 retry leg: the first business
+          // attempt already reached the gateway, so the reservation sticks.
+          if (!businessAttemptDispatched && this._shouldRefundOnTransport(err)) {
             opts?.onTransportError?.();
           }
           const msg = err instanceof Error ? err.message : String(err);
@@ -1702,8 +1855,8 @@ export class MpesaClient {
         // missing/dishonest Content-Length headers.
         const contentLength = resp.headers.get("content-length");
         if (contentLength !== null) {
-          const claimed = parseInt(contentLength, 10);
-          if (Number.isFinite(claimed) && claimed > MAX_RESPONSE_LEN) {
+          const claimed = parseStrictContentLength(contentLength);
+          if (claimed !== null && claimed > MAX_RESPONSE_LEN) {
             // A body whose stream already errored rejects cancel(); that
             // rejection must not become an unhandled rejection after the
             // typed 413 is delivered (same guard as _bounded-read.ts).
@@ -1732,6 +1885,7 @@ export class MpesaClient {
 
         return { status: resp.status, contentType: ct, body: text };
       } finally {
+        cleanupCombined?.();
         clearTimeout(timer);
         this._activeControllers.delete(controller);
       }
@@ -1760,20 +1914,12 @@ export class MpesaClient {
         try {
           freshTok = await this._tokens.refreshAfterInvalidToken(gen);
         } catch (err) {
-          // 401 RETRY PATH: a refresh-leg transport failure refunds like
-          // Go (the OAuth GET raises ErrNotDispatched — STKPush matches
-          // it) and Python (the OAuth GET is marked not-dispatched).
-          // `NotDispatchedError` rethrown as-is / wrapped with `{ cause }`;
-          // ABORTS and injected-fetch rejections are not refundable — the
-          // same rule (and helper) the business leg applies.
+          // 401 RETRY PATH: the first business attempt already reached the
+          // gateway (401.003.01), so the daily reservation STICKS even when
+          // the forced-refresh leg itself fails in transport. Refunding here
+          // would hand free daily budget to a request that was dispatched.
+          // `NotDispatchedError` rethrown as-is / wrapped with `{ cause }`.
           const normalizedFailure = wrapOAuthTransport(err);
-          // Same rule as the cold-start leg: injected-fetch / not-dispatched
-          // and abort failures skip the refund hook; a genuine transport
-          // failure of the OAuth refresh is refunded (Go/Python parity).
-          if (isOAuthTransportFailure(normalizedFailure)
-              && this._shouldRefundOnTransport(normalizedFailure)) {
-            opts?.onTransportError?.();
-          }
           throw normalizedFailure;
         }
         result = await attempt(freshTok);
@@ -1852,12 +1998,13 @@ export class MpesaClient {
     if (!r.transactionType) {
       throw new Error("mpesa: TransactionType is required (CustomerPayBillOnline | CustomerBuyGoodsOnline)");
     }
+    const transactionType = requireEnumInstance("TransactionType", r.transactionType);
     if (
-      r.transactionType.value !== TransactionType.BillPayGoods.value &&
-      r.transactionType.value !== TransactionType.BillPayGoodsGoods.value
+      transactionType !== TransactionType.BillPayGoods.value &&
+      transactionType !== TransactionType.BillPayGoodsGoods.value
     ) {
       throw new Error(
-        `mpesa: TransactionType ${JSON.stringify(r.transactionType.value)} not in {CustomerPayBillOnline, CustomerBuyGoodsOnline}`,
+        `mpesa: TransactionType ${JSON.stringify(transactionType)} not in {CustomerPayBillOnline, CustomerBuyGoodsOnline}`,
       );
     }
     requirePositiveInt("Amount", r.amount);
@@ -1901,7 +2048,7 @@ export class MpesaClient {
       BusinessShortCode: r.businessShortCode,
       Password: password,
       Timestamp: timestamp,
-      TransactionType: r.transactionType,
+      TransactionType: transactionType,
       Amount: r.amount,
       PartyA: r.partyA,
       PartyB: r.partyB,
@@ -1965,7 +2112,11 @@ export class MpesaClient {
     // ASCII digits — an empty/garbage shortcode fails HERE as a local
     // error, never as a gateway 500. Trim first (Python strips before
     // validating); the trimmed value is what reaches the wire.
-    const effectiveShortcode = (r.businessShortCode || this._config.shortcode).trim();
+    const rawShortcode = r.businessShortCode || this._config.shortcode;
+    if (typeof rawShortcode !== "string") {
+      throw new Error("mpesa: BusinessShortCode must be a string");
+    }
+    const effectiveShortcode = rawShortcode.trim();
     if (!/^\d{5,10}$/.test(effectiveShortcode)) {
       throw effectiveShortcode === ""
         ? new Error("mpesa: BusinessShortCode is required")
@@ -2040,13 +2191,16 @@ export class MpesaClient {
     // 1..19 chars (Go requireMaxLen 19 / Python `_printable(..., 19)`
     // parity) — overlong ids are rejected by the gateway with
     // 500.002.1001, so fail fast here instead.
-    requireLengthRange("OriginatorConversationID", r.originatorConversationID, 1, 19);
+    r.originatorConversationID = requireOriginatorConversationID(
+      "OriginatorConversationID", r.originatorConversationID,
+    );
     if (!r.commandID) {
       throw new Error("mpesa: CommandID is required");
     }
-    if (!B2C_COMMANDS.has(r.commandID.value)) {
+    const commandID = requireEnumInstance("CommandID", r.commandID);
+    if (!B2C_COMMANDS.has(commandID)) {
       throw new Error(
-        `mpesa: B2C CommandID ${JSON.stringify(r.commandID.value)} not in {SalaryPayment, BusinessPayment, PromotionPayment}`,
+        `mpesa: B2C CommandID ${JSON.stringify(commandID)} not in {SalaryPayment, BusinessPayment, PromotionPayment}`,
       );
     }
     requirePositiveInt("Amount", r.amount);
@@ -2076,7 +2230,7 @@ export class MpesaClient {
       OriginatorConversationID: r.originatorConversationID,
       InitiatorName: r.initiatorName,
       SecurityCredential: r.securityCredential,
-      CommandID: r.commandID,
+      CommandID: commandID,
       Amount: r.amount,
       PartyA: r.partyA,
       PartyB: r.partyB,
@@ -2142,7 +2296,9 @@ export class MpesaClient {
     // OriginatorConversationID is the async idempotency key — same
     // 1..19-char contract as b2cPayout (overlong ids draw a gateway
     // 500.002.1001, so fail fast here instead).
-    requireLengthRange("OriginatorConversationID", r.originatorConversationID, 1, 19);
+    r.originatorConversationID = requireOriginatorConversationID(
+      "OriginatorConversationID", r.originatorConversationID,
+    );
     // Identifier types are capped at 12 ONLY when set: the injection above
     // means an unset one is defaulted, never an error (Go
     // `requireMaxLenIfSet` / Python `_printable(..., 12)` parity).
@@ -2151,9 +2307,10 @@ export class MpesaClient {
     if (!r.commandID) {
       throw new Error("mpesa: CommandID is required");
     }
-    if (!B2B_COMMANDS.has(r.commandID.value)) {
+    const commandID = requireEnumInstance("CommandID", r.commandID);
+    if (!B2B_COMMANDS.has(commandID)) {
       throw new Error(
-        `mpesa: B2B CommandID ${JSON.stringify(r.commandID.value)} not in {BusinessPayBill, BusinessBuyGoods}`,
+        `mpesa: B2B CommandID ${JSON.stringify(commandID)} not in {BusinessPayBill, BusinessBuyGoods}`,
       );
     }
     requirePositiveInt("Amount", r.amount);
@@ -2178,7 +2335,7 @@ export class MpesaClient {
       OriginatorConversationID: r.originatorConversationID,
       Initiator: r.initiator,
       SecurityCredential: r.securityCredential,
-      CommandID: r.commandID,
+      CommandID: commandID,
       SenderIdentifierType: r.senderIdentifierType,
       ReceiverIdentifierType: r.receiverIdentifierType,
       Amount: r.amount,
@@ -2239,14 +2396,17 @@ export class MpesaClient {
     // Validate — the B2B core with CommandID pinned
     requireNonEmpty("Initiator", r.initiator);
     requireNonEmpty("SecurityCredential", r.securityCredential);
-    requireLengthRange("OriginatorConversationID", r.originatorConversationID, 1, 19);
+    r.originatorConversationID = requireOriginatorConversationID(
+      "OriginatorConversationID", r.originatorConversationID,
+    );
     // Identifier types: same "capped only when set" rule as b2bPayment.
     requirePrintableMaxLenIfSet("SenderIdentifierType", r.senderIdentifierType, 12);
     requirePrintableMaxLenIfSet("ReceiverIdentifierType", r.receiverIdentifierType, 12);
     if (!r.commandID) {
       throw new Error("mpesa: CommandID is required");
     }
-    if (r.commandID.value !== CommandID.TaxRemittance.value) {
+    const commandID = requireEnumInstance("CommandID", r.commandID);
+    if (commandID !== CommandID.TaxRemittance.value) {
       throw new Error("mpesa: TaxRemittance CommandID must be TaxRemittance");
     }
     requirePositiveInt("Amount", r.amount);
@@ -2280,7 +2440,7 @@ export class MpesaClient {
       OriginatorConversationID: r.originatorConversationID,
       Initiator: r.initiator,
       SecurityCredential: r.securityCredential,
-      CommandID: r.commandID,
+      CommandID: commandID,
       SenderIdentifierType: r.senderIdentifierType,
       ReceiverIdentifierType: r.receiverIdentifierType,
       Amount: r.amount,
@@ -2346,7 +2506,8 @@ export class MpesaClient {
     if (r.transactionID && r.originalConversationID) {
       throw new Error("mpesa: exactly one of TransactionID or OriginalConversationID must be set, got both");
     }
-    if (commandID.value !== CommandID.TransactionStatusQuery.value) {
+    const commandIDWire = requireEnumInstance("CommandID", commandID);
+    if (commandIDWire !== CommandID.TransactionStatusQuery.value) {
       throw new Error("mpesa: TransactionStatus CommandID must be TransactionStatusQuery");
     }
     requireNonEmpty("Initiator", r.initiator);
@@ -2367,7 +2528,7 @@ export class MpesaClient {
     const payload: Record<string, unknown> = {
       Initiator: r.initiator,
       SecurityCredential: r.securityCredential,
-      CommandID: commandID,
+      CommandID: commandIDWire,
       PartyA: partyA,
       IdentifierType: identifierType,
       ResultURL: r.resultURL,
@@ -2424,7 +2585,8 @@ export class MpesaClient {
     if (!r.recieverIdentifierType) r.recieverIdentifierType = "11";
 
     // Validate
-    if (r.commandID.value !== CommandID.ReverseTransaction.value) {
+    const commandID = requireEnumInstance("CommandID", r.commandID);
+    if (commandID !== CommandID.ReverseTransaction.value) {
       throw new Error("mpesa: Reversal CommandID must be TransactionReversal");
     }
     requireNonEmpty("Initiator", r.initiator);
@@ -2447,7 +2609,7 @@ export class MpesaClient {
     const payload: Record<string, unknown> = {
       Initiator: r.initiator,
       SecurityCredential: r.securityCredential,
-      CommandID: r.commandID,
+      CommandID: commandID,
       TransactionID: r.transactionID,
       Amount: r.amount,
       ReceiverParty: r.receiverParty,
@@ -2492,7 +2654,8 @@ export class MpesaClient {
     if (!r.identifierType) r.identifierType = "4";
 
     // Validate
-    if (r.commandID.value !== CommandID.AccountBalance.value) {
+    const commandID = requireEnumInstance("CommandID", r.commandID);
+    if (commandID !== CommandID.AccountBalance.value) {
       throw new Error("mpesa: AccountBalance CommandID must be AccountBalance");
     }
     requireNonEmpty("Initiator", r.initiator);
@@ -2513,7 +2676,7 @@ export class MpesaClient {
     const payload: Record<string, unknown> = {
       Initiator: r.initiator,
       SecurityCredential: r.securityCredential,
-      CommandID: r.commandID,
+      CommandID: commandID,
       PartyA: r.partyA,
       IdentifierType: r.identifierType,
       Remarks: r.remarks,
@@ -2558,21 +2721,19 @@ export class MpesaClient {
     if (!r.responseType) {
       throw new Error("mpesa: ResponseType is required");
     }
-    if (
-      r.responseType.value !== "Completed" &&
-      r.responseType.value !== "Cancelled"
-    ) {
+    const responseType = requireEnumInstance("ResponseType", r.responseType);
+    if (responseType !== "Completed" && responseType !== "Cancelled") {
       throw new Error(
-        `mpesa: ResponseType ${JSON.stringify(r.responseType.value)} must be Completed or Cancelled`,
+        `mpesa: ResponseType ${JSON.stringify(responseType)} must be Completed or Cancelled`,
       );
     }
     this._requireURL("ConfirmationURL", r.confirmationURL);
     this._requireURL("ValidationURL", r.validationURL);
 
-    // Build payload — the validated enum value IS the wire value.
+    // Build payload — the validated wire string IS the wire value.
     const payload: Record<string, unknown> = {
       ShortCode: r.shortCode,
-      ResponseType: r.responseType.value,
+      ResponseType: responseType,
       ConfirmationURL: r.confirmationURL,
       ValidationURL: r.validationURL,
     };
@@ -2609,17 +2770,19 @@ export class MpesaClient {
     if (!r.commandID) {
       throw new Error("mpesa: CommandID is required");
     }
+    const commandID = requireEnumInstance("CommandID", r.commandID);
     if (
-      r.commandID.value !== TransactionType.BillPayGoods.value &&
-      r.commandID.value !== TransactionType.BillPayGoodsGoods.value
+      commandID !== TransactionType.BillPayGoods.value &&
+      commandID !== TransactionType.BillPayGoodsGoods.value
     ) {
       throw new Error(
-        `mpesa: simulate CommandID ${JSON.stringify(r.commandID.value)} not in {CustomerPayBillOnline, CustomerBuyGoodsOnline}`,
+        `mpesa: simulate CommandID ${JSON.stringify(commandID)} not in {CustomerPayBillOnline, CustomerBuyGoodsOnline}`,
       );
     }
     requirePositiveInt("Amount", r.amount);
     r.msisdn = normalizePhone(r.msisdn);
-    if (r.commandID.value === TransactionType.BillPayGoods.value && !r.billRefNumber?.trim()) {
+    const billRefNumber = normalizeBillRefNumber("BillRefNumber", r.billRefNumber, false);
+    if (commandID === TransactionType.BillPayGoods.value && billRefNumber === undefined) {
       throw new Error("mpesa: BillRefNumber is required for CustomerPayBillOnline simulation");
     }
 
@@ -2630,12 +2793,12 @@ export class MpesaClient {
     // Build payload
     const payload: Record<string, unknown> = {
       ShortCode: r.shortCode,
-      CommandID: r.commandID,
+      CommandID: commandID,
       Amount: r.amount,
       Msisdn: r.msisdn,
     };
-    if (r.billRefNumber) {
-      payload["BillRefNumber"] = r.billRefNumber;
+    if (billRefNumber) {
+      payload["BillRefNumber"] = billRefNumber;
     }
 
     return this._post(
@@ -2679,8 +2842,7 @@ export class MpesaClient {
 
     // Validate
     r.shortCode = requireShortcode("ShortCode", r.shortCode);
-    requireNonEmpty("BillRefNumber", r.billRefNumber);
-    requirePrintableMaxLen("BillRefNumber", r.billRefNumber, 32);
+    const billRefNumber = normalizeBillRefNumber("BillRefNumber", r.billRefNumber, true)!;
     requireNonEmpty("BillName", r.billName);
     requirePrintableMaxLen("BillName", r.billName, 64);
     requirePositiveInt("Amount", r.amount);
@@ -2691,12 +2853,15 @@ export class MpesaClient {
     requirePrintableMaxLen("ExpiryDate", r.expiryDate, 10);
     this._requireURL("CallBackURL", r.callBackURL);
     // Optional payer identity — an empty value means "not supplied", so
-    // only a NON-empty one is validated (and normalized).
-    if (r.payerNumber !== undefined && r.payerNumber.trim().length > 0) {
-      r.payerNumber = normalizePhone(r.payerNumber);
+    // only a NON-empty one is validated (and normalized). Non-string values
+    // raise field-named Errors, not raw TypeErrors from `.trim()`.
+    const payerNumberIn = optionalStringField("PayerNumber", r.payerNumber);
+    const payerNameIn = optionalStringField("PayerName", r.payerName);
+    if (payerNumberIn !== undefined && payerNumberIn.trim().length > 0) {
+      r.payerNumber = normalizePhone(payerNumberIn);
     }
-    if (r.payerName !== undefined && r.payerName.trim().length > 0) {
-      requirePrintableMaxLen("PayerName", r.payerName, 64);
+    if (payerNameIn !== undefined && payerNameIn.trim().length > 0) {
+      requirePrintableMaxLen("PayerName", payerNameIn, 64);
     }
 
     // Configurable limits gate — dedicated `bill` bucket. Fail fast before
@@ -2707,7 +2872,7 @@ export class MpesaClient {
     // Build payload — optional PII fields are omitted when unset
     const payload: Record<string, unknown> = {
       ShortCode: r.shortCode,
-      BillRefNumber: r.billRefNumber,
+      BillRefNumber: billRefNumber,
       BillName: r.billName,
       Amount: r.amount,
       ExpiryDate: r.expiryDate,
@@ -2718,8 +2883,8 @@ export class MpesaClient {
     if (r.payerNumber?.trim()) {
       payload["PayerNumber"] = r.payerNumber;
     }
-    if (r.payerName?.trim()) {
-      payload["PayerName"] = r.payerName;
+    if (payerNameIn?.trim()) {
+      payload["PayerName"] = payerNameIn;
     }
 
     return this._post(
@@ -2753,12 +2918,11 @@ export class MpesaClient {
 
     // Validate
     r.shortCode = requireShortcode("ShortCode", r.shortCode);
-    requireNonEmpty("BillRefNumber", r.billRefNumber);
-    requirePrintableMaxLen("BillRefNumber", r.billRefNumber, 32);
+    const billRefNumber = normalizeBillRefNumber("BillRefNumber", r.billRefNumber, true)!;
 
     const payload: Record<string, unknown> = {
       ShortCode: r.shortCode,
-      BillRefNumber: r.billRefNumber,
+      BillRefNumber: billRefNumber,
     };
 
     return this._post(
@@ -2799,25 +2963,28 @@ export class MpesaClient {
 
     // Validate
     r.shortCode = requireShortcode("ShortCode", r.shortCode);
-    requireNonEmpty("BillRefNumber", r.billRefNumber);
-    requirePrintableMaxLen("BillRefNumber", r.billRefNumber, 32);
+    const billRefNumber = normalizeBillRefNumber("BillRefNumber", r.billRefNumber, true)!;
     // C8: amount 0 = unset (omitted below), never a validation failure.
     if (r.amount !== undefined && r.amount !== 0) requirePositiveInt("Amount", r.amount);
     // Go/Python BLANK-AND-OMIT parity: a whitespace-only optional counts as
     // UNSET, not as a malformed value — skip validation and leave it out of
     // the wire payload below. A genuinely supplied value still gets the
     // full printable/length or URL validation.
-    if (r.expiryDate !== undefined && r.expiryDate.trim().length > 0) {
-      requirePrintableMaxLen("ExpiryDate", r.expiryDate, 10);
+    const expiryDateIn = optionalStringField("ExpiryDate", r.expiryDate);
+    const callBackURLIn = optionalStringField("CallBackURL", r.callBackURL);
+    const payerNumberIn = optionalStringField("PayerNumber", r.payerNumber);
+    const payerNameIn = optionalStringField("PayerName", r.payerName);
+    if (expiryDateIn !== undefined && expiryDateIn.trim().length > 0) {
+      requirePrintableMaxLen("ExpiryDate", expiryDateIn, 10);
     }
-    if (r.callBackURL !== undefined && r.callBackURL.trim().length > 0) {
-      this._requireURL("CallBackURL", r.callBackURL);
+    if (callBackURLIn !== undefined && callBackURLIn.trim().length > 0) {
+      this._requireURL("CallBackURL", callBackURLIn);
     }
-    if (r.payerNumber !== undefined && r.payerNumber.trim().length > 0) {
-      r.payerNumber = normalizePhone(r.payerNumber);
+    if (payerNumberIn !== undefined && payerNumberIn.trim().length > 0) {
+      r.payerNumber = normalizePhone(payerNumberIn);
     }
-    if (r.payerName !== undefined && r.payerName.trim().length > 0) {
-      requirePrintableMaxLen("PayerName", r.payerName, 64);
+    if (payerNameIn !== undefined && payerNameIn.trim().length > 0) {
+      requirePrintableMaxLen("PayerName", payerNameIn, 64);
     }
 
     // Configurable limits gate — dedicated `bill` bucket, taken ONLY when
@@ -2832,24 +2999,24 @@ export class MpesaClient {
     // Build payload — optional fields omitted when unset (partial update)
     const payload: Record<string, unknown> = {
       ShortCode: r.shortCode,
-      BillRefNumber: r.billRefNumber,
+      BillRefNumber: billRefNumber,
     };
     if (r.amount !== undefined && r.amount !== 0) {
       payload["Amount"] = r.amount;
     }
-    if (r.expiryDate?.trim()) {
-      payload["ExpiryDate"] = r.expiryDate;
+    if (expiryDateIn?.trim()) {
+      payload["ExpiryDate"] = expiryDateIn;
     }
-    if (r.callBackURL?.trim()) {
-      payload["CallBackURL"] = r.callBackURL;
+    if (callBackURLIn?.trim()) {
+      payload["CallBackURL"] = callBackURLIn;
     }
     // A whitespace-only value counts as "not supplied": omit the key rather
     // than sending spaces.
     if (r.payerNumber?.trim()) {
       payload["PayerNumber"] = r.payerNumber;
     }
-    if (r.payerName?.trim()) {
-      payload["PayerName"] = r.payerName;
+    if (payerNameIn?.trim()) {
+      payload["PayerName"] = payerNameIn;
     }
 
     return this._post(
@@ -2883,12 +3050,11 @@ export class MpesaClient {
 
     // Validate
     r.shortCode = requireShortcode("ShortCode", r.shortCode);
-    requireNonEmpty("BillRefNumber", r.billRefNumber);
-    requirePrintableMaxLen("BillRefNumber", r.billRefNumber, 32);
+    const billRefNumber = normalizeBillRefNumber("BillRefNumber", r.billRefNumber, true)!;
 
     const payload: Record<string, unknown> = {
       ShortCode: r.shortCode,
-      BillRefNumber: r.billRefNumber,
+      BillRefNumber: billRefNumber,
     };
 
     return this._post(
@@ -2921,13 +3087,18 @@ export class MpesaClient {
     // Validate
     requireNonEmpty("MerchantName", r.merchantName);
     requireNonEmpty("RefNo", r.refNo);
+    // Free text echoed into gateway logs: printable gate + length caps
+    // (Go/Python parity — MerchantName <= 100, RefNo <= 64 code points).
+    requirePrintableMaxLen("MerchantName", r.merchantName, 100);
+    requirePrintableMaxLen("RefNo", r.refNo, 64);
     requirePositiveInt("Amount", r.amount);
     if (!r.trxCode) {
       throw new Error("mpesa: TrxCode is required");
     }
-    if (!QR_TRX_CODES.has(r.trxCode.value)) {
+    const trxCode = requireEnumInstance("TrxCode", r.trxCode);
+    if (!QR_TRX_CODES.has(trxCode)) {
       throw new Error(
-        `mpesa: TrxCode ${JSON.stringify(r.trxCode.value)} not in {BG, WA, PB, SM, SB}`,
+        `mpesa: TrxCode ${JSON.stringify(trxCode)} not in {BG, WA, PB, SM, SB}`,
       );
     }
     const cpi = typeof r.cpi === "string" ? r.cpi.trim() : "";
@@ -2963,7 +3134,7 @@ export class MpesaClient {
       MerchantName: r.merchantName,
       RefNo: r.refNo,
       Amount: r.amount,
-      TrxCode: r.trxCode,
+      TrxCode: trxCode,
       CPI: r.cpi,
       Size: r.size,
     };

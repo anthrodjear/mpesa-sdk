@@ -756,10 +756,14 @@ describe("parseAsyncResult", () => {
     expect(wrapped.ResultCode).toBe("1032");
   });
 
-  it("rejects non-string/number ResultCode (boolean/null)", () => {
-    expect(() =>
-      parseAsyncResult({ Result: { ResultCode: true, ResultDesc: "Success" } }),
-    ).toThrow("invalid");
+  it("coerces a boolean ResultCode like parseAsyncResultBody (shared wire coercion)", () => {
+    const result = parseAsyncResult({
+      Result: {
+        ResultType: 0, ResultCode: false, ResultDesc: "Success",
+        OriginatorConversationID: "o", ConversationID: "c", TransactionID: "t",
+      },
+    });
+    expect(result.ResultCode).toBe("false");
   });
 
   it("throws on missing ResultCode", () => {
@@ -811,6 +815,12 @@ describe("C2 six-scalar async results", () => {
   it("parseAsyncResult requires all six scalars", () => {
     const ok = parseAsyncResult({ Result: { ...SIX } });
     expect(ok.ResultCode).toBe("0");
+    // Parity with parseAsyncResultBody: numeric AND boolean scalars coerce
+    // via the shared wire-string helper instead of rejecting booleans.
+    const boolCode = parseAsyncResult({ Result: { ...SIX, ResultCode: true } });
+    expect(boolCode.ResultCode).toBe("true");
+    const numType = parseAsyncResult({ Result: { ...SIX, ResultType: "7" } });
+    expect(numType.ResultType).toBe(7);
     for (const key of SIX_KEYS) {
       const body: Record<string, unknown> = { ...SIX };
       delete body[key];
@@ -1053,16 +1063,16 @@ describe("request type aliases (non-breaking)", () => {
     expect(canonical.trxCode.value).toBe("BG");
   });
 
-  it("STKQueryResponse accepts numeric ResultCode (wire trap, normalized by stkQuery)", () => {
+  it("STKQueryResponse.ResultCode is normalized to string at the client boundary", () => {
     const res: STKQueryResponse = {
       ResponseCode: "0",
       ResponseDescription: "ok",
       MerchantRequestID: "m",
       CheckoutRequestID: "c",
-      ResultCode: 1032,
+      ResultCode: "1032",
       ResultDesc: "cancelled",
     };
-    expect(String(res.ResultCode)).toBe("1032");
+    expect(res.ResultCode).toBe("1032");
   });
 });
 
@@ -1245,6 +1255,45 @@ describe("ParsedAsyncResult", () => {
   it("parseAsyncResultBody rejects non-object bodies with the typed decode error", () => {
     expect(() => parseAsyncResultBody("null")).toThrow(/expected a JSON object/);
     expect(() => parseAsyncResultBody("")).toThrow(/invalid JSON/);
+  });
+
+  it("rejects non-scalar ResultCode/ResultDesc consistently with parseAsyncResult", () => {
+    for (const bad of [null, { v: "0" }, ["0"]]) {
+      expect(() => ParsedAsyncResult.parse({
+        Result: {
+          ResultType: 0, ResultCode: bad, ResultDesc: "ok",
+          OriginatorConversationID: "o", ConversationID: "c", TransactionID: "t",
+        },
+      })).toThrow(/must be scalar/);
+      expect(() => parseAsyncResultBody(JSON.stringify({
+        Result: {
+          ResultType: 0, ResultCode: bad, ResultDesc: "ok",
+          OriginatorConversationID: "o", ConversationID: "c", TransactionID: "t",
+        },
+      }))).toThrow(/must be scalar/);
+    }
+  });
+
+  it("accepts a single leading BOM for string and bytes bodies", () => {
+    const json = JSON.stringify(FULL_RESULT);
+    expect(parseAsyncResultBody("\ufeff" + json).TransactionID).toBe("OK41FL9B7V");
+    expect(parseAsyncResultBody(new TextEncoder().encode("\ufeff" + json)).TransactionID).toBe("OK41FL9B7V");
+    expect(parseAsyncResultJson("\ufeff" + json).ResultCode).toBe("0");
+    expect(() => parseAsyncResultBody("\ufeff\ufeff" + json)).toThrow(MpesaDecodeError);
+  });
+
+  it("caps oversized ResultParameter Key/Value at 4096 chars", () => {
+    const huge = "Y".repeat(10_000);
+    const result = ParsedAsyncResult.parse({
+      Result: {
+        ...FULL_RESULT.Result,
+        ResultParameters: { ResultParameter: [{ Key: huge, Value: huge }] },
+      },
+    });
+    const map = result.parameters();
+    expect(map.size).toBe(1);
+    expect(map.get(huge.slice(0, 4096))).toBe(huge.slice(0, 4096));
+    expect(result.parameters().get(huge)).toBeUndefined();
   });
 
   it("compile-time: the extended AsyncResult shape carries TransactionID + ReferenceData", () => {
