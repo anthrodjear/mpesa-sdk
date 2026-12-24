@@ -16,10 +16,22 @@ Companion docs in this module:
   [pkg.go.dev](https://pkg.go.dev/github.com/anthrodjear/mpesa-sdk/go)
 
 The current source version is the `Version` constant in `version.go`
-(`1.0.0`). This file adds no version literal of its own; the coordinated bump
+(`1.1.0`). This file adds no version literal of its own; the coordinated bump
 is enforced across the scoped list in `.bumpversion.toml` (currently eleven
 authoritative version literals plus the two mirrored changelog heading moves),
 with CI checking all eleven literals (see `.github/workflows/ci.yml`).
+
+# 1.1.0 (2026-12-24)
+
+- **Lifecycle, validation and transport hardening from the 1.0.0 review round
+  (additive; no wire-contract change, no new dependency).**
+  `ValidateWithLimits` applies partial overlays; the token leg refunds only
+  pre-dispatch failures and the daily reservation is kept on 401 retry
+  failures; security-event dispatch is bounded; custom `DialTLS` opacity
+  checks stay readable; STKQuery validates the effective shortcode; and
+  callback/async/URL/ACK parity plus QR and `BillRefNumber` validation close
+  the findings. Each item is pinned by a regression test and the full Go
+  suite (test/vet/build) ran green locally before merge.
 
 # 1.0.0 (2026-12-14)
 
