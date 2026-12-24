@@ -124,7 +124,12 @@ export async function readBodyBounded(
       } catch (err) {
         // Abort (or stream error) mid-read: cancel so the stalled upstream
         // socket/stream is released and the pending read can never leak.
-        await reader.cancel().catch(() => { /* already errored/closed */ });
+        // Fire-and-forget: a cancel() that never resolves (or rejects) must
+        // NOT delay or mask the typed rejection. releaseLock() in the finally
+        // below still runs while that cancel is in flight; a releaseLock()
+        // throw is swallowed so the typed 408/413 is never masked (the
+        // abandoned read promise is already detached from this call).
+        void reader.cancel().catch(() => { /* already errored/closed */ });
         throw err;
       }
       const { done, value } = step;
@@ -132,16 +137,24 @@ export async function readBodyBounded(
       if (value && value.byteLength > 0) {
         total += value.byteLength;
         if (total > maxBytes) {
-          // A rejecting cancel() must not mask the typed 413 — same guard as
-          // the abort branch above; the oversize error is the useful one.
-          await reader.cancel().catch(() => { /* already errored/closed */ });
+          // Fire-and-forget cancel: a never-settling or rejecting cancel()
+          // must not delay or mask the typed 413.
+          void reader.cancel().catch(() => { /* already errored/closed */ });
           throw bodyTooLargeError(label, maxBytes);
         }
         chunks.push(value);
       }
     }
   } finally {
-    reader.releaseLock();
+    // A throwing releaseLock() must never mask the typed 413/408 (or a
+    // successful result). This also runs after a fire-and-forget cancel():
+    // the abandoned read/cancel settle in the background, and the typed
+    // rejection (or successful result) is already decided.
+    try {
+      reader.releaseLock();
+    } catch {
+      // ignore: stream already released or errored
+    }
   }
   const merged = new Uint8Array(total);
   let offset = 0;
@@ -149,5 +162,10 @@ export async function readBodyBounded(
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+  // ignoreBOM: true keeps a leading U+FEFF in the string so this byte path
+  // and the direct-string path share ONE strip rule in the JSON decoders
+  // (single BOM accepted, double BOM rejected). The default decoder eats one
+  // BOM, and the decoder then stripped a second, silently accepting
+  // double-BOM bytes over HTTP while rejecting them as strings.
+  return new TextDecoder("utf-8", { fatal: false, ignoreBOM: true }).decode(merged);
 }

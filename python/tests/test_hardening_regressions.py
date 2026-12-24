@@ -105,8 +105,18 @@ def _b2c(**over):
 # ---- 1. session-clone hardening -------------------------------------------
 
 def test_clone_isolates_cookies_auth_proxies_trust_env():
-    """The clone deep-copies cookies, drops auth, snapshots proxies and
-    refuses env pickup -- later caller mutations stay invisible."""
+    """The clone starts with an EMPTY cookie jar (caller cookies are not
+    forwarded), drops auth, snapshots proxies and refuses env pickup --
+    later caller mutations stay invisible.
+
+    SECURITY JUSTIFICATION (changed from asserting a deep-copied jar):
+    ``requests.Session.prepare_request`` merges live session cookies into
+    EVERY request. Deep-copying the caller's jar meant caller auth/session
+    cookies for OTHER hosts rode along to Daraja (and were merged back).
+    The clone now owns a fresh empty ``RequestsCookieJar`` and the source
+    jar is left untouched; later caller cookie edits cannot appear on the
+    clone and clone cookie writes cannot appear on the source.
+    """
     source = requests.Session()
     source.cookies.set("sess", "caller-value")
     source.auth = ("user", "pass")
@@ -117,11 +127,15 @@ def test_clone_isolates_cookies_auth_proxies_trust_env():
     client = MpesaClient(cfg)
     clone = client._session
     assert clone is not source
-    # Cookies: equal content, independent jar.
-    assert clone.cookies.get("sess") == "caller-value"
+    # Cookies: fresh empty jar, not the caller's; source jar untouched.
     assert clone.cookies is not source.cookies
+    assert clone.cookies.get("sess") is None
+    assert len(clone.cookies) == 0
+    assert source.cookies.get("sess") == "caller-value"
     source.cookies.set("sess", "mutated")
-    assert clone.cookies.get("sess") == "caller-value"
+    assert clone.cookies.get("sess") is None
+    clone.cookies.set("sdk", "value")
+    assert source.cookies.get("sdk") is None
     # Auth: ambient credential dropped on the clone, kept on the caller.
     assert clone.auth is None
     assert source.auth == ("user", "pass")

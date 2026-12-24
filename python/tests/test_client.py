@@ -458,8 +458,12 @@ def test_clone_copies_headers_snapshot():
                  now=lambda: T0, http_client=caller)
     client = MpesaClient(cfg)
     caller.headers["X-Caller"] = "after"      # post-init mutation
-    client.stk_push(valid_stk())
     # Internal clone kept its own snapshot; caller mutation invisible.
+    assert client._session.headers["X-Caller"] == "before"
+    assert caller.headers["X-Caller"] == "after"
+    assert client._session.headers is not caller.headers
+    client.stk_push(valid_stk())
+    assert client._session.headers["X-Caller"] == "before"
 
 
 def test_lifecycle_close_and_context_manager():

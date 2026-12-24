@@ -191,6 +191,31 @@ describe("URL gates — whitespace, invalid IP, scalar caps", () => {
   });
 });
 
+describe("URL scheme and shape rejection (reject before fetch)", () => {
+  it.each([
+    ["ftp://example.com/cb", /must use http or https scheme/],
+    ["javascript:alert(1)", /must use http or https scheme/],
+    ["data:text/plain,x", /must use http or https scheme/],
+    ["notaurl", /not a valid URL/],
+    ["http://[::1", /not a valid URL/],
+    ["http://[fe80::1%25eth0]/cb", /not a valid URL/],
+  ])("rejects %s before any fetch", async (url, pattern) => {
+    const message = await expectRejectedBeforeFetch(url);
+    expect(message).toMatch(pattern);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("production HTTPS callbacks - normalized base URL", () => {
+  it("rejects http:// when the production base URL has a trailing slash", async () => {
+    const trailingSlashProd = new Environment("custom", "https://api.safaricom.co.ke/");
+    const client = new MpesaClient({ config: config(trailingSlashProd) });
+    await expect(client.stkPush(stkReq("http://example.com/cb")))
+      .rejects.toThrow(/must use https in production/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
 describe("callback URLs with an empty authority", () => {
   // WHATWG special-authority-slashes turns "https:///cb" into
   // "https://cb/": `new URL(...).hostname` is "cb", so the hostname guard

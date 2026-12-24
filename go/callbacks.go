@@ -90,19 +90,50 @@ func buildSTKMetadataCache(items []MetadataItem) *stkMetadataCache {
 	return &stkMetadataCache{values: values, dupes: dupes}
 }
 
+// stkCallbackScalars is the scalar-only decode shape for STKCallbackResult.
+// CallbackMetadata is deliberately NOT a field: encoding/json matches struct
+// tags case-insensitively, so a "callbackmetadata" key would otherwise
+// populate the section (or fail on a malformed value) instead of being
+// treated as absent, as Python/TS exact dict lookups do.
+type stkCallbackScalars struct {
+	MerchantRequestID string     `json:"MerchantRequestID"`
+	CheckoutRequestID string     `json:"CheckoutRequestID"`
+	ResultCode        FlexString `json:"ResultCode"`
+	ResultDesc        string     `json:"ResultDesc"`
+}
+
 // UnmarshalJSON decodes the wire shape and eagerly builds the flattened
-// metadata view. The alias avoids recursion (and leaves metaCache unset until
-// we assign it here); FlexString still decodes through its own UnmarshalJSON.
-// Decoded scalars are capped at maxScalarLen bytes (Python coerce_str parity)
-// before the cache is built, so no oversized gateway string reaches a render.
+// metadata view. Decoded scalars are capped at maxScalarLen bytes (Python
+// coerce_str parity) before the cache is built, so no oversized gateway
+// string reaches a render. The section is decoded from an exact-case key
+// probe only (see stkCallbackScalars).
 func (r *STKCallbackResult) UnmarshalJSON(b []byte) error {
-	type plain STKCallbackResult
-	var p plain
-	if err := json.Unmarshal(b, &p); err != nil {
+	var s stkCallbackScalars
+	if err := json.Unmarshal(b, &s); err != nil {
 		return err
 	}
-	capWireStrings(&p)
-	*r = STKCallbackResult(p)
+	out := STKCallbackResult{
+		MerchantRequestID: s.MerchantRequestID,
+		CheckoutRequestID: s.CheckoutRequestID,
+		ResultCode:        s.ResultCode,
+		ResultDesc:        s.ResultDesc,
+	}
+	// Exact-case section probe: only the exact "CallbackMetadata" key is
+	// decoded (Python/TS exact dict lookups treat a case-variant section key
+	// as absent → empty metadata). An exact-case malformed value (non-object)
+	// still fails loudly via CallbackMetadata.UnmarshalJSON.
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(b, &raw) == nil {
+		if metaRaw, ok := raw["CallbackMetadata"]; ok && string(metaRaw) != "null" {
+			var meta CallbackMetadata
+			if err := json.Unmarshal(metaRaw, &meta); err != nil {
+				return err
+			}
+			out.CallbackMetadata = &meta
+		}
+	}
+	capWireStrings(&out)
+	*r = out
 	r.normalizeCallbackIDs()
 	r.metaCache = buildSTKMetadataCache(r.metadataItems())
 	return nil
@@ -290,6 +321,9 @@ func (r *STKCallbackResult) normalizeCallbackIDs() {
 	r.MerchantRequestID = strings.TrimSpace(r.MerchantRequestID)
 	r.CheckoutRequestID = strings.TrimSpace(r.CheckoutRequestID)
 	r.ResultCode = FlexString(strings.TrimSpace(r.ResultCode.String()))
+	// Python coerce_str / TypeScript coerceWireString trim ResultDesc too;
+	// bring the callback scalar to parity (sync ACK descriptions stay verbatim).
+	r.ResultDesc = strings.TrimSpace(r.ResultDesc)
 }
 
 // stkScalarKeys are the four wire scalars every real Daraja callback
@@ -393,7 +427,8 @@ func ParseSTKCallback(body []byte) (*STKCallbackResult, error) {
 	// C1: require all four scalars under exact-case keys (probe before
 	// decode). An empty inner envelope, a missing scalar, or a case-variant
 	// key rejects fail-closed, matching Python/TypeScript.
-	if inner, envelope, variant, probed := probeSTKCallbackInner(body); probed {
+	inner, envelope, variant, probed := probeSTKCallbackInner(body)
+	if probed {
 		if variant != "" {
 			return nil, fmt.Errorf("mpesa: unexpected stk callback shape: "+
 				"case-variant key for %s", variant)
@@ -416,11 +451,13 @@ func ParseSTKCallback(body []byte) (*STKCallbackResult, error) {
 			StkCallback *STKCallbackResult `json:"stkCallback"`
 		} `json:"Body"`
 		// Bare-shape outcome fields (the same keys as STKCallbackResult).
-		MerchantRequestID string            `json:"MerchantRequestID"`
-		CheckoutRequestID string            `json:"CheckoutRequestID"`
-		ResultCode        FlexString        `json:"ResultCode"`
-		ResultDesc        string            `json:"ResultDesc"`
-		CallbackMetadata  *CallbackMetadata `json:"CallbackMetadata,omitempty"`
+		// CallbackMetadata is deliberately NOT a struct field here: bare
+		// sections are decoded from the exact-case probe map below, because
+		// encoding/json would match a case-variant key case-insensitively.
+		MerchantRequestID string     `json:"MerchantRequestID"`
+		CheckoutRequestID string     `json:"CheckoutRequestID"`
+		ResultCode        FlexString `json:"ResultCode"`
+		ResultDesc        string     `json:"ResultDesc"`
 	}
 	if err := json.Unmarshal(body, &union); err != nil {
 		// Replay the original envelope-first probe on the error path only.
@@ -454,7 +491,18 @@ func ParseSTKCallback(body []byte) (*STKCallbackResult, error) {
 		CheckoutRequestID: union.CheckoutRequestID,
 		ResultCode:        union.ResultCode,
 		ResultDesc:        union.ResultDesc,
-		CallbackMetadata:  union.CallbackMetadata,
+	}
+	// Decode a bare CallbackMetadata section from the exact-case probe map
+	// (a case-variant section key yields empty metadata, Python/TS parity).
+	if probed {
+		if metaRaw, ok := inner["CallbackMetadata"]; ok && string(metaRaw) != "null" {
+			var meta CallbackMetadata
+			if err := json.Unmarshal(metaRaw, &meta); err != nil {
+				return nil, fmt.Errorf("mpesa: unexpected stk callback shape: "+
+					"want {\"Body\":{\"stkCallback\":{\u2026}}} or a bare result object: %w", err)
+			}
+			res.CallbackMetadata = &meta
+		}
 	}
 	// The bare-shape path does not go through STKCallbackResult.UnmarshalJSON,
 	// so cap its scalars here to keep the two paths identical, and normalise
@@ -490,11 +538,53 @@ type CallbackMetadata struct {
 	Item []MetadataItem `json:"Item,omitempty"`
 }
 
+// UnmarshalJSON decodes CallbackMetadata with EXACT-CASE keys only. A
+// case-variant "item" key is ignored (empty list) matching Python/TS exact
+// dict lookups; an exact-case non-object value is a loud shape error.
+func (m *CallbackMetadata) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	itemRaw, ok := raw["Item"]
+	if !ok || string(itemRaw) == "null" {
+		m.Item = nil
+		return nil
+	}
+	var items []MetadataItem
+	if err := json.Unmarshal(itemRaw, &items); err != nil {
+		return err
+	}
+	m.Item = items
+	return nil
+}
+
 // MetadataItem is one named metadata value; Value stays raw because Safaricom
 // mixes numeric and string encodings.
 type MetadataItem struct {
 	Name  string          `json:"Name"`
 	Value json.RawMessage `json:"Value,omitempty"`
+}
+
+// UnmarshalJSON decodes an item with EXACT-CASE "Name"/"Value" keys only, so
+// a case-variant key cannot populate metadata (Python/TS exact lookups treat
+// it as absent: Name "" and Value nil).
+func (m *MetadataItem) UnmarshalJSON(b []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	m.Name = ""
+	m.Value = nil
+	if nameRaw, ok := raw["Name"]; ok {
+		if err := json.Unmarshal(nameRaw, &m.Name); err != nil {
+			return err
+		}
+	}
+	if valRaw, ok := raw["Value"]; ok {
+		m.Value = append(json.RawMessage(nil), valRaw...)
+	}
+	return nil
 }
 
 // GoString/Format render a metadata item with its NAME and a scrubbed value,

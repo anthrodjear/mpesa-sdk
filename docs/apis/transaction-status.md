@@ -49,9 +49,9 @@ ConversationID/TransactionID`). Observed `ResultParameters` keys:
 
 | Key | Value type / example |
 |---|---|
-| `ReceiptNo` | `"SJ32NMVXY"` |
+| `TransactionReceipt` | `"SJ32NMVXY"` (the SDKs' `transaction_receipt()` / `transactionReceipt()` accessor; Go reads `Parameters()["TransactionReceipt"]`) |
 | `ConversationID` / `OriginatorConversationID` | strings |
-| `Amount` | numeric |
+| `TransactionAmount` | numeric (the SDKs' `amount()` / `Amount()` accessor reads this key; the Transaction Status wire request carries no amount) |
 | `TransactionStatus` | `Completed` \| `Cancelled` \| `Declined` \| `Expired` (lifecycle stages: Initiated → Authorized → Final) |
 | `InitiatedTime` / `FinalisedTime` | `YYYYMMDDHHMMSS` |
 | `DebitPartyName` / `DebitAccountType` | strings |
@@ -66,5 +66,11 @@ Parse parameter values as opaque strings unless documented numeric — Safaricom
 1. Exactly one of `TransactionID` / `OriginalConversationID` required — enforce XOR at
    construction time with a clear validation error.
 2. Shared async-result envelope type reused by B2C/TxStatus/Reversal/AccountBalance parsers.
-3. Expose typed accessor helpers for common keys (`TransactionStatus`, `ReceiptNo`, `Amount`)
-   plus raw map access for the rest.
+3. Expose typed accessor helpers for common keys (`TransactionStatus`, `TransactionReceipt`,
+   `TransactionAmount`) plus raw map access for the rest: Python (`transaction_receipt()`,
+   `transaction_status()`, `amount()`) and TypeScript (`transactionReceipt()`,
+   `transactionStatus()`, `amount()`, `amountMatches()`) have typed accessors; Go exposes
+   `Amount()`/`AmountMatches()` plus `Parameters()` and reads receipt/status from the map
+   (`params["TransactionReceipt"]`, `params["TransactionStatus"]`). The accessors read
+   `TransactionStatus` / `TransactionReceipt` / `TransactionAmount`; the older
+   `ReceiptNo` / `Amount` labels are not what the SDKs look up.

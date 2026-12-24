@@ -53,7 +53,8 @@ def main() -> None:
             consumer_secret=os.environ["MPESA_CONSUMER_SECRET"],
             shortcode=os.environ["MPESA_SHORTCODE"],
             passkey=os.environ["MPESA_PASSKEY"],  # required by stk_query
-            environment=Environment.from_config(os.environ.get("MPESA_ENVIRONMENT")),
+            environment=Environment.from_config(
+                (os.environ.get("MPESA_ENVIRONMENT") or "").strip() or None),
             timeout_seconds=30.0,
         )
         client = MpesaClient(cfg)

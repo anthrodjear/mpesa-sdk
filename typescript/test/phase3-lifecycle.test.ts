@@ -19,10 +19,11 @@
  *    specific errors; env normalization kept.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { getEventListeners } from "node:events";
 import { MpesaClient, type CallOptions } from "../src/client.js";
 import { Config, ConfigError, Environment } from "../src/config.js";
 import { CommandID, TransactionType } from "../src/enums.js";
-import { NotDispatchedError, TokenManager, isNotDispatchedError } from "../src/auth.js";
+import { ClientClosedError, NotDispatchedError, TokenManager, isNotDispatchedError } from "../src/auth.js";
 
 const PASSKEY = "bfb279f9aa9bdbcf158e97dd71a467cd2e0c893059b10f78e6b72ada1ed2c919";
 const VALID_TOKEN_RESPONSE = { access_token: "tok-abc123", expires_in: "3599", token_type: "Bearer" };
@@ -155,6 +156,40 @@ describe("TokenManager.clear()", () => {
     await expect(tm.getToken()).resolves.toBe("tok-abc123");
     expect(tm.toJSON().cached).toBe(true);
     expect(tm.generation).toBe(1);
+  });
+
+  it("a caller arriving AFTER clear() starts a fresh refresh and never gets the pre-clear token", async () => {
+    let resolveFirst: ((r: Response) => void) | undefined;
+    let calls = 0;
+    fetchMock.mockImplementation(() => {
+      calls++;
+      if (calls === 1) {
+        return new Promise<Response>((resolve) => { resolveFirst = resolve; });
+      }
+      return Promise.resolve(jsonResponse({ access_token: "tok-fresh", expires_in: "3599" }));
+    });
+    const tm = new TokenManager({
+      baseUrl: "https://sandbox.safaricom.co.ke",
+      consumerKey: "k",
+      consumerSecret: "s",
+      fetch: fetchMock as unknown as typeof globalThis.fetch,
+    });
+    const p1 = tm.getToken();
+    tm.clear(); // lands while the first OAuth GET is still in flight
+    const p2 = tm.getToken();
+
+    // The post-clear caller starts its OWN refresh (not the stale in-flight one).
+    await expect(p2).resolves.toBe("tok-fresh");
+    expect(calls).toBe(2);
+    expect(tm.toJSON().cached).toBe(true);
+    expect(tm.generation).toBe(1);
+
+    // The pre-clear promise still settles with the token it asked for and
+    // never commits/caches it.
+    resolveFirst!(jsonResponse({ access_token: "tok-stale", expires_in: "3599" }));
+    await expect(p1).resolves.toBe("tok-stale");
+    expect(tm.generation).toBe(1);
+    await expect(tm.getToken()).resolves.toBe("tok-fresh");
   });
 });
 
@@ -317,6 +352,28 @@ describe("NotDispatchedError reuse + { cause }", () => {
     try { await client.stkPush(stkReq()); } catch (e) { caught = e; }
     expect(caught).toBeInstanceOf(NotDispatchedError);
     expect((caught as Error).message).toBe("mpesa: MpesaClient is closed; no further requests are accepted");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("closed-client guards throw ClientClosedError (also instanceof NotDispatchedError)", async () => {
+    healthyTransport();
+    const client = new MpesaClient({
+      config: makeConfig(),
+      fetch: fetchMock as unknown as typeof globalThis.fetch,
+    });
+    client.close();
+
+    let fromToken: unknown;
+    try { await client.token(); } catch (e) { fromToken = e; }
+    expect(fromToken).toBeInstanceOf(ClientClosedError);
+    expect(fromToken).toBeInstanceOf(NotDispatchedError);
+    expect((fromToken as Error).message).toBe("mpesa: MpesaClient is closed; no further requests are accepted");
+
+    let fromPost: unknown;
+    try { await client.stkPush(stkReq()); } catch (e) { fromPost = e; }
+    expect(fromPost).toBeInstanceOf(ClientClosedError);
+    expect(fromPost).toBeInstanceOf(NotDispatchedError);
+    expect((fromPost as Error).message).toBe("mpesa: MpesaClient is closed; no further requests are accepted");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -693,6 +750,48 @@ describe("signal?: AbortSignal + combined timeout", () => {
     expect(businessBody).toBeDefined();
     expect(businessBody!).not.toContain("signal");
     vi.unstubAllGlobals();
+  });
+
+  it("fallback signal combiner removes caller-signal listeners after success and abort", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    const anyDescriptor = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+    // Force the manual fallback path (runtime without AbortSignal.any).
+    Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true, writable: true });
+    try {
+      healthyTransport();
+      const client = new MpesaClient({ config: makeConfig(), now: () => 1_000_000 });
+
+      // Normal completion: listener added during the request is removed in
+      // the attempt() finally (previously leaked until the caller aborted).
+      const controller = new AbortController();
+      await client.stkPush({ ...stkReq(), signal: controller.signal });
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+
+      // Caller abort mid-flight: cleanup also runs, with no listener left.
+      let seenSignal: AbortSignal | undefined;
+      fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path === "/oauth/v1/generate") return jsonResponse(VALID_TOKEN_RESPONSE);
+        seenSignal = init?.signal ?? undefined;
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+        });
+      });
+      const aborting = new AbortController();
+      const pending = client.stkPush({ ...stkReq(), signal: aborting.signal });
+      await vi.waitFor(() => expect(seenSignal).toBeDefined());
+      expect(getEventListeners(aborting.signal, "abort").length).toBeGreaterThan(0);
+      aborting.abort();
+      await expect(pending).rejects.toBeInstanceOf(NotDispatchedError);
+      expect(getEventListeners(aborting.signal, "abort")).toHaveLength(0);
+    } finally {
+      if (anyDescriptor !== undefined) {
+        Object.defineProperty(AbortSignal, "any", anyDescriptor);
+      } else {
+        delete (AbortSignal as unknown as { any?: unknown }).any;
+      }
+      vi.unstubAllGlobals();
+    }
   });
 });
 

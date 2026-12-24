@@ -45,9 +45,11 @@ from .requests_sync import (
     _phone,
     _printable,
     _require,
+    _require_str,
     _sentinel,
     _shortcode,
     _url,
+    _value_detail,
 )
 
 __all__ = ["B2CPayoutRequest", "TransactionStatusRequest",
@@ -123,7 +125,13 @@ class B2CPayoutRequest:
         ``limits`` supplies the B2C tier ceiling (see :mod:`mpesa.limits`);
         the minimum stays the documented 10 KES and only the maximum moves.
         """
-        if not (self.originator_conversation_id or "").strip():
+        # Type first: (value or "").strip() raised AttributeError for
+        # 123/bytes; _require_str gives the field-named ValueError, and
+        # the strip-check below keeps the historical "is required" text
+        # for ""/whitespace-only values.
+        _require_str("OriginatorConversationID",
+                     self.originator_conversation_id)
+        if not self.originator_conversation_id.strip():
             raise ValueError("mpesa: OriginatorConversationID is required")
         _printable("OriginatorConversationID",
                    self.originator_conversation_id, 19)
@@ -131,8 +139,9 @@ class B2CPayoutRequest:
         _require("SecurityCredential", self.security_credential)
         cmd = _enum_value(self.command_id)
         if cmd not in _B2C_COMMANDS:
-            raise ValueError(f"mpesa: B2C CommandID {cmd!r} not in "
-                             "{SalaryPayment, BusinessPayment, PromotionPayment}")
+            raise ValueError(
+                f"mpesa: B2C CommandID {_value_detail(cmd)} not in "
+                "{SalaryPayment, BusinessPayment, PromotionPayment}")
         amount = _amount_int("B2C Amount", self.amount)
         if amount < 10:
             raise ValueError(f"mpesa: B2C Amount {amount} below the 10 KES "
@@ -199,6 +208,18 @@ class TransactionStatusRequest:
 
     def validate(self, limits: "TransactionLimits | None" = None,
                  *, require_https: bool = False) -> None:
+        # Type guard BEFORE .strip(): a non-str field (None/int/bytes) used
+        # to raise AttributeError/TypeError instead of a field-named
+        # ValueError consistent with the shared validators. Whitespace is
+        # deliberately still accepted here (stripped below) so a blank id
+        # keeps its historical "required" message.
+        for field_name, value in (
+                ("TransactionID", self.transaction_id),
+                ("OriginalConversationID", self.original_conversation_id)):
+            if not isinstance(value, str):
+                raise ValueError(
+                    f"mpesa: {field_name} must be a string, "
+                    f"got {type(value).__name__}")
         self.transaction_id = self.transaction_id.strip()
         self.original_conversation_id = self.original_conversation_id.strip()
         if not self.transaction_id and not self.original_conversation_id:
@@ -226,6 +247,9 @@ class TransactionStatusRequest:
         # shipping the untrimmed one let whitespace/control chars reach
         # Daraja and the logs.
         self.party_a = _shortcode("PartyA", self.party_a)
+        # Typed ``str = ""``: "" means unset, but None/int/bytes must fail
+        # by type instead of slipping past the truthiness check below.
+        _require_str("IdentifierType", self.identifier_type)
         if self.identifier_type:
             _printable("IdentifierType", self.identifier_type, 12)
         self.remarks = _free_text("Remarks", self.remarks, 100)
@@ -246,7 +270,8 @@ class TransactionStatusRequest:
             "OriginalConversationID": self.original_conversation_id,
             "PartyA": self.party_a, "IdentifierType": self.identifier_type,
             "ResultURL": self.result_url,
-            "QueueTimeOutURL": self.queue_time_out_url, "Occasion": self.occasion,
+            "QueueTimeOutURL": self.queue_time_out_url,
+            "Remarks": self.remarks, "Occasion": self.occasion,
         })
 
 
@@ -367,6 +392,7 @@ class AccountBalanceRequest:
         # shipping the untrimmed one let whitespace/control chars reach
         # Daraja and the logs.
         self.party_a = _shortcode("PartyA", self.party_a)
+        _require_str("IdentifierType", self.identifier_type)
         if self.identifier_type:
             _printable("IdentifierType", self.identifier_type, 12)
         self.remarks = _free_text("Remarks", self.remarks, 100)
@@ -448,8 +474,9 @@ class B2BRequest:
         _require("SecurityCredential", self.security_credential)
         cmd = _enum_value(self.command_id)
         if cmd not in _B2B_COMMANDS:
-            raise ValueError(f"mpesa: B2B CommandID {cmd!r} not in "
-                             "{BusinessPayBill, BusinessBuyGoods}")
+            raise ValueError(
+                f"mpesa: B2B CommandID {_value_detail(cmd)} not in "
+                "{BusinessPayBill, BusinessBuyGoods}")
         amount = _amount_int("B2B Amount", self.amount)
         # "b2b" is the endpoint's OWN bucket for BOTH bounds -- the same
         # containment rule ReversalRequest applies to "reversal" (see the
@@ -463,7 +490,12 @@ class B2BRequest:
         _require("Remarks", self.remarks)
         self.remarks = _free_text("B2B Remarks", self.remarks, 100)
         # Client-injected defaults: only length/printable-guarded here so
-        # a caller-supplied type is not silently normalised away.
+        # a caller-supplied type is not silently normalised away. Both
+        # fields are typed ``str = ""`` ("" -> default "4"), so a non-str
+        # supplied value is rejected by type first, before the truthiness
+        # branch below could skip it (None) or pass it to len().
+        _require_str("SenderIdentifierType", self.sender_identifier_type)
+        _require_str("ReceiverIdentifierType", self.receiver_identifier_type)
         if self.sender_identifier_type:
             _printable("SenderIdentifierType", self.sender_identifier_type, 12)
         else:
@@ -557,8 +589,9 @@ class TaxRemittanceRequest:
         _require("SecurityCredential", self.security_credential)
         cmd = _enum_value(self.command_id)
         if cmd != CommandID.TAX_REMITTANCE.value:
-            raise ValueError(f"mpesa: TaxRemittance CommandID {cmd!r} "
-                             "must be TaxRemittance")
+            raise ValueError(
+                f"mpesa: TaxRemittance CommandID {_value_detail(cmd)} "
+                "must be TaxRemittance")
         amount = _amount_int("Tax Amount", self.amount)
         _check_transaction_limit("Tax Amount", "tax", amount, limits)
         self.party_a = _shortcode("PartyA", self.party_a)
@@ -578,6 +611,10 @@ class TaxRemittanceRequest:
             "TaxObligation", self.tax_obligation, 32)
         _require("TaxPayerPIN", self.tax_payer_pin)
         _printable("TaxPayerPIN", self.tax_payer_pin, 64)
+        # Same typed-``str`` guard as B2B above: "" -> client default "4",
+        # None/int/bytes fail by type before the truthiness branch.
+        _require_str("SenderIdentifierType", self.sender_identifier_type)
+        _require_str("ReceiverIdentifierType", self.receiver_identifier_type)
         if self.sender_identifier_type:
             _printable("SenderIdentifierType", self.sender_identifier_type, 12)
         else:

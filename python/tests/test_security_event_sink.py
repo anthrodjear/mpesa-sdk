@@ -296,7 +296,16 @@ def test_daily_limit_rejected_emits_coarse_bucket():
     blob = assert_event_shape(col.events[0], "daily_limit_rejected")
     assert blob["service"] == "stk"
     assert blob["amount_bucket"] == "10^4"
-    assert "12345" not in str(blob)
+    # The exact amount must not leak into any amount-bearing field.
+    # timestamp_utc/sequence/sdk_version are excluded from the stringified
+    # blob: a wall-clock timestamp (e.g. ...T00:03:15.123459+00:00)
+    # contains "12345" as a substring by coincidence, which made the
+    # whole-blob check flaky regardless of what the SDK emitted.
+    amount_bearing = {
+        k: v for k, v in blob.items()
+        if k not in ("timestamp_utc", "sequence", "sdk_version")
+    }
+    assert "12345" not in str(amount_bearing)
 
 
 def test_transaction_limit_rejected_emits_coarse_bucket():
@@ -310,7 +319,16 @@ def test_transaction_limit_rejected_emits_coarse_bucket():
     blob = assert_event_shape(col.events[0], "transaction_limit_rejected")
     assert blob["service"] == "stk"
     assert blob["amount_bucket"] == "10^4"
-    assert "12345" not in str(blob)
+    # The exact amount must not leak into any amount-bearing field.
+    # timestamp_utc/sequence/sdk_version are excluded from the stringified
+    # blob: a wall-clock timestamp (e.g. ...T00:03:15.123459+00:00)
+    # contains "12345" as a substring by coincidence, which made the
+    # whole-blob check flaky regardless of what the SDK emitted.
+    amount_bearing = {
+        k: v for k, v in blob.items()
+        if k not in ("timestamp_utc", "sequence", "sdk_version")
+    }
+    assert "12345" not in str(amount_bearing)
 
 
 def test_non_ceiling_validation_errors_emit_nothing():

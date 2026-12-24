@@ -274,21 +274,46 @@ class AsyncResult:
                 outcome="missing_keys")
             raise ValueError(f"mpesa: unexpected AsyncResult shape: "
                              f"missing {', '.join(missing)}")
-        kwargs = {attr: (coerce_int(inner[key]) if attr == "result_type"
-                         else coerce_str(inner[key]) or "")
-                  for attr, key in wire}
-        params = inner.get("ResultParameters") or {}
-        plist = params.get("ResultParameter") if isinstance(params, dict) else None
+        kwargs: dict[str, Any] = {
+            attr: (coerce_int(inner[key]) if attr == "result_type"
+                   else coerce_str(inner[key]) or "")
+            for attr, key in wire}
+        params = inner.get("ResultParameters")
+        if params is None:
+            params = {}
+        if not isinstance(params, dict):
+            raise ValueError("mpesa: unexpected AsyncResult shape: "
+                             "ResultParameters must be an object")
+        plist = params.get("ResultParameter")
+        if plist is not None and not isinstance(plist, (list, tuple)):
+            # Never iterate a scalar/str/dict: JSON ``ResultParameter: 7``
+            # raised TypeError from ``for p in 7`` instead of ValueError.
+            raise ValueError("mpesa: unexpected AsyncResult shape: "
+                             "ResultParameter must be a list")
         # Keys join the 4096-char scalar cap their values already carried:
         # a dict-fed hostile Key otherwise survives into a parsed object
         # unbounded (JSON-fed keys were only ever bounded by the body cap).
+        # Element-level tolerance (pinned behavior, same rule as
+        # CallbackMetadata.Item): non-dict entries in an otherwise
+        # well-shaped LIST are skipped; a non-list section shape raises.
         items = tuple(Parameter(key=_scalar(str(p.get("Key", ""))),
                                 value_raw=_scalar(p.get("Value")))
                       for p in (plist or []) if isinstance(p, dict))
-        ref = inner.get("ReferenceData") or {}
-        rlist = ref.get("ReferenceItem") if isinstance(ref, dict) else None
+        ref = inner.get("ReferenceData")
+        if ref is None:
+            ref = {}
+        if not isinstance(ref, dict):
+            raise ValueError("mpesa: unexpected AsyncResult shape: "
+                             "ReferenceData must be an object")
+        rlist = ref.get("ReferenceItem")
         if isinstance(rlist, dict):  # single-object shape (b2c.md sample)
             rlist = [rlist]
+        elif rlist is not None and not isinstance(rlist, (list, tuple)):
+            # Scalar/str ReferenceItem is malformed: raise ValueError
+            # instead of TypeError from iterating it.
+            raise ValueError("mpesa: unexpected AsyncResult shape: "
+                             "ReferenceItem must be a list or object")
+        # Same element-level tolerance as ResultParameter above.
         refs = tuple(ReferenceItem(key=_scalar(str(r.get("Key", ""))),
                                    value=coerce_str(r.get("Value")) or "")
                      for r in (rlist or []) if isinstance(r, dict))
@@ -306,10 +331,11 @@ class AsyncResult:
 
     def log_safe(self) -> dict[str, Any]:
         """PII-scrubbed dict for structured logging; no parameter values."""
-        out = {name: scrub_text(getattr(self, name))
-               for name in ("result_type", "result_code", "result_desc",
-                            "originator_conversation_id", "conversation_id",
-                            "transaction_id")}
+        out: dict[str, Any] = {
+            name: scrub_text(getattr(self, name))
+            for name in ("result_type", "result_code", "result_desc",
+                         "originator_conversation_id", "conversation_id",
+                         "transaction_id")}
         out["parameters"] = len(self._parameters)
         out["references"] = len(self._reference_items)
         return out
@@ -328,8 +354,13 @@ class AsyncResult:
         return first_wins([(p.key, p.value_raw) for p in self._parameters])
 
     def parameters(self) -> dict[str, Any]:
-        """Flatten Key/Value pairs FIRST-WINS; absent section yields {}."""
-        return self._parameter_map
+        """Flatten Key/Value pairs FIRST-WINS; absent section yields {}.
+
+        Returns a COPY of the private cache: mutating it cannot affect
+        :meth:`amount`, :meth:`verify_amount`, :meth:`transaction_receipt`
+        or the other internal accessors, which read the private map.
+        """
+        return dict(self._parameter_map)
 
     def reference_items(self) -> tuple[ReferenceItem, ...]:
         """Echoed ReferenceItem entries (single-object shapes merged)."""

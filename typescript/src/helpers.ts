@@ -515,9 +515,42 @@ export function logSafeRequest<T extends Record<string, unknown>>(
   for (const key of Object.keys(req)) {
     // Output keys are render-scrubbed too: an MSISDN-shaped or
     // control-bearing key must not ride into a log line as a key.
-    out[scrubRenderText(key)] = redactField(key, req[key], ancestors);
+    setOwnDataProperty(
+      out,
+      scrubRenderText(key),
+      redactField(key, readOwnProperty(req, key), ancestors),
+    );
   }
   return out;
+}
+
+/**
+ * Define an OWN data property without invoking the `__proto__` setter (or any
+ * inherited setter): `out[key] = value` with `key === "__proto__"` mutates the
+ * prototype chain, and a duplicate scrubbed key must overwrite the previous
+ * value rather than fail. Always creates a plain own enumerable/writable/
+ * configurable property, preserving ordinary Object semantics for tests.
+ */
+function setOwnDataProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * Read one own property safely: a throwing getter must never crash log
+ * redaction. Unreadable values render as "[unreadable]" (never a thrown
+ * error, never the raw exception text which could carry the secret).
+ */
+function readOwnProperty(obj: object, key: string): unknown {
+  try {
+    return (obj as Record<string, unknown>)[key];
+  } catch {
+    return "[unreadable]";
+  }
 }
 
 /** Redact a named field by NAME (regardless of value type), else deep-copy its value. */
@@ -579,7 +612,20 @@ function redactValue(value: unknown, ancestors: Set<object>): unknown {
     if (ancestors.has(value)) return "[CIRCULAR]";
     ancestors.add(value);
     try {
-      return value.map((item) => redactValue(item, ancestors));
+      // Index reads are guarded too: a getter on an array index must not
+      // crash log redaction (same rule as object property reads).
+      const out: unknown[] = [];
+      const length = value.length;
+      for (let i = 0; i < length; i++) {
+        let item: unknown;
+        try {
+          item = value[i];
+        } catch {
+          item = "[unreadable]";
+        }
+        out.push(redactValue(item, ancestors));
+      }
+      return out;
     } finally {
       ancestors.delete(value);
     }
@@ -592,8 +638,10 @@ function redactValue(value: unknown, ancestors: Set<object>): unknown {
     try {
       const out: Record<string, unknown> = {};
       for (const key of Object.keys(value)) {
-        out[scrubRenderText(key)] = redactField(
-          key, (value as Record<string, unknown>)[key], ancestors,
+        setOwnDataProperty(
+          out,
+          scrubRenderText(key),
+          redactField(key, readOwnProperty(value, key), ancestors),
         );
       }
       return out;

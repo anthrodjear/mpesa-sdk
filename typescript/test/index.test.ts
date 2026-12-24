@@ -20,6 +20,7 @@ import {
   // Auth
   TokenManager,
   NotDispatchedError,
+  ClientClosedError,
   getAccessToken,
   // Client
   MpesaClient,
@@ -119,7 +120,7 @@ const RUNTIME_EXPORT_NAMES = [
   "Environment", "ConfigError", "Config",
   "DEFAULT_TRANSACTION_LIMITS", "LIMIT_SERVICE_KEYS",
   "effectiveCeiling", "resolveTransactionLimits",
-  "TokenManager", "NotDispatchedError", "getAccessToken",
+  "TokenManager", "NotDispatchedError", "ClientClosedError", "getAccessToken",
   "MpesaClient", "createClient", "createClientFromEnv",
   "configureSecurityEventSink",
   "MpesaError", "MpesaDecodeError", "scrubPiiFromMessage",
@@ -260,7 +261,7 @@ describe("barrel exports — count", () => {
       Environment, ConfigError, Config,
       DEFAULT_TRANSACTION_LIMITS, LIMIT_SERVICE_KEYS,
       effectiveCeiling, resolveTransactionLimits,
-      TokenManager, NotDispatchedError, getAccessToken,
+      TokenManager, NotDispatchedError, ClientClosedError, getAccessToken,
       MpesaClient, createClient, createClientFromEnv,
       configureSecurityEventSink,
       MpesaError, MpesaDecodeError, scrubPiiFromMessage,

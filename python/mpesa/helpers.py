@@ -179,6 +179,10 @@ def security_credential(cert_pem_or_der: bytes, initiator_password: str) -> str:
             f"{type(initiator_password).__name__}")
     if not initiator_password.strip():
         raise ValueError("mpesa: initiator_password is required")
+    if isinstance(cert_pem_or_der, bytearray):
+        # pyca/cryptography rejects bytearray with TypeError (it demands
+        # bytes-like bytes); normalise before handing it over.
+        cert_pem_or_der = bytes(cert_pem_or_der)
     try:
         try:
             cert = load_pem_x509_certificate(cert_pem_or_der)

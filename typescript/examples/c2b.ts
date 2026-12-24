@@ -6,7 +6,7 @@
  *
  *   export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=... \
  *          MPESA_CUSTOMER_MSISDN=2547XXXXXXXX
- *   npx tsx examples/c2b.ts
+ *   npx --yes tsx examples/c2b.ts
  *
  * The payer MSISDN is PII: supplied at runtime, never hard-coded here.
  */
@@ -17,7 +17,7 @@ import {
   ResponseType,
   logSafeRequest,
 } from "@mpesa-sdk/core";
-import { requiredEnv } from "./_env.js";
+import { environmentFromEnv, requiredEnv } from "./_env.js";
 import { reportAndExit } from "./_report_error.js";
 
 async function main(): Promise<void> {
@@ -25,6 +25,7 @@ async function main(): Promise<void> {
     consumerKey: requiredEnv("MPESA_CONSUMER_KEY"),
     consumerSecret: requiredEnv("MPESA_CONSUMER_SECRET"),
     shortcode: requiredEnv("MPESA_SHORTCODE"),
+    environment: environmentFromEnv(),
   });
   const client = new MpesaClient({ config: cfg, timeoutMs: 15_000 });
 

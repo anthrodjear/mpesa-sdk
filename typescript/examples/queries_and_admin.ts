@@ -7,14 +7,14 @@
  *   export MPESA_CONSUMER_KEY=... MPESA_CONSUMER_SECRET=... MPESA_SHORTCODE=... \
  *          MPESA_INITIATOR_NAME=... MPESA_INITIATOR_PASSWORD=... \
  *          MPESA_CERT_PATH=/path/to/mpesa_public_cert.cer
- *   npx tsx examples/queries_and_admin.ts
+ *   npx --yes tsx examples/queries_and_admin.ts
  */
 import { readFileSync } from "node:fs";
 import {
   Config, MpesaClient, QRTrxCode,
   type ConversationResponse, securityCredential,
 } from "@mpesa-sdk/core";
-import { requiredEnv } from "./_env.js";
+import { environmentFromEnv, requiredEnv } from "./_env.js";
 import { reportAndExit } from "./_report_error.js";
 
 function report(name: string, ack: ConversationResponse): void {
@@ -27,6 +27,7 @@ async function main(): Promise<void> {
     consumerKey: requiredEnv("MPESA_CONSUMER_KEY"),
     consumerSecret: requiredEnv("MPESA_CONSUMER_SECRET"),
     shortcode: requiredEnv("MPESA_SHORTCODE"),
+    environment: environmentFromEnv(),
   });
   const client = new MpesaClient({ config: cfg, timeoutMs: 15_000 });
 

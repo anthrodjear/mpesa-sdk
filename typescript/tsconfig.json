@@ -2,6 +2,9 @@
   "compilerOptions": {
     "target": "ES2022",
     "lib": ["ES2022"],
+    // TS7: `types` defaults to [] (automatic @types inclusion removed), so
+    // @types/node must be declared explicitly. Also correct under TS5.
+    "types": ["node"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "isolatedModules": true,

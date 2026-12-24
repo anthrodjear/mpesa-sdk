@@ -758,22 +758,35 @@ func TestValidateDelegatesToLimitsAwareVariant(t *testing.T) {
 		t.Fatalf("QR: Validate() = %v, ValidateWithLimits(defaults) = %v", qrPlain, qrLimited)
 	}
 
-	// Every type that carries an Amount must gain a limits-aware entry point;
-	// an unlimited policy must accept what the defaults reject.
-	if stk.ValidateWithLimits(TransactionLimits{}) != nil {
-		t.Errorf("all-unlimited TransactionLimits still rejects STK 300000: %v", stk.ValidateWithLimits(TransactionLimits{}))
+	// Every type that carries an Amount must gain a limits-aware entry point.
+	// ValidateWithLimits is a PARTIAL OVERLAY: an empty TransactionLimits
+	// inherits the Safaricom baseline (it is NOT "all unlimited"); an explicit
+	// Limit(0) is the only way to opt a bucket out of a ceiling.
+	baseline := TransactionLimits{
+		STK:      ServiceLimits{MaxPerTransaction: Limit(0), MaxPerDay: Limit(0)},
+		B2C:      ServiceLimits{MaxPerTransaction: Limit(0), MaxPerDay: Limit(0)},
+		Reversal: ServiceLimits{MaxPerTransaction: Limit(0), MaxPerDay: Limit(0)},
+		C2B:      ServiceLimits{MaxPerTransaction: Limit(0), MaxPerDay: Limit(0)},
+		QR:       ServiceLimits{MaxPerTransaction: Limit(0), MaxPerDay: Limit(0)},
+		Default:  ServiceLimits{MaxPerTransaction: Limit(0), MaxPerDay: Limit(0)},
 	}
-	if b2cBad.ValidateWithLimits(TransactionLimits{}) != nil {
-		t.Errorf("all-unlimited TransactionLimits still rejects B2C 300000: %v", b2cBad.ValidateWithLimits(TransactionLimits{}))
+	if stk.ValidateWithLimits(TransactionLimits{}) == nil {
+		t.Error("empty TransactionLimits must inherit the STK baseline ceiling, not become unlimited")
 	}
-	if rev.ValidateWithLimits(TransactionLimits{}) != nil {
-		t.Errorf("all-unlimited TransactionLimits still rejects Reversal 300000: %v", rev.ValidateWithLimits(TransactionLimits{}))
+	if err := stk.ValidateWithLimits(baseline); err != nil {
+		t.Errorf("explicit unlimited STK rejected: %v", err)
 	}
-	if c2b.ValidateWithLimits(TransactionLimits{}) != nil {
-		t.Errorf("all-unlimited TransactionLimits still rejects C2B 300000: %v", c2b.ValidateWithLimits(TransactionLimits{}))
+	if b2cBad.ValidateWithLimits(baseline) != nil {
+		t.Errorf("explicit unlimited B2C still rejects 300000: %v", b2cBad.ValidateWithLimits(baseline))
 	}
-	if qr.ValidateWithLimits(TransactionLimits{}) != nil {
-		t.Errorf("all-unlimited TransactionLimits still rejects QR 300000: %v", qr.ValidateWithLimits(TransactionLimits{}))
+	if rev.ValidateWithLimits(baseline) != nil {
+		t.Errorf("explicit unlimited Reversal still rejects 300000: %v", rev.ValidateWithLimits(baseline))
+	}
+	if c2b.ValidateWithLimits(baseline) != nil {
+		t.Errorf("explicit unlimited C2B still rejects 300000: %v", c2b.ValidateWithLimits(baseline))
+	}
+	if qr.ValidateWithLimits(baseline) != nil {
+		t.Errorf("explicit unlimited QR still rejects 300000: %v", qr.ValidateWithLimits(baseline))
 	}
 }
 

@@ -165,6 +165,20 @@ class ServiceLimits:
     max_per_transaction: int | None = None
     max_per_day: int | None = None
 
+    def __post_init__(self) -> None:
+        for field_name in ("max_per_transaction", "max_per_day"):
+            value = getattr(self, field_name)
+            if value is None:
+                continue
+            # ``bool`` is an int subclass: True/False must not read as 1/0
+            # (False would silently mean UNLIMITED). Floats (incl. NaN/inf
+            # and fractional values), strings and any other non-int are
+            # rejected by type only -- never echo the value.
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(
+                    f"mpesa: ServiceLimits.{field_name} must be an int or "
+                    f"None, got {type(value).__name__}")
+
 
 @dataclass(frozen=True)
 class TransactionLimits:
@@ -219,6 +233,18 @@ class TransactionLimits:
     b2b: ServiceLimits = ServiceLimits()
     tax: ServiceLimits = ServiceLimits()
     bill: ServiceLimits = ServiceLimits()
+
+    def __post_init__(self) -> None:
+        for field_name in (
+                "stk", "c2b", "b2c", "default", "reversal", "qr", "b2b",
+                "tax", "bill"):
+            value = getattr(self, field_name)
+            if not isinstance(value, ServiceLimits):
+                # A None/other value would only fail later inside the merge
+                # (AttributeError/TypeError); fail fast naming the field.
+                raise ValueError(
+                    f"mpesa: TransactionLimits.{field_name} must be a "
+                    f"ServiceLimits, got {type(value).__name__}")
 
 
 #: The documented baseline, resolved and ready to enforce (see the private

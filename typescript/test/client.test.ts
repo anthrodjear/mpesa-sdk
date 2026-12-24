@@ -79,6 +79,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -360,6 +362,13 @@ describe("MpesaClient.fromEnv", () => {
     }
     expect(caught).toBeInstanceOf(ConfigError);
     expect((caught as Error).message).toContain("live");
+  });
+
+  it('rejects an explicit empty-string environment (fromEnv("")) instead of defaulting', () => {
+    stubCredentials();
+    vi.stubEnv("MPESA_ENVIRONMENT", "sandbox");
+    expect(() => MpesaClient.fromEnv("" as "sandbox")).toThrow(ConfigError);
+    expect(() => MpesaClient.fromEnv("" as "sandbox")).toThrow(/MPESA_ENVIRONMENT/);
   });
 
   it("never falls through to sandbox for an invalid explicit argument", () => {
@@ -2010,6 +2019,41 @@ describe("Occasion wire key", () => {
     expect(capturedBody["Occasion"]).toBeUndefined();
   });
 
+  it("TransactionStatus sends Occasion (single-s) on the wire when provided", async () => {
+    let capturedBody: Record<string, unknown> = {};
+
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      const path = new URL(url).pathname;
+      if (path === "/oauth/v1/generate") {
+        return jsonResponse(VALID_TOKEN_RESPONSE);
+      }
+      if (init?.body) {
+        capturedBody = JSON.parse(init.body as string);
+      }
+      return jsonResponse({
+        OriginatorConversationID: "o",
+        ConversationID: "AG_1",
+        ResponseCode: "0",
+        ResponseDescription: "ok",
+      });
+    });
+
+    const client = testClient("https://sandbox.safaricom.co.ke");
+    await client.transactionStatus({
+      initiator: "testapi",
+      securityCredential: "cred",
+      transactionID: "NLJ7RT61SV",
+      partyA: "600992",
+      remarks: "reconcile",
+      occasion: "Reconcile2024",
+      resultURL: "https://mydomain.com/result",
+      queueTimeOutURL: "https://mydomain.com/timeout",
+    });
+
+    expect(capturedBody["Occasion"]).toBe("Reconcile2024");
+    expect(capturedBody["Occassion"]).toBeUndefined();
+  });
+
   it("B2C sends Occassion (double-s) when occasion is provided", async () => {
     let capturedBody: Record<string, unknown> = {};
 
@@ -2273,6 +2317,27 @@ describe("Content-Length pre-check", () => {
     }
   });
 
+  it("ignores malformed Content-Length headers (1e9, negative) and falls back to the streaming cap", async () => {
+    for (const bad of ["1e9", "-1", "12abc"]) {
+      fetchMock.mockImplementation(async (url: string) => {
+        if (new URL(url).pathname === "/oauth/v1/generate") {
+          return jsonResponse(VALID_TOKEN_RESPONSE);
+        }
+        return new Response(JSON.stringify({
+          MerchantRequestID: "mr", CheckoutRequestID: "ws_CO_1",
+          ResponseCode: "0", ResponseDescription: "ok", CustomerMessage: "ok",
+        }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Content-Length": bad },
+        });
+      });
+      const client = testClient("https://sandbox.safaricom.co.ke");
+      await expect(client.stkPush(validSTKPushRequest()), bad).resolves.toMatchObject({
+        ResponseCode: "0",
+      });
+    }
+  });
+
   it("passes when Content-Length is within limit", async () => {
     fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
       const path = new URL(url).pathname;
@@ -2349,6 +2414,31 @@ describe("Timeout clamp", () => {
       timeoutMs: Infinity,
     });
     expect(client.toJSON().timeout).toBe(30_000);
+  });
+
+  it("rejects timeoutMs above the Node setTimeout 32-bit ceiling", () => {
+    expect(() => new MpesaClient({
+      config: new Config({
+        consumerKey: CONSUMER_KEY,
+        consumerSecret: CONSUMER_SECRET,
+        shortcode: SHORTCODE,
+        passkey: PASSKEY,
+      }),
+      timeoutMs: 2_147_483_648,
+    })).toThrow(/2147483647/);
+  });
+
+  it("accepts timeoutMs exactly at the 32-bit ceiling", () => {
+    const client = new MpesaClient({
+      config: new Config({
+        consumerKey: CONSUMER_KEY,
+        consumerSecret: CONSUMER_SECRET,
+        shortcode: SHORTCODE,
+        passkey: PASSKEY,
+      }),
+      timeoutMs: 2_147_483_647,
+    });
+    expect(client.toJSON().timeout).toBe(2_147_483_647);
   });
 
   it("preserves valid positive timeoutMs", () => {
@@ -3478,6 +3568,48 @@ describe("Shared token cache across default clients", () => {
 
     expect(oauthHits).toBe(1); // one cache, one mint — no cross-invalidation
   });
+
+  it("evicts the oldest cache entry once more than 8 credential sets are registered", async () => {
+    let oauthHits = 0;
+    fetchMock.mockImplementation(async (url: string) => {
+      if (new URL(url).pathname === "/oauth/v1/generate") {
+        oauthHits++;
+        return jsonResponse(VALID_TOKEN_RESPONSE);
+      }
+      return jsonResponse({
+        MerchantRequestID: "mr-1", CheckoutRequestID: "ws_CO_1",
+        ResponseCode: "0", ResponseDescription: "ok", CustomerMessage: "ok",
+      });
+    });
+
+    // Fill the 8-slot registry with credentials that will never be used again.
+    for (let i = 0; i < 8; i++) {
+      vi.stubEnv("MPESA_CONSUMER_KEY", `evict-filler-key-${i}`);
+      vi.stubEnv("MPESA_CONSUMER_SECRET", `evict-filler-secret-${i}`);
+      vi.stubEnv("MPESA_SHORTCODE", SHORTCODE);
+      vi.stubEnv("MPESA_PASSKEY", PASSKEY);
+      delete process.env.MPESA_ENVIRONMENT;
+      await MpesaClient.fromEnv().token();
+    }
+    expect(oauthHits).toBe(8);
+
+    // Two clients for one credential set: the 9th registration evicts the
+    // oldest filler. Both clients still share (the set sits in the registry).
+    vi.stubEnv("MPESA_CONSUMER_KEY", "evict-target-key");
+    vi.stubEnv("MPESA_CONSUMER_SECRET", "evict-target-secret");
+    const a = MpesaClient.fromEnv();
+    const b = MpesaClient.fromEnv();
+    await a.token();
+    await b.token();
+    expect(oauthHits).toBe(9); // shared within the 8-slot registry
+
+    // Re-registering the FIRST filler credential set misses the cache now
+    // (its entry was evicted) and mints a fresh token.
+    vi.stubEnv("MPESA_CONSUMER_KEY", "evict-filler-key-0");
+    vi.stubEnv("MPESA_CONSUMER_SECRET", "evict-filler-secret-0");
+    await MpesaClient.fromEnv().token();
+    expect(oauthHits).toBe(10);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -3816,6 +3948,120 @@ describe("U-TS verified fixes (C3/C6/C7/C8 + guards)", () => {
     try { await client.stkPush(noParty as never); } catch (err) { caught = err; }
     expect(caught).not.toBeInstanceOf(TypeError);
     expect((caught as Error).message).toMatch(/PartyA/);
+  });
+
+  it("F23: non-string optional string fields raise field-named Errors, not raw TypeError", async () => {
+    captureTransport(CONV_ACK);
+    const client = makeClient("");
+    const cases: Array<[() => Promise<unknown>, RegExp]> = [
+      [() => client.billRegister({
+        shortCode: "600000", billRefNumber: "INV-001", billName: "Bill",
+        amount: 10, expiryDate: "2024-12-31", callBackURL: "https://mydomain.com/cb",
+        payerNumber: 123 as unknown as string,
+      }), /PayerNumber/],
+      [() => client.billRegister({
+        shortCode: "600000", billRefNumber: "INV-001", billName: "Bill",
+        amount: 10, expiryDate: "2024-12-31", callBackURL: "https://mydomain.com/cb",
+        payerName: {} as unknown as string,
+      }), /PayerName/],
+      [() => client.billUpdate({
+        shortCode: "600000", billRefNumber: "INV-001",
+        expiryDate: 42 as unknown as string,
+      }), /ExpiryDate/],
+      [() => client.billUpdate({
+        shortCode: "600000", billRefNumber: "INV-001",
+        callBackURL: {} as unknown as string,
+      }), /CallBackURL/],
+      [() => client.c2bSimulate({
+        commandID: CommandID.PayBill, amount: 10, msisdn: "0712345678",
+        billRefNumber: 123 as unknown as string,
+      }), /BillRefNumber/],
+    ];
+    for (const [call, pattern] of cases) {
+      let caught: unknown;
+      try { await call(); } catch (err) { caught = err; }
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught).not.toBeInstanceOf(TypeError);
+      expect((caught as Error).message).toMatch(pattern);
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("F23: forged plain-object enums are rejected with field-named Errors (never serialized)", async () => {
+    const seen = captureTransport(CONV_ACK);
+    const client = makeClient("");
+    const cases: Array<[() => Promise<unknown>, RegExp]> = [
+      [() => client.stkPush({
+        ...validSTKPushRequest(),
+        transactionType: { value: "CustomerPayBillOnline" } as unknown as TransactionType,
+      }), /TransactionType/],
+      [() => client.b2cPayout({
+        ...b2cBase(),
+        commandID: { value: "BusinessPayment" } as unknown as CommandID,
+      }), /CommandID/],
+      [() => client.b2bPayment({
+        initiator: "testapi", securityCredential: "cred",
+        commandID: { value: "BusinessPayBill" } as unknown as CommandID,
+        amount: 1000, partyA: "600000", partyB: "600123",
+        accountReference: "INV-001", remarks: "services",
+        queueTimeOutURL: "https://mydomain.com/timeout", resultURL: "https://mydomain.com/result",
+      }), /CommandID/],
+      [() => client.c2bRegisterURL({
+        responseType: { value: "Completed" } as unknown as ResponseType,
+        confirmationURL: "https://mydomain.com/confirm",
+        validationURL: "https://mydomain.com/validate",
+      }), /ResponseType/],
+      [() => client.generateQRCode({
+        merchantName: "m", refNo: "ref", amount: 1,
+        trxCode: { value: "BG" } as unknown as QRTrxCode,
+        cpi: "174379", size: "300",
+      }), /TrxCode/],
+    ];
+    for (const [call, pattern] of cases) {
+      let caught: unknown;
+      try { await call(); } catch (err) { caught = err; }
+      expect(caught).not.toBeInstanceOf(TypeError);
+      expect((caught as Error).message).toMatch(pattern);
+    }
+    expect(seen).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("F23: OriginatorConversationID is trimmed, printable-gated, and sent normalized", async () => {
+    const seen = captureTransport(CONV_ACK);
+    const client = makeClient("");
+    await client.b2cPayout({ ...b2cBase(), originatorConversationID: "  ocid-123  " });
+    expect(seen[0]!.body["OriginatorConversationID"]).toBe("ocid-123");
+    for (const bad of ["ocid\nforged", "ocid\tx", "ocid\x00"]) {
+      await expect(client.b2cPayout({ ...b2cBase(), originatorConversationID: bad }))
+        .rejects.toThrow(/OriginatorConversationID.*non-printable/);
+    }
+    await expect(client.b2cPayout({
+      ...b2cBase(),
+      originatorConversationID: 123 as unknown as string,
+    })).rejects.toThrow(/OriginatorConversationID/);
+    expect(seen).toHaveLength(1);
+  });
+
+  it("F23: QR MerchantName/RefNo are printable-gated and length-capped", async () => {
+    captureTransport({ ResponseCode: "0", RequestID: "r-1", ResponseDescription: "ok", QRCode: "payload" });
+    const client = makeClient("");
+    const base = {
+      merchantName: "TEST SUPERMARKET", refNo: "Invoice Test",
+      amount: 1, trxCode: QRTrxCode.BuyGoods, cpi: "174379", size: "300",
+    };
+    await expect(client.generateQRCode({ ...base, merchantName: "bad\nname" }))
+      .rejects.toThrow(/MerchantName.*non-printable/);
+    await expect(client.generateQRCode({ ...base, refNo: "bad\x07ref" }))
+      .rejects.toThrow(/RefNo.*non-printable/);
+    await expect(client.generateQRCode({ ...base, merchantName: "M".repeat(101) }))
+      .rejects.toThrow(/MerchantName exceeds 100 characters/);
+    await expect(client.generateQRCode({ ...base, refNo: "R".repeat(65) }))
+      .rejects.toThrow(/RefNo exceeds 64 characters/);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(client.generateQRCode({
+      ...base, merchantName: "M".repeat(100), refNo: "R".repeat(64),
+    })).resolves.toBeDefined();
   });
 
   it("guards: missing enum fields raise field-named errors, not TypeError", async () => {

@@ -1,0 +1,16 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "CommonJS",
+    // TS7 removed moduleResolution Node10; Bundler + CommonJS is the
+    // remaining pairing that emits CommonJS (TS5 rejects this pairing).
+    "moduleResolution": "Bundler",
+    "declaration": true,
+    "declarationMap": false,
+    "sourceMap": true,
+    "outDir": "dist/cjs",
+    "rootDir": "src"
+  },
+  "include": ["src"],
+  "exclude": ["test", "dist", "node_modules"]
+}

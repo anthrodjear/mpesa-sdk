@@ -18,11 +18,13 @@
 // and must be EXPLICIT: set the field to 0 or a negative value, which is the
 // only spell for "no client-side cap" for a merchant on an unlimited tier.
 //
-// The merge is resolved exactly once, at NewClient, into a fully materialized
-// TransactionLimits owned by the Client. Nothing re-resolves per request, and
-// the resolved copy never aliases caller-owned memory, so a live client's
-// ceilings cannot move under it — which is what lets the daily ledger read
-// them without any locking beyond its own accumulator mutex.
+// The merge is resolved into a fully materialized TransactionLimits at
+// NewClient for the Client's ceiling and daily-ledger checks, and every
+// request's ValidateWithLimits resolves any partial overlay idempotently via
+// resolveTransactionLimits before enforcing it. The resolved copy never
+// aliases caller-owned memory, so a live client's ceilings cannot move under
+// it — which is what lets the daily ledger read them without any locking
+// beyond its own accumulator mutex.
 
 package mpesa
 
@@ -105,10 +107,13 @@ func (s ServiceLimits) ceiling(max *int64) (int64, bool) {
 // (TransactionStatus and anything unspecialized).
 //
 // A PARTIALLY-FILLED TransactionLimits is an override, not a replacement: a
-// field left nil inherits the value in DefaultTransactionLimits(). Merge it
-// with Config.resolvedLimits (called once, at NewClient) before enforcing it —
-// the enforcement helpers treat nil as unlimited and must therefore never see
-// an unmerged config.
+// field left nil inherits the value in DefaultTransactionLimits().
+// ValidateWithLimits calls resolveTransactionLimits first (Python
+// _resolve_transaction_limits / TS resolveTransactionLimits parity), so a
+// partial or empty TransactionLimits keeps every untouched baseline ceiling
+// while an explicit 0/negative pointer still disables that one bucket. The
+// Client resolves its Config.Limits once at NewClient via Config.resolvedLimits
+// for the daily ledger; passing that materialized set back in is idempotent.
 type TransactionLimits struct {
 	STK      ServiceLimits
 	C2B      ServiceLimits
@@ -190,6 +195,27 @@ const (
 	ServiceBill     Service = "Bill"
 	ServiceDefault  Service = "Default"
 )
+
+// resolveTransactionLimits returns a fully materialized copy (nil fields
+// inherit the Safaricom baseline) for direct ValidateWithLimits callers and
+// matches Config.resolvedLimits semantics. It is idempotent: a
+// resolved/materialized input (every field non-nil) passes through unchanged,
+// and the nil-vs-non-nil distinction is preserved so explicit 0/negative
+// UNLIMITED pointers stay unlimited.
+func resolveTransactionLimits(l TransactionLimits) TransactionLimits {
+	base := DefaultTransactionLimits()
+	return TransactionLimits{
+		STK:      overlay(base.STK, l.STK),
+		C2B:      overlay(base.C2B, l.C2B),
+		B2C:      overlay(base.B2C, l.B2C),
+		Reversal: overlay(base.Reversal, l.Reversal),
+		QR:       overlay(base.QR, l.QR),
+		B2B:      overlay(base.B2B, l.B2B),
+		Tax:      overlay(base.Tax, l.Tax),
+		Bill:     overlay(base.Bill, l.Bill),
+		Default:  overlay(base.Default, l.Default),
+	}
+}
 
 // limitsFor returns the ceiling entry that governs s. Unknown and
 // un-enumerated services fall back to Default, which is what keeps
