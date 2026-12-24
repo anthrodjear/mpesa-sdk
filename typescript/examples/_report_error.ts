@@ -21,11 +21,10 @@ export function reportAndExit(err: unknown): never {
     // src/errors.ts. name is redundant with the instanceof branch, so prefer
     // the human-readable sanitized field.
     const trace = err.requestId ? `, requestId ${scrub(err.requestId)}` : "";
+    const message = `\n✗ Daraja error: ${scrub(err.errorMessage ?? err.name)} ` +
+      `(HTTP ${err.statusCode}, code ${scrub(err.errorCode ?? "n/a")}${trace})`;
     // codeql[js/clear-text-logging] All fields are Cc/Cf-sanitized and length-capped in errors.ts.
-    console.error(
-      `\n✗ Daraja error: ${scrub(err.errorMessage ?? err.name)} ` +
-        `(HTTP ${err.statusCode}, code ${scrub(err.errorCode ?? "n/a")}${trace})`,
-    );
+    console.error(message);
   } else {
     // Local runtime failures (fetch, TLS, DNS, config) — runtime-authored
     // messages, not untrusted gateway response text.
