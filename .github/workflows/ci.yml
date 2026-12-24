@@ -541,9 +541,14 @@ jobs:
         # (status accepted or underReview; a missing status counts as
         # accepted, as CodeQL emits for comment suppressions) is a reviewed
         # false positive and must not block, whereas a REJECTED suppression
-        # still blocks exactly like an unsuppressed result. Each result copy
-        # is judged on its own suppressions, so one suppressed copy in one
-        # SARIF file never masks an unsuppressed copy of the same finding.
+        # still blocks exactly like an unsuppressed result. CodeQL can also
+        # mark comment-suppressed results producer-suppressed with
+        # `level: "none"` in the raw SARIF (with or without a suppressions
+        # array, depending on path), so `level: "none"` is honored the same
+        # way -- UNLESS a rejected suppression is present, which vetoes every
+        # skip (level included) and fails closed. Each result copy is judged
+        # on its own suppressions/level, so one suppressed copy in one SARIF
+        # file never masks an unsuppressed copy of the same finding.
         #
         # ORDERING (security review F4): this step runs immediately after
         # analyze and BEFORE any step that executes PR-controlled code (see
@@ -559,26 +564,31 @@ jobs:
           ACCEPTED_SUPPRESSION_KINDS = {"inSource", "external", "inReview"}
 
           def is_suppressed(result):
-              """True when a result carries a non-rejected accepted suppression.
+              """True when a result is suppressed and must not block the gate.
 
-              Suppression kinds inSource (source `// codeql[...]` comments) and
-              external (recorded externally) count, as does `inReview` as a
-              defensive alias. A missing status is treated as accepted, which
-              matches CodeQL comment suppressions; status `rejected` never
-              suppresses and still blocks like an unsuppressed result.
+              Two producer signals count, each judged per result copy:
+                * an accepted suppression entry (kind inSource/external), or
+                * `level: "none"` (producer-suppressed; CodeQL marks
+                  comment-suppressed raw-SARIF results this way, sometimes
+                  without a suppressions array at all).
+              A missing suppression status counts as accepted, matching
+              CodeQL comment suppressions. Fail closed on rejection: ANY
+              suppression entry with status `rejected` vetoes every skip,
+              including the level shortcut, so a rejected result blocks
+              exactly like an unsuppressed one.
               """
               suppressions = result.get("suppressions")
-              if not isinstance(suppressions, list):
-                  return False
-              for suppression in suppressions:
-                  if not isinstance(suppression, dict):
-                      continue
-                  if suppression.get("kind") not in ACCEPTED_SUPPRESSION_KINDS:
-                      continue
-                  if suppression.get("status") == "rejected":
-                      continue
-                  return True
-              return False
+              if isinstance(suppressions, list):
+                  for suppression in suppressions:
+                      if isinstance(suppression, dict) and suppression.get("status") == "rejected":
+                          return False
+                  for suppression in suppressions:
+                      if not isinstance(suppression, dict):
+                          continue
+                      if suppression.get("kind") not in ACCEPTED_SUPPRESSION_KINDS:
+                          continue
+                      return True
+              return result.get("level") == "none"
 
           def parse_severity(rule):
               """Numeric security-severity of a rule, or None when absent/unparseable."""
