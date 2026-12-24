@@ -533,8 +533,20 @@ jobs:
         # A rule that resolves but carries no `security-severity` is a
         # non-scored query and counts as 0.0 by design, not silently skipped.
         #
-        # SUPPRESSED RESULTS ARE SKIPPED. The gate reads both the raw and
-        # post-processed SARIF, and CodeQL keeps source-suppressed results
+        # POST-PROCESSED SARIF IS AUTHORITATIVE. The gate prefers the action's
+        # post-processed SARIF (`codeql-postprocessed`): suppressions are
+        # applied by the action's post-processing, so a comment-suppressed
+        # finding absent there must not block on its raw copy alone. On PRs
+        # post-processing also diff-filters to new alerts; on push runs it is
+        # the full scan with suppressions applied. The raw CLI SARIF
+        # (`codeql-results`) is a fallback ONLY when no post-processed .sarif
+        # exists at all (>= 1 file rule); because this gate runs before any
+        # PR-controlled installs (ordering below), the post-processed files
+        # in $RUNNER_TEMP are still exactly what the CodeQL action wrote.
+        #
+        # SUPPRESSED RESULTS ARE SKIPPED. Whenever the raw fallback (or a raw
+        # copy inside the authoritative set) is gated, CodeQL keeps
+        # source-suppressed results
         # (`// codeql[rule] ...` comments, SARIF suppressions kind=inSource,
         # or externally recorded suppressions kind=external) in the raw SARIF
         # even after review. A result carrying an accepted suppression
@@ -681,10 +693,21 @@ jobs:
                                   return indexed, False
               return "<missing ruleId>", False
 
-          roots = [os.path.join(os.environ["RUNNER_TEMP"], d)
-                   for d in ("codeql-results", "codeql-postprocessed")]
-          paths = sorted({p for root in roots
-                          for p in glob.glob(os.path.join(root, "**", "*.sarif"), recursive=True)})
+          post_root = os.path.join(os.environ["RUNNER_TEMP"], "codeql-postprocessed")
+          raw_root = os.path.join(os.environ["RUNNER_TEMP"], "codeql-results")
+          post_paths = sorted(glob.glob(os.path.join(post_root, "**", "*.sarif"), recursive=True))
+          raw_paths = sorted(glob.glob(os.path.join(raw_root, "**", "*.sarif"), recursive=True))
+          # Prefer post-processed SARIF whenever at least one file exists
+          # there; raw CLI SARIF (which still lists comment-suppressed
+          # findings the action's post-processing removes) is fallback only.
+          # An existing-but-empty post-processed dir does NOT count and falls
+          # back to raw. Missing everywhere still fails closed below.
+          if post_paths:
+              paths = post_paths
+              sarif_source = "post-processed"
+          else:
+              paths = raw_paths
+              sarif_source = "raw (fallback)"
           if not paths:
               print("::error::CodeQL produced no SARIF results - refusing to pass the gate")
               sys.exit(1)
@@ -752,7 +775,7 @@ jobs:
                   print(f"::error::... and {len(blocking) - 50} more High/Critical CodeQL findings")
           if unresolved or blocking:
               sys.exit(1)
-          print(f"CodeQL gate passed: {len(paths)} SARIF file(s), all result rules resolved, no High/Critical findings")
+          print(f"CodeQL gate passed: {len(paths)} SARIF file(s) ({sarif_source}), all result rules resolved, no High/Critical findings")
           PY
 
       - name: Install govulncheck
