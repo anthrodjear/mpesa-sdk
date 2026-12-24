@@ -562,6 +562,19 @@ jobs:
         # on its own suppressions/level, so one suppressed copy in one SARIF
         # file never masks an unsuppressed copy of the same finding.
         #
+        # SOURCE COMMENTS: in this setup the CodeQL CLI SARIF carries NEITHER
+        # suppressions[] NOR level:none for `// codeql[rule]` comment
+        # suppressions (observed on both push and PR runs), so neither signal
+        # above can see them. The gate therefore replicates CodeQL's
+        # source-suppression semantics itself: for a result's rule id, it
+        # checks the line immediately above the result location and the line
+        # two above (the multi-line-call window) for a comment containing
+        # `codeql[<exact rule id>]`. Scoped to that rule and those adjacent
+        # lines only -- never file-wide. Order per result: a rejected SARIF
+        # suppression vetoes first, then SARIF suppressions/level, then the
+        # source comment. Missing/unreadable source files count as not
+        # suppressed and never crash the gate.
+        #
         # ORDERING (security review F4): this step runs immediately after
         # analyze and BEFORE any step that executes PR-controlled code (see
         # the ordering note above), so $RUNNER_TEMP still holds only the SARIF
@@ -601,6 +614,76 @@ jobs:
                           continue
                       return True
               return result.get("level") == "none"
+
+          def has_rejected_suppression(result):
+              """True when any suppression entry carries status `rejected`."""
+              suppressions = result.get("suppressions")
+              if not isinstance(suppressions, list):
+                  return False
+              return any(
+                  isinstance(s, dict) and s.get("status") == "rejected"
+                  for s in suppressions
+              )
+
+          def result_location(result):
+              """(uri, start_line) of the first location; ("", None) when absent."""
+              try:
+                  physical = result["locations"][0]["physicalLocation"]
+              except (KeyError, IndexError, TypeError):
+                  return "", None
+              if not isinstance(physical, dict):
+                  return "", None
+              artifact = physical.get("artifactLocation")
+              uri = artifact.get("uri") if isinstance(artifact, dict) else None
+              region = physical.get("region")
+              start_line = region.get("startLine") if isinstance(region, dict) else None
+              if not isinstance(start_line, int) or isinstance(start_line, bool):
+                  start_line = None
+              return (uri if isinstance(uri, str) else ""), start_line
+
+          _source_lines_cache = {}
+
+          def is_source_suppressed(result, rule_id):
+              """True when a `codeql[<rule_id>]` comment sits 1-2 lines above.
+
+              Replicates CodeQL source-suppression semantics because the CLI
+              SARIF here marks comment suppressions neither with
+              suppressions[] nor level:none. Scoped to this exact rule id and
+              the two lines immediately above the result location (the second
+              line covers a multi-line call whose alert lands on its argument
+              line); never file-wide. Missing/unreadable files, escaping
+              paths and malformed locations are simply not suppressed --
+              this helper must never crash the gate.
+              """
+              if not isinstance(rule_id, str) or not rule_id or rule_id == "<missing ruleId>":
+                  return False
+              uri, start_line = result_location(result)
+              if not uri or start_line is None or start_line < 1:
+                  return False
+              try:
+                  import urllib.parse
+                  workspace = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
+                  base = os.path.abspath(workspace)
+                  decoded = urllib.parse.unquote(uri)
+                  candidate = os.path.abspath(decoded) if os.path.isabs(decoded) else os.path.abspath(os.path.join(base, decoded))
+                  if os.path.commonpath([base, candidate]) != base:
+                      return False
+                  if candidate not in _source_lines_cache:
+                      try:
+                          with open(candidate, encoding="utf-8", errors="replace") as fh:
+                              _source_lines_cache[candidate] = fh.read().splitlines()
+                      except (OSError, ValueError):
+                          _source_lines_cache[candidate] = None
+                  lines = _source_lines_cache[candidate]
+                  if lines is None:
+                      return False
+                  needle = f"codeql[{rule_id}]"
+                  for index in (start_line - 2, start_line - 3):
+                      if 0 <= index < len(lines) and needle in lines[index]:
+                          return True
+                  return False
+              except Exception:
+                  return False
 
           def parse_severity(rule):
               """Numeric security-severity of a rule, or None when absent/unparseable."""
@@ -735,21 +818,20 @@ jobs:
                   for result in run.get("results") or []:
                       if not isinstance(result, dict):
                           continue
-                      # Per-result suppression check FIRST (see header): an
-                      # accepted suppression is a reviewed source-level false
-                      # positive and never blocks, whatever this copy's rule
-                      # metadata says. Rejected suppressions fall through and
-                      # block normally. Skipping individually (never recording
-                      # the key) means a suppressed copy cannot mask an
-                      # unsuppressed copy of the same finding in another SARIF.
-                      if is_suppressed(result):
+                      # Suppression order per result (see header): a rejected
+                      # SARIF suppression vetoes first and blocks normally;
+                      # then SARIF suppressions/level; then a source
+                      # `codeql[<rule_id>]` comment 1-2 lines above the sink.
+                      # Skipping individually (never recording the key) means
+                      # a suppressed copy cannot mask an unsuppressed copy of
+                      # the same finding in another SARIF.
+                      rejected = has_rejected_suppression(result)
+                      if not rejected and is_suppressed(result):
                           continue
                       rule_id, resolved = resolve_rule(result, run, rules)
-                      location = ""
-                      try:
-                          location = result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
-                      except (KeyError, IndexError, TypeError):
-                          pass
+                      location, _start_line = result_location(result)
+                      if not rejected and is_source_suppressed(result, rule_id):
+                          continue
                       key = (rule_id, location)
                       if not resolved:
                           if key not in seen_unresolved:
