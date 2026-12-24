@@ -92,7 +92,7 @@ from .results import (
     parse_balance_segments,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "AccountBalanceRequest",
