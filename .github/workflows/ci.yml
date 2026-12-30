@@ -73,7 +73,7 @@ jobs:
         run: go vet ./...
         working-directory: go
       - name: Lint (golangci-lint)
-        uses: golangci/golangci-lint-action@1e7e51e771db61008b38414a730f564565cf7c20 # v9.2.0
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           # Pinned, not `latest`. `latest` resolved mutable upstream content at
           # run time, so a new release (or a supply-chain change to one) could
